@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const RELEASES: &str = "https://api.github.com/repos/hasthij/Archy/releases?per_page=10";
+const LATEST: &str = "https://api.github.com/repos/hasthij/Archy/releases/latest";
 const ASSET: &str = "Archy-Setup.exe";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -53,17 +54,39 @@ fn curl() -> Command {
     c
 }
 
-/// The newest release if it is newer than `current`. `Ok(None)`: up to date.
-pub fn check(current: &str) -> Result<Option<Update>, String> {
+/// GET one GitHub API address as JSON.
+fn fetch(url: &str) -> Result<serde_json::Value, String> {
     let out = curl()
-        .args(["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: Archy", RELEASES])
+        .args(["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: Archy", url])
         .output()
         .map_err(|e| format!("couldn't run curl: {e}"))?;
     if !out.status.success() {
         return Err("couldn't reach GitHub".into());
     }
-    let releases: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    newest(&releases, current)
+    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+}
+
+/// The release list plus GitHub's "latest" release. The list can lag behind a
+/// fresh release for a long time; "latest" does not, so both are asked and
+/// either one alone is enough.
+fn merged(list: Result<serde_json::Value, String>, latest: Result<serde_json::Value, String>) -> Result<serde_json::Value, String> {
+    let mut all = match list {
+        Ok(serde_json::Value::Array(a)) => a,
+        Ok(_) => Vec::new(),
+        Err(e) if latest.is_err() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    if let Ok(l) = latest {
+        if l.is_object() {
+            all.push(l);
+        }
+    }
+    Ok(serde_json::Value::Array(all))
+}
+
+/// The newest release if it is newer than `current`. `Ok(None)`: up to date.
+pub fn check(current: &str) -> Result<Option<Update>, String> {
+    newest(&merged(fetch(RELEASES), fetch(LATEST))?, current)
 }
 
 /// The update to offer from GitHub's release list, if any: the newest release
@@ -176,6 +199,23 @@ mod tests {
         let list = serde_json::json!([release("v0.5.0", false, Some(HASH)), release("v0.4.0", false, Some(HASH))]);
         assert_eq!(super::newest(&list, "0.4.0").unwrap().unwrap().version, "0.5.0");
         assert!(super::newest(&list, "0.5.0").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_release_missing_from_the_list_is_found_through_latest() {
+        let list = Ok(serde_json::json!([release("v0.9.0", false, Some(HASH))]));
+        let latest = Ok(release("v0.9.1", false, Some(HASH)));
+        let all = super::merged(list, latest).unwrap();
+        assert_eq!(super::newest(&all, "0.9.0").unwrap().unwrap().version, "0.9.1");
+    }
+
+    #[test]
+    fn either_source_alone_is_enough_and_both_failing_is_an_error() {
+        let only_list = super::merged(Ok(serde_json::json!([release("v0.5.0", false, Some(HASH))])), Err("x".into())).unwrap();
+        assert_eq!(super::newest(&only_list, "0.4.0").unwrap().unwrap().version, "0.5.0");
+        let only_latest = super::merged(Err("x".into()), Ok(release("v0.5.0", false, Some(HASH)))).unwrap();
+        assert_eq!(super::newest(&only_latest, "0.4.0").unwrap().unwrap().version, "0.5.0");
+        assert!(super::merged(Err("a".into()), Err("b".into())).is_err());
     }
 
     #[test]
