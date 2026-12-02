@@ -325,6 +325,10 @@ pub struct MediaInfo {
     pub has_audio: bool,
 }
 
+pub fn stamp_now() -> u128 {
+    stamp()
+}
+
 fn stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -520,6 +524,9 @@ pub struct Overlay {
     /// Seconds into the original clip.
     pub start: f64,
     pub end: f64,
+    /// How the picture moves, fades, blurs while shown (times from `start`).
+    #[serde(default)]
+    pub fx: crate::animfx::Fx,
 }
 
 #[derive(Deserialize)]
@@ -552,10 +559,106 @@ pub struct ExportRequest {
     /// and zoom (clip seconds). Empty: the whole trimmed clip, as recorded.
     #[serde(default)]
     pub sections: Vec<Section>,
+    /// Videos added as extra length: played after the edited clip (a gap before
+    /// one is black + silence). Empty: the export ends with the clip.
+    #[serde(default)]
+    pub extras: Vec<Extra>,
+}
+
+/// A video added after the clip (from `import_media`, so inside the media folder).
+#[derive(Deserialize, Debug, Clone)]
+pub struct Extra {
+    pub path: String,
+    /// Where in its file it starts, and how much of it is used, seconds.
+    #[serde(default)]
+    pub offset: f64,
+    pub dur: f64,
+    /// Seconds after the edited clip ends (a gap in between is black + silence).
+    pub start: f64,
+    /// "fit" (black bars) or "fill" (crop to cover).
+    #[serde(default)]
+    pub fit: String,
+    /// 0-200 %.
+    pub volume: f64,
+    pub has_audio: bool,
+    /// How the picture is animated over the part (start/end animation, loop, transition).
+    #[serde(default)]
+    pub fx: crate::animfx::Fx,
+}
+
+/// The extras as timeline clips (their ffmpeg inputs start at `first_input`, in order).
+fn extras_as_clips(extras: &[Extra], first_input: usize) -> Vec<crate::timeline::TlClip> {
+    extras
+        .iter()
+        .enumerate()
+        .map(|(i, e)| crate::timeline::TlClip {
+            input: first_input + i,
+            from: e.offset.max(0.0),
+            to: e.offset.max(0.0) + e.dur.max(0.1),
+            start: e.start.max(0.0),
+            speed: 1.0,
+            zoom: 1.0,
+            fit: e.fit.clone(),
+            volume: e.volume.clamp(0.0, 200.0),
+            mute: e.volume <= 0.0,
+            has_audio: e.has_audio,
+            fx: e.fx.clone(),
+        })
+        .collect()
+}
+
+/// Filters that join the finished clip (`video`, `audio`, `body` seconds long) and
+/// the extras into `[vx]` / `[ax]`. Returns them and the new total length.
+fn extras_filters(extras: &[Extra], first_input: usize, video: &str, audio: Option<&str>, body: f64, cw: u32, ch: u32, fps: u32) -> (Vec<String>, f64) {
+    let (mut f, tail) = crate::timeline::timeline_filters(&extras_as_clips(extras, first_input), cw, ch, fps);
+    f.push(format!("[{video}]fps={fps},setsar=1[mv]"));
+    f.push(match audio {
+        Some(a) => format!("[{a}]aresample=48000,aformat=channel_layouts=stereo[ma]"),
+        None => format!("anullsrc=r=48000:cl=stereo,atrim=duration={body:.3},asetpts=PTS-STARTPTS[ma]"),
+    });
+    f.push("[mv][ma][vtl][atl]concat=n=2:v=1:a=1[vx][ax]".to_string());
+    (f, body + tail)
+}
+
+/// Longest filter graph passed on the command line (Windows allows ~32 000 characters in all).
+const MAX_INLINE_GRAPH: usize = 16_000;
+
+/// The filter graph as an FFmpeg argument: inline when short, else a temporary
+/// file (animated clips make long graphs). The file is removed when this drops.
+struct GraphArg {
+    inline: Option<String>,
+    file: Option<PathBuf>,
+}
+
+impl GraphArg {
+    fn new(graph: &str) -> Result<Self, String> {
+        if graph.len() <= MAX_INLINE_GRAPH {
+            return Ok(Self { inline: Some(graph.to_string()), file: None });
+        }
+        let path = std::env::temp_dir().join(format!("archy-graph-{}-{}.txt", std::process::id(), graph.len()));
+        std::fs::write(&path, graph).map_err(|e| format!("Could not write the export plan: {e}"))?;
+        Ok(Self { inline: None, file: Some(path) })
+    }
+
+    fn add_to(&self, cmd: &mut Command) {
+        match (&self.inline, &self.file) {
+            (Some(g), _) => cmd.args(["-filter_complex", g]),
+            (None, Some(f)) => cmd.arg("-/filter_complex").arg(f),
+            (None, None) => &mut *cmd,
+        };
+    }
+}
+
+impl Drop for GraphArg {
+    fn drop(&mut self) {
+        if let Some(f) = &self.file {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 /// One kept part of the clip.
-#[derive(Deserialize, Debug, Clone, Copy)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct Section {
     pub start: f64,
     pub end: f64,
@@ -563,7 +666,18 @@ pub struct Section {
     pub speed: f64,
     /// 1 = whole picture, 2 = twice as close (centred).
     pub zoom: f64,
+    /// This part's sound level, 0 (muted) to 2.
+    #[serde(default = "unit_volume")]
+    pub volume: f64,
+    /// Seconds of black picture and silence placed before this part (a gap on the timeline).
+    #[serde(default)]
+    pub gap: f64,
+    /// How the picture is animated over this part (times start at 0 at the part's start).
+    #[serde(default)]
+    pub fx: crate::animfx::Fx,
 }
+
+fn unit_volume() -> f64 { 1.0 }
 
 /// `atempo` steps for `speed` (each step must be 0.5-2): 0.25 = two halvings.
 fn tempo_chain(speed: f64) -> String {
@@ -594,6 +708,9 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
             end: (c.end - req.start).clamp(0.0, length),
             speed: c.speed.clamp(0.25, 4.0),
             zoom: c.zoom.clamp(1.0, 4.0),
+            volume: c.volume.clamp(0.0, 2.0),
+            gap: c.gap.clamp(0.0, 3600.0),
+            fx: c.fx.clone(),
         })
         .filter(|c| c.end - c.start > 0.05)
         .collect();
@@ -601,13 +718,16 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
         && v[0].start < 0.05
         && v[0].end > length - 0.05
         && (v[0].speed - 1.0).abs() < 1e-6
-        && (v[0].zoom - 1.0).abs() < 1e-6;
+        && (v[0].zoom - 1.0).abs() < 1e-6
+        && (v[0].volume - 1.0).abs() < 1e-6
+        && v[0].gap < 0.05
+        && v[0].fx.keys.is_empty();
     if v.is_empty() || plain { None } else { Some(v) }
 }
 
 /// Filters that cut `video` (and `audio`) into the sections, apply speed and
 /// zoom, and join them. Returns the filters and the new video/audio labels.
-fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u32, ch: u32) -> (Vec<String>, String, Option<String>) {
+fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u32, ch: u32, fps: u32) -> (Vec<String>, String, Option<String>) {
     let n = sections.len();
     let mut f = Vec::new();
     let vin: Vec<String> = if n == 1 {
@@ -625,27 +745,40 @@ fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u
         }
     });
     let mut joined = String::new();
+    let any_gap = sections.iter().any(|c| c.gap >= 0.05);
+    let segs = n + sections.iter().filter(|c| c.gap >= 0.05).count();
     for (i, c) in sections.iter().enumerate() {
+        if c.gap >= 0.05 {
+            // A gap on the timeline: black picture and silence of that length.
+            f.push(format!("color=c=black:s={cw}x{ch}:r=30:d={:.3},setsar=1[gv{i}]", c.gap));
+            joined.push_str(&format!("[gv{i}]"));
+            if ain.is_some() {
+                f.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={:.3},asetpts=PTS-STARTPTS[ga{i}]", c.gap));
+                joined.push_str(&format!("[ga{i}]"));
+            }
+        }
         let zoom = if c.zoom > 1.001 {
             format!(",crop=iw/{z:.3}:ih/{z:.3},scale={cw}:{ch}", z = c.zoom)
         } else {
             String::new()
         };
         f.push(format!(
-            "[{}]trim=start={:.3}:end={:.3},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1[pv{i}]",
-            vin[i], c.start, c.end, c.speed
+            "[{}]trim=start={:.3}:end={:.3},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1{}[pv{i}]",
+            vin[i], c.start, c.end, c.speed, crate::animfx::fx_filter(&c.fx, cw, ch, fps)
         ));
         joined.push_str(&format!("[pv{i}]"));
         if let Some(ain) = &ain {
             let tempo = tempo_chain(c.speed);
             let tempo = if tempo.is_empty() { String::new() } else { format!(",{tempo}") };
+            let tempo = if (c.volume - 1.0).abs() > 1e-6 { format!("{tempo},volume={:.3}", c.volume) } else { tempo };
+            let tempo = if any_gap { format!("{tempo},aresample=48000,aformat=channel_layouts=stereo") } else { tempo };
             f.push(format!("[{}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS{tempo}[pa{i}]", ain[i], c.start, c.end));
             joined.push_str(&format!("[pa{i}]"));
         }
     }
     let a = if ain.is_some() { 1 } else { 0 };
     let out_a = ain.as_ref().map(|_| "asec".to_string());
-    f.push(format!("{joined}concat=n={n}:v=1:a={a}[vsec]{}", if a == 1 { "[asec]" } else { "" }));
+    f.push(format!("{joined}concat=n={segs}:v=1:a={a}[vsec]{}", if a == 1 { "[asec]" } else { "" }));
     (f, "vsec".to_string(), out_a)
 }
 
@@ -731,6 +864,48 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
     let mut media_audio: Vec<String> = Vec::new();
     let (cw, ch) = clip_size(src)?;
     let media_root = media_dir().canonicalize().ok();
+    // One mixed audio track (what every player plays). Track 1 already holds
+    // everything you heard, so the others are added on top only when turned up.
+    let active: Vec<(usize, i32)> = req
+        .volumes
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != 0)
+        .map(|(i, v)| (i, (*v).clamp(-200, 200)))
+        .collect();
+    let mut audio_out: Option<String> = None;
+    if !gif && !active.is_empty() {
+        let mut labels = String::new();
+        for (i, v) in &active {
+            graph.push(format!("[0:a:{i}]volume={:.2}[a{i}]", *v as f32 / 100.0));
+            labels.push_str(&format!("[a{i}]"));
+        }
+        let loud = active.len() > 1 || active.iter().any(|(_, v)| v.abs() > 100);
+        let mix = if active.len() > 1 {
+            format!("{labels}amix=inputs={}:normalize=0:duration=longest", active.len())
+        } else {
+            format!("{labels}anull")
+        };
+        // Round off peaks instead of clipping when tracks add up past full scale.
+        let limit = if loud { ",alimiter=limit=0.97:level=false" } else { "" };
+        graph.push(format!("{mix}{limit}[aout]"));
+        audio_out = Some("aout".into());
+    }
+
+    // Sections (split, speed, zoom) come first: everything laid on top after
+    // this (videos, text, images, sounds) is placed in the finished timeline,
+    // exactly where the editor shows it.
+    let mut out_length = length;
+    if let Some(secs) = kept_sections(req, length) {
+        out_length = secs.iter().map(|c| (c.end - c.start) / c.speed + c.gap).sum::<f64>().max(0.1);
+        let (filters, v, a) = section_filters(&secs, &last, audio_out.as_deref(), cw, ch, info(src)?.fps.round().clamp(1.0, 120.0) as u32);
+        graph.extend(filters);
+        last = v;
+        if a.is_some() {
+            audio_out = a;
+        }
+    }
+
     // Videos and GIFs first (bottom layers), each looped to fill its span.
     for m in &req.media {
         let path = PathBuf::from(&m.path);
@@ -742,8 +917,8 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
         if sound_only && (gif || m.volume == 0) {
             continue; // nothing to see, nothing to hear
         }
-        let (a, b) = (m.start - req.start, m.end - req.start);
-        if b <= 0.0 || a >= length {
+        let (a, b) = (m.start, m.end);
+        if b <= 0.0 || a >= out_length {
             continue;
         }
         let span = m.end - m.start;
@@ -789,55 +964,59 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
             .map_err(|_| "a caption image was damaged")?;
         let file = work.join(format!("caption{i}.png"));
         std::fs::write(&file, png).map_err(|e| e.to_string())?;
-        inputs.push((Vec::new(), file));
+        let (a, b) = (c.start.max(0.0), c.end.max(0.0));
+        let ofps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
+        let moving = crate::animfx::overlay_filter(&c.fx, cw, ch, ofps);
+        // A moving picture is a looped still that lasts as long as it is shown.
+        let opts = if moving.is_some() {
+            ["-loop", "1", "-framerate", &ofps.to_string(), "-t", &format!("{:.3}", (b - a).max(0.04))].map(String::from).to_vec()
+        } else {
+            Vec::new()
+        };
+        inputs.push((opts, file));
         let k = inputs.len();
-        let (a, b) = ((c.start - req.start).max(0.0), (c.end - req.start).max(0.0));
         layer += 1;
         let next = format!("v{layer}");
-        graph.push(format!("[{last}][{k}:v]overlay=0:0:enable='between(t,{a:.3},{b:.3})'[{next}]"));
+        let src_label = match moving {
+            Some(chain) => {
+                graph.push(format!("[{k}:v]{chain},setpts=PTS-STARTPTS+{a:.3}/TB[ov{k}]"));
+                format!("[ov{k}]")
+            }
+            None => format!("[{k}:v]"),
+        };
+        graph.push(format!("[{last}]{src_label}overlay=0:0:enable='between(t,{a:.3},{b:.3})'[{next}]"));
         last = next;
     }
-    // One mixed audio track (what every player plays). Track 1 already holds
-    // everything you heard, so the others are added on top only when turned up.
-    let active: Vec<(usize, i32)> = req
-        .volumes
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v != 0)
-        .map(|(i, v)| (i, (*v).clamp(-200, 200)))
-        .collect();
-    let has_audio = !gif && (!active.is_empty() || !media_audio.is_empty());
-    if has_audio {
-        let mut labels = String::new();
-        for (i, v) in &active {
-            graph.push(format!("[0:a:{i}]volume={:.2}[a{i}]", *v as f32 / 100.0));
-            labels.push_str(&format!("[a{i}]"));
-        }
-        let inputs_n = active.len() + media_audio.len();
+    // Sounds laid on the timeline join the clip's own sound.
+    if !media_audio.is_empty() {
+        let mut labels = audio_out.as_ref().map(|a| format!("[{a}]")).unwrap_or_default();
         labels.push_str(&media_audio.concat());
-        let loud = inputs_n > 1 || active.iter().any(|(_, v)| v.abs() > 100);
-        let mix = if inputs_n > 1 {
-            format!("{labels}amix=inputs={inputs_n}:normalize=0:duration=longest")
-        } else {
-            format!("{labels}anull")
-        };
-        // Round off peaks instead of clipping when tracks add up past full scale.
-        let limit = if loud { ",alimiter=limit=0.97:level=false" } else { "" };
-        graph.push(format!("{mix}{limit}[aout]"));
+        let n = media_audio.len() + audio_out.is_some() as usize;
+        let mix = if n > 1 { format!("{labels}amix=inputs={n}:normalize=0:duration=longest,alimiter=limit=0.97:level=false") } else { format!("{labels}anull") };
+        graph.push(format!("{mix}[amixed]"));
+        audio_out = Some("amixed".into());
     }
-
-    // Sections (split, speed, zoom) come after text and images, so those keep
-    // their place in the picture and speed up or slow down with the clip.
-    let mut audio_out = "aout".to_string();
-    let mut out_length = length;
-    if let Some(secs) = kept_sections(req, length) {
-        out_length = secs.iter().map(|c| (c.end - c.start) / c.speed).sum::<f64>().max(0.1);
-        let (filters, v, a) = section_filters(&secs, &last, has_audio.then_some("aout"), cw, ch);
-        graph.extend(filters);
-        last = v;
-        if let Some(a) = a {
-            audio_out = a;
+    let has_audio = audio_out.is_some();
+    let mut audio_out = audio_out.unwrap_or_else(|| "aout".into());
+    // Extra videos play after the edited clip; gaps are black and silent.
+    let mut audio_on = has_audio;
+    if !req.extras.is_empty() {
+        for e in &req.extras {
+            let path = PathBuf::from(&e.path);
+            let inside = path.canonicalize().ok().zip(media_root.clone()).is_some_and(|(p, r)| p.starts_with(r));
+            if !inside {
+                return Err("a video added to the timeline couldn't be found; add it again".into());
+            }
+            inputs.push((Vec::new(), path));
         }
+        let fps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
+        let first = inputs.len() - req.extras.len() + 1; // +1: the clip itself is input 0
+        let (filters, total) = extras_filters(&req.extras, first, &last, has_audio.then_some(audio_out.as_str()), out_length, cw, ch, fps);
+        graph.extend(filters);
+        last = "vx".into();
+        audio_out = "ax".into();
+        audio_on = !gif;
+        out_length = total;
     }
     // The crop comes last, so text and images placed inside the frame stay put.
     if let Some(c) = &req.crop {
@@ -855,7 +1034,7 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
         graph.push(format!("[{last}]format=yuv420p[vout]"));
     }
 
-    if mp3 && !has_audio {
+    if mp3 && !audio_on {
         return Err("there's no sound to export; turn a track up first".into());
     }
     let encoders: Vec<&'static str> = if gif {
@@ -874,6 +1053,7 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
     CANCEL.store(false, Ordering::Release);
     let _busy = BusyGuard;
     let mut last_error = String::new();
+    let graph_arg = GraphArg::new(&graph.join(";"))?;
     for enc in encoders {
         let mut cmd = tool("ffmpeg.exe")?;
         cmd.args(["-y", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1"]);
@@ -881,7 +1061,7 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
         for (opts, path) in &inputs {
             cmd.args(opts).arg("-i").arg(path);
         }
-        cmd.args(["-filter_complex", &graph.join(";")]);
+        graph_arg.add_to(&mut cmd);
         if !mp3 {
             cmd.args(["-map", "[vout]"]);
         }
@@ -893,7 +1073,7 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
             cmd.args(["-loop", "0"]);
         } else {
             cmd.args(["-c:v", enc]).args(encoder_args(enc));
-            if has_audio {
+            if audio_on {
                 cmd.args(["-map", &format!("[{audio_out}]"), "-c:a", "aac", "-b:a", "160k"]);
             }
             cmd.args(["-movflags", "+faststart"]);
@@ -1085,6 +1265,17 @@ pub fn compress(src: &Path, target: u64, progress: &dyn Fn(f64)) -> Result<PathB
 #[cfg(test)]
 mod tests {
     #[test]
+    fn short_graph_goes_inline_and_long_graph_goes_to_a_temp_file_removed_on_drop() {
+        let short = super::GraphArg::new("a;b").unwrap();
+        assert!(short.inline.is_some() && short.file.is_none());
+        let long = super::GraphArg::new(&"x".repeat(super::MAX_INLINE_GRAPH + 1)).unwrap();
+        let path = long.file.clone().expect("long graph uses a file");
+        assert!(path.exists() && long.inline.is_none());
+        drop(long);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn speed_becomes_valid_atempo_steps() {
         assert_eq!(super::tempo_chain(1.0), "");
         assert_eq!(super::tempo_chain(0.5), "atempo=0.5000");
@@ -1095,10 +1286,10 @@ mod tests {
     #[test]
     fn sections_split_slow_and_zoom() {
         let secs = [
-            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0 },
-            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0 },
+            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default() },
         ];
-        let (f, v, a) = super::section_filters(&secs, "v3", Some("aout"), 1920, 1080);
+        let (f, v, a) = super::section_filters(&secs, "v3", Some("aout"), 1920, 1080, 30);
         assert_eq!((v.as_str(), a.as_deref()), ("vsec", Some("asec")));
         assert_eq!(f[0], "[v3]split=2[sv0][sv1]");
         assert_eq!(f[1], "[aout]asplit=2[sa0][sa1]");
@@ -1106,20 +1297,35 @@ mod tests {
         assert!(f[5].contains("atempo=0.5000"));
         assert_eq!(f.last().unwrap(), "[pv0][pa0][pv1][pa1]concat=n=2:v=1:a=1[vsec][asec]");
         // A GIF has no sound.
-        let (f, _, a) = super::section_filters(&secs[..1], "v0", None, 640, 360);
+        let (f, _, a) = super::section_filters(&secs[..1], "v0", None, 640, 360, 30);
         assert!(a.is_none());
         assert_eq!(f.last().unwrap(), "[pv0]concat=n=1:v=1:a=0[vsec]");
+    }
+
+    #[test]
+    fn a_gap_becomes_black_and_silence_before_its_section() {
+        let secs = [
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default() },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+        ];
+        let (f, _, _) = super::section_filters(&secs, "v3", Some("aout"), 1280, 720, 30);
+        assert!(f.iter().any(|x| x.starts_with("color=c=black:s=1280x720:r=30:d=1.500") && x.ends_with("[gv0]")));
+        assert!(f.iter().any(|x| x.starts_with("anullsrc") && x.contains("duration=1.500") && x.ends_with("[ga0]")));
+        assert_eq!(f.last().unwrap(), "[gv0][ga0][pv0][pa0][pv1][pa1]concat=n=3:v=1:a=1[vsec][asec]");
+        // No sound in the clip: only a black picture.
+        let (f, _, _) = super::section_filters(&secs[..1], "v0", None, 640, 360, 30);
+        assert_eq!(f.last().unwrap(), "[gv0][pv0]concat=n=2:v=1:a=0[vsec]");
     }
 
     #[test]
     fn sections_keep_the_given_order_and_allow_repeats() {
         // Rearranged parts: later footage first, and one part used twice.
         let secs = [
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0 },
-            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0 },
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0 },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
         ];
-        let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1280, 720);
+        let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1280, 720, 30);
         assert!(f.iter().any(|l| l.contains("trim=start=4.000:end=6.000")));
         assert_eq!(f.last().unwrap(), "[pv0][pa0][pv1][pa1][pv2][pa2]concat=n=3:v=1:a=1[vsec][asec]");
         let first = f.iter().position(|l| l.contains("trim=start=4.000")).unwrap();
@@ -1217,6 +1423,108 @@ mod export_tests {
         }
     }
 
+    /// Real FFmpeg run: animated parts and imports must encode (inline and long-graph file paths).
+    #[test]
+    #[ignore]
+    fn exports_animations() {
+        let work = std::env::temp_dir().join("archy-anim-test");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let src = work.join("src.mp4");
+        let ok = tool("ffmpeg.exe").unwrap()
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=8:size=640x360:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-shortest", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let imp = work.join("imp.mp4");
+        let ok = tool("ffmpeg.exe").unwrap()
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "smptebars=duration=3:size=320x240:rate=30", "-pix_fmt", "yuv420p"])
+            .arg(&imp)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let staged = stage_media("imp.mp4", &std::fs::read(&imp).unwrap()).unwrap();
+        let imp = finish_media(&staged.path, 0.0, staged.duration).unwrap().path;
+        // Fade in over 1 s, slide in from the left; then a slow shake with 200 samples (long graph).
+        let fade: Vec<[f64; 17]> = vec![[0.0, 0.0, -0.5, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0], [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0]];
+        let n_keys: usize = std::env::var("ARCHY_ANIM_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+        let shake: Vec<[f64; 17]> = (0..n_keys).map(|i| [i as f64 * 5.0 / n_keys as f64, 1.0, (i as f64 * 0.9).sin() * 0.04, 0.0, 1.0, 1.0, 0.0, (i as f64 * 0.5).sin() * 0.1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0]).collect();
+        // Wipe from the left (visible box grows) with blur fading out, 2 s.
+        let wipe: Vec<[f64; 17]> = vec![
+            [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.03, 0.9, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0],
+        ];
+        // A red box overlay that fades in, drifts right and un-blurs, 1 s to 4 s.
+        let ov = work.join("ov.png");
+        let ok = tool("ffmpeg.exe").unwrap()
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=200x100,format=rgba,pad=640:360:220:130:color=black@0", "-frames:v", "1"])
+            .arg(&ov)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let overlay_fx = crate::animfx::Fx {
+            keys: vec![
+                [0.0, 0.0, -0.2, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.03, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0],
+                [1.5, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0],
+            ],
+            pivot: Some([0.5, 0.5]),
+        };
+        let only = std::env::var("ARCHY_ANIM_ONLY").unwrap_or_default();
+        let mut req = ExportRequest {
+            path: String::new(),
+            start: 0.0,
+            end: 8.0,
+            volumes: vec![100],
+            overlays: Vec::new(),
+            format: "mp4".into(),
+            gif_width: 480,
+            gif_fps: 15,
+            to_clipboard: false,
+            save_to: None,
+            media: Vec::new(),
+            crop: None,
+            sections: vec![
+                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None } },
+                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None } },
+            ],
+            extras: vec![Extra {
+                path: imp,
+                offset: 0.0,
+                dur: 3.0,
+                start: 0.0,
+                fit: "fit".into(),
+                volume: 100.0,
+                has_audio: false,
+                fx: crate::animfx::Fx { keys: vec![[0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.3, 0.3, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0]], pivot: None },
+            }],
+        };
+        match only.as_str() {
+            "fade" => { req.sections.truncate(1); req.extras.clear(); }
+            "overlay" => {
+                use base64::Engine as _;
+                req.sections.truncate(1);
+                req.sections[0].fx = Default::default();
+                req.extras.clear();
+                let png = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&ov).unwrap());
+                req.overlays.push(Overlay { png, start: 1.0, end: 3.0, fx: overlay_fx.clone() });
+            }
+            "wipe" => { req.sections.truncate(1); req.sections[0].fx = crate::animfx::Fx { keys: wipe.clone(), pivot: None }; req.extras.clear(); }
+            "shake" => { req.sections.remove(0); req.extras.clear(); }
+            "extra" => { req.sections.iter_mut().for_each(|s| s.fx = Default::default()); }
+            _ => {}
+        }
+        let t0 = std::time::Instant::now();
+        let out = export(&src, &req, &|_| {}).unwrap();
+        let took = t0.elapsed();
+        let o = info(&out).unwrap();
+        println!("animated export: {:.2} s {}x{} in {} ms", o.duration, o.width, o.height, took.as_millis());
+        if only.is_empty() {
+            assert!((o.duration - 11.0).abs() < 0.4, "{}", o.duration);
+        }
+        let _ = std::fs::copy(&out, work.join("animated.mp4"));
+    }
+
     #[test]
     #[ignore]
     fn exports() {
@@ -1266,7 +1574,7 @@ mod export_tests {
             start: 2.0,
             end: 7.0,
             volumes: clip_info.tracks.iter().enumerate().map(|(i, _)| if i == 0 { 150 } else { 50 }).collect(),
-            overlays: vec![Overlay { png, start: 3.0, end: 5.0 }],
+            overlays: vec![Overlay { png, start: 3.0, end: 5.0, fx: Default::default() }],
             format: "mp4".into(),
             gif_width: 480,
             gif_fps: 15,
@@ -1275,6 +1583,7 @@ mod export_tests {
             media: Vec::new(),
             crop: None,
             sections: Vec::new(),
+            extras: Vec::new(),
         };
         let last = std::cell::Cell::new(0.0);
         let mp4 = export(&src, &req, &|p| last.set(p)).unwrap();
@@ -1295,8 +1604,8 @@ mod export_tests {
         // Split + slow motion + zoom: 1.5 s as is, then 2 s at half speed (4 s): 5.5 s.
         req.crop = None;
         req.sections = vec![
-            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0 },
-            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0 },
+            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default() },
         ];
         let cut = export(&src, &req, &|_| {}).unwrap();
         let c = info(&cut).unwrap();
@@ -1389,5 +1698,47 @@ mod export_tests {
         if std::env::var_os("ARCHY_KEEP").is_none() {
             let _ = std::fs::remove_dir_all(&work);
         }
+    }
+}
+
+#[cfg(test)]
+mod extras_tests {
+    use super::*;
+
+    fn extra(start: f64, has_audio: bool) -> Extra {
+        Extra { path: "x.mp4".into(), offset: 0.0, dur: 4.0, start, fit: "fit".into(), volume: 100.0, has_audio, fx: Default::default() }
+    }
+
+    #[test]
+    fn extra_after_clip_joins_without_gap() {
+        let (f, total) = extras_filters(&[extra(0.0, true)], 1, "v3", Some("aout"), 10.0, 1280, 720, 30);
+        assert!((total - 14.0).abs() < 1e-9);
+        assert!(f.last().unwrap().contains("[mv][ma][vtl][atl]concat=n=2"));
+        assert!(f.iter().any(|s| s.starts_with("[1:v]trim")));
+        assert!(!f.iter().any(|s| s.contains("color=c=black")));
+    }
+
+    #[test]
+    fn gap_before_extra_is_black_and_counted() {
+        let (f, total) = extras_filters(&[extra(3.0, true)], 1, "v0", None, 5.0, 640, 360, 30);
+        assert!((total - 12.0).abs() < 1e-9);
+        assert!(f.iter().any(|s| s.starts_with("color=c=black:s=640x360")));
+        // No sound on the clip: silence is made for its length.
+        assert!(f.iter().any(|s| s.starts_with("anullsrc") && s.contains("duration=5.000") && s.ends_with("[ma]")));
+    }
+
+    #[test]
+    fn silent_extra_gets_silence_and_mute_at_zero_volume() {
+        let clips = extras_as_clips(&[extra(0.0, false), Extra { volume: 0.0, ..extra(0.0, true) }], 2);
+        assert_eq!((clips[0].input, clips[1].input), (2, 3));
+        assert!(!clips[0].has_audio && clips[1].mute);
+    }
+
+    #[test]
+    fn fill_extra_crops_to_cover() {
+        let mut e = extra(0.0, true);
+        e.fit = "fill".into();
+        let (f, _) = extras_filters(&[e], 1, "v0", Some("aout"), 2.0, 100, 100, 30);
+        assert!(f[0].contains("crop=100:100"));
     }
 }

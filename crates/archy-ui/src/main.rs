@@ -6,8 +6,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod animfx;
 mod captions;
 mod editor;
+mod projects;
+mod timeline;
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -741,6 +744,72 @@ async fn stage_media(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result
     Ok(staged)
 }
 
+// ---------- projects (shareable .archyproj bundles) ----------
+
+fn save_folder() -> PathBuf {
+    Settings::load().0.save_folder
+}
+
+/// Saves the edit and every file it uses into one bundle in the Projects folder.
+#[tauri::command]
+async fn save_project(name: String, state: String, files: Vec<String>, replace: Option<String>) -> Result<projects::ProjectEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || projects::save(&save_folder(), &name, &state, &files, replace.as_deref()))
+        .await
+        .map_err(|_| "couldn't save the project".to_string())?
+}
+
+#[tauri::command]
+async fn list_projects() -> Vec<projects::ProjectEntry> {
+    tauri::async_runtime::spawn_blocking(|| projects::list(&save_folder())).await.unwrap_or_default()
+}
+
+/// Unpacks a project; the window then rebuilds the edit from `state` and the unpacked files.
+#[tauri::command]
+async fn open_project(app: AppHandle, path: String) -> Result<projects::OpenedProject, String> {
+    let root = save_folder();
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        projects::open(Path::new(&path), &root, &editor::media_dir(), editor::stamp_now())
+    })
+    .await
+    .map_err(|_| "couldn't open the project".to_string())??;
+    allow_folder(&app, &projects::dir(&save_folder()));
+    allow_folder(&app, &editor::media_dir());
+    Ok(opened)
+}
+
+/// A project someone sent you: raw bytes, name in the `x-name` header.
+#[tauri::command]
+async fn import_project(request: tauri::ipc::Request<'_>) -> Result<projects::ProjectEntry, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("no file was sent".into());
+    };
+    let name = request.headers().get("x-name").and_then(|v| v.to_str().ok()).map(percent_decode).unwrap_or_else(|| "Project".into());
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || projects::import(&save_folder(), &name, &bytes))
+        .await
+        .map_err(|_| "couldn't add the project".to_string())?
+}
+
+fn project_path(path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path);
+    if projects::is_bundle(&p, &projects::dir(&save_folder())) { Ok(p) } else { Err("that isn't one of your Archy projects".into()) }
+}
+
+#[tauri::command]
+fn reveal_project(path: String) -> Result<(), String> {
+    let p = project_path(&path)?;
+    explorer(&format!("/select,\"{}\"", p.display()))
+}
+
+/// Moves a project to the Recycle Bin (recoverable).
+#[tauri::command]
+async fn recycle_project(path: String) -> Result<(), String> {
+    let p = project_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || archy_core::files::recycle(&p).map_err(|e| e.to_string()))
+        .await
+        .map_err(|_| "couldn't delete it".to_string())?
+}
+
 /// A copy of a staged file the trim popup can play (for formats the window can't).
 #[tauri::command]
 async fn trim_preview(path: String) -> Result<String, String> {
@@ -1027,7 +1096,10 @@ async fn voice_child(
             .stdin(std::process::Stdio::piped())
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .spawn()
-            .map_err(|e| format!("{}: {e}", exe.display()))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => format!("{what} can't start: archy.exe isn't next to the editor ({}). Reinstall or update Archy.", exe.display()),
+                _ => format!("{what} can't start: {e} ({})", exe.display()),
+            })?;
         let stdout = child.stdout.take().ok_or(format!("no output from {what}"))?;
         if let Ok(mut input) = VOICE_INPUT.lock() {
             *input = child.stdin.take();
@@ -1208,6 +1280,12 @@ fn main() {
             stage_media,
             trim_preview,
             finish_media,
+            save_project,
+            list_projects,
+            open_project,
+            import_project,
+            reveal_project,
+            recycle_project,
             audio_devices,
             playing_apps,
             app_icon,

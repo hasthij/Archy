@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="hybrid.css">
 <script src="theme.js"></script>
 <script src="app.js" defer></script>
+<script src="clips.js" defer></script>
 <script src="editor.js" defer></script>
 <script src="welcome.js" defer></script>
 </head>
@@ -74,6 +75,10 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
     <button class="nav rail-btn" data-view="editor" aria-label="Editor" title="Editor">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg>
       <span>Editor</span>
+    </button>
+    <button class="nav rail-btn" data-view="projects" aria-label="Projects" title="Projects">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7.5l9 4.5 9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></svg>
+      <span>Projects</span>
     </button>
     <button class="nav rail-btn" data-view="recording" data-group="settings" aria-label="Settings" title="Settings">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
@@ -163,6 +168,24 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
             <div class="t2">Recent clips</div>
             <div class="row2" id="ed-recent-row"></div>
           </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-projects" hidden>
+        <div class="pj">
+          <div class="pj-head">
+            <div>
+              <h1 class="pj-title">Projects</h1>
+              <p class="sm">Save an edit from the editor and it lands here with all its clips inside one file. Send that file to a friend and they open it with everything, ready to keep editing.</p>
+            </div>
+            <div class="btns">
+              <button class="btn" id="pj-import">Import a project…</button>
+              <button class="btn" id="pj-folder">Open folder</button>
+            </div>
+          </div>
+          <input type="file" id="pj-file" accept=".archyproj" hidden>
+          <div class="pj-list" id="pj-list"></div>
+          <div class="empty" id="pj-empty" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7.5l9 4.5 9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></svg><div class="t1">No projects yet</div><div class="sub">Open a clip in the editor and press Save project.</div></div>
         </div>
       </section>
 

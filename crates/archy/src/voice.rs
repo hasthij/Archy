@@ -591,7 +591,7 @@ fn captions(args: &[String]) -> Result<(), String> {
             .stderr(std::process::Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()
-            .map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+            .map_err(|e| format!("couldn't run ffmpeg ({}): {e}", ffmpeg))?;
         let mut bytes = Vec::new();
         child.stdout.take().ok_or("no audio from ffmpeg")?.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         let _ = child.wait();

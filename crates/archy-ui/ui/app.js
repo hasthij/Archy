@@ -68,7 +68,8 @@ function show(name) {
   // Editing a clip: stay put unless the user agrees to drop their unsaved work.
   if (window.editorOpen?.() && name !== "editor") {
     if (window.editorBusy?.()) { toast("Exporting: wait for it to finish first"); return; }
-    askConfirm("Leave the editor?", "Your unsaved edits will be lost.", "Leave editor", () => { window.closeEditor(); show(name); });
+    if (!window.editorUnsaved?.()) { window.closeEditor(); show(name); return; }
+    askConfirm("Leave the editor?", "This project has changes you haven't saved. Use Save project first, or leave and lose them.", "Leave without saving", () => { window.closeEditor(); show(name); });
     return;
   }
   view = name;
@@ -85,7 +86,35 @@ function show(name) {
   if (name === "clips") loadClips();
   if (name === "home") loadClips().then(renderHome);
   if (name === "editor") renderEdRecent();
+  if (name === "projects") loadProjects();
 }
+
+// ---------- projects ----------
+const fmtLen = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+async function loadProjects() {
+  let list; try { list = await invoke("list_projects"); } catch { list = []; }
+  $("#pj-empty").hidden = list.length > 0;
+  $("#pj-list").replaceChildren(...list.map((p) => el("div", { class: "pj-row" },
+    el("div", { class: "pj-info" },
+      el("div", { class: "pj-name", text: p.name }),
+      el("div", { class: "pj-sub", text: `${when(p.modified)} · ${p.files} clip${p.files === 1 ? "" : "s"} inside${p.duration ? ` · ${fmtLen(p.duration)}` : ""} · ${MB(p.bytes)}` })),
+    el("div", { class: "pj-act" },
+      el("button", { class: "btn primary", text: "Open", onclick: () => { show("editor"); window.openProject(p.path); } }),
+      el("button", { class: "btn", text: "Show file", title: "Find the file to send to someone", onclick: () => invoke("reveal_project", { path: p.path }).catch((x) => toast(String(x))) }),
+      el("button", { class: "btn", text: "Delete", onclick: () => askConfirm(`Delete ${p.name}?`, "The project file goes to the Recycle Bin. The clips in your library are not touched.", "Delete",
+        async () => { try { await invoke("recycle_project", { path: p.path }); toast("Project deleted. It is in the Recycle Bin"); loadProjects(); } catch (x) { toast(String(x)); } }) })))));
+}
+window.loadProjects = loadProjects;
+$("#pj-folder").addEventListener("click", () => invoke("open_clips_folder").catch((x) => toast(String(x))));
+$("#pj-import").addEventListener("click", () => $("#pj-file").click());
+$("#pj-file").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (!f) return;
+  try {
+    const p = await invoke("import_project", await f.arrayBuffer(), { headers: { "x-name": encodeURIComponent(f.name) } });
+    toast(`Added ${p.name}`); loadProjects();
+  } catch (x) { toast(String(x)); }
+});
 
 // Icons (24x24 paths) shared by the new Hybrid UI.
 const ICO = {

@@ -1,0 +1,338 @@
+//! Clip animations and transitions in the saved video.
+//!
+//! The editor samples how each clip's (or text / image's) picture is moved, scaled,
+//! turned, faded, blurred, brightened and masked over time and sends those samples as
+//! `Fx`. Here they become FFmpeg filters: `perspective` for the geometry (corners
+//! computed per frame), `eq` for fade/brightness, `gblur` driven by `sendcmd` for blur,
+//! and a small generated mask for wipes / circle / diamond / blinds.
+//! Pure string building, so it is unit-tested without running FFmpeg.
+
+use serde::Deserialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// One sample: seconds into the part, then opacity, x / y shift (fractions of the
+/// picture width), x / y scale, skew (radians), turn (radians), brightness, blur
+/// (sigma as a fraction of the picture width), the picture's visible box (left, top,
+/// right, bottom insets as fractions), circle radius, diamond radius (fractions of the
+/// picture; big = no shape) and the share of each blind that is closed.
+pub type Key = [f64; 17];
+
+const T: usize = 0;
+const OP: usize = 1;
+const TX: usize = 2;
+const TY: usize = 3;
+const SX: usize = 4;
+const SY: usize = 5;
+const SK: usize = 6;
+const RT: usize = 7;
+const BR: usize = 8;
+const BL: usize = 9;
+const INSET: usize = 10; // 10..14: left, top, right, bottom
+const CIRCLE: usize = 14;
+const DIAMOND: usize = 15;
+const BLINDS: usize = 16;
+const IDENTITY: Key = [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0];
+/// Blur below this (fraction of the picture width) is not worth a filter pass.
+const MIN_BLUR: f64 = 0.0004;
+/// Width of the generated wipe mask (it is stretched to the picture, so edges are soft).
+const MASK_WIDTH: u32 = 320;
+
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Fx {
+    #[serde(default)]
+    pub keys: Vec<Key>,
+    /// Where the thing turns and scales from, as fractions of the picture (None: the middle).
+    #[serde(default)]
+    pub pivot: Option<[f64; 2]>,
+}
+
+static TAG: AtomicUsize = AtomicUsize::new(0);
+fn next_tag() -> usize {
+    TAG.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Straight line between samples `lo` and `hi` (and below them, a balanced
+/// `if(lt(..))` search), so FFmpeg walks only log2(samples) branches per frame and the
+/// expression nests only that deep (long chains of terms are slow and past ~100 samples
+/// FFmpeg's parser rejects them).
+fn search(points: &[(f64, f64)], lo: usize, hi: usize, var: &str) -> String {
+    if hi - lo == 1 {
+        let ((t0, v0), (t1, v1)) = (points[lo], points[hi]);
+        let dt = (t1 - t0).max(1e-3);
+        return format!("({v0:.5}+({:.5})*({var}-{t0:.4})/{dt:.4})", v1 - v0);
+    }
+    let mid = (lo + hi) / 2;
+    format!("if(lt({var},{:.4}),{},{})", points[mid].0, search(points, lo, mid, var), search(points, mid, hi, var))
+}
+
+/// One channel as a straight-line-between-samples expression of `var`, held at the
+/// first / last sample outside the sampled range.
+fn channel(keys: &[Key], ch: usize, var: &str) -> String {
+    let points: Vec<(f64, f64)> = keys.iter().map(|k| (k[T], k[ch])).collect();
+    let (first, last) = (points[0], points[points.len() - 1]);
+    if points.iter().all(|p| (p.1 - first.1).abs() < 1e-6) {
+        return format!("({:.5})", first.1);
+    }
+    format!(
+        "if(lt({var},{:.4}),{:.5},if(gte({var},{:.4}),{:.5},{}))",
+        first.0, first.1, last.0, last.1, search(&points, 0, points.len() - 1, var)
+    )
+}
+
+/// True when every sample is the untouched picture.
+fn is_identity(keys: &[Key]) -> bool {
+    keys.iter().all(|k| (1..17).all(|c| (k[c] - IDENTITY[c]).abs() < 1e-4))
+}
+
+/// The samples, sorted, with bad numbers dropped and scales kept sane; empty when nothing moves.
+fn prepared(fx: &Fx) -> Vec<Key> {
+    let mut keys: Vec<Key> = fx.keys.iter().copied().filter(|k| k.iter().all(|v| v.is_finite())).collect();
+    keys.sort_by(|a, b| a[T].partial_cmp(&b[T]).unwrap_or(std::cmp::Ordering::Equal));
+    if keys.is_empty() || is_identity(&keys) {
+        return Vec::new();
+    }
+    for k in &mut keys {
+        k[SX] = k[SX].clamp(0.02, 8.0);
+        k[SY] = k[SY].clamp(0.02, 8.0);
+    }
+    keys
+}
+
+/// The `perspective=...` filter that moves, scales, skews and turns the picture about `pivot`.
+fn geometry(keys: &[Key], cw: u32, ch: u32, fps: u32, pivot: [f64; 2]) -> String {
+    let pt = format!("(on/{fps})");
+    // Registers: 0 tx, 1 ty, 2 sx, 3 sy, 4 skew, 5 turn, 6 cos, 7 sin.
+    let pre = format!(
+        "st(0,{});st(1,{});st(2,{});st(3,{});st(4,{});st(5,{});st(6,cos(ld(5)));st(7,sin(ld(5)));",
+        channel(keys, TX, &pt), channel(keys, TY, &pt), channel(keys, SX, &pt),
+        channel(keys, SY, &pt), channel(keys, SK, &pt), channel(keys, RT, &pt)
+    );
+    let (w, h) = (cw as f64, ch as f64);
+    let (px, py) = (pivot[0] * w, pivot[1] * h);
+    let corner = |at_x: f64, at_y: f64, horizontal: bool| {
+        let (a, b) = (at_x * w - px, at_y * h - py);
+        let x1 = format!("({a:.1}*ld(2)+tan(ld(4))*({b:.1})*ld(3))");
+        let y1 = format!("(({b:.1})*ld(3))");
+        if horizontal {
+            format!("{pre}{px:.1}+{x1}*ld(6)-{y1}*ld(7)+ld(0)*{w:.1}")
+        } else {
+            format!("{pre}{py:.1}+{x1}*ld(7)+{y1}*ld(6)+ld(1)*{w:.1}")
+        }
+    };
+    let persp: Vec<String> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(x, y))| [format!("x{i}='{}'", corner(x, y, true)), format!("y{i}='{}'", corner(x, y, false))])
+        .collect();
+    format!("perspective={}:sense=destination:eval=frame:interpolation=linear", persp.join(":"))
+}
+
+/// `a * b` as an expression of time `var`: the fade level times the brightness.
+fn level(keys: &[Key], var: &str) -> String {
+    format!("({}*{})", channel(keys, OP, var), channel(keys, BR, var))
+}
+
+/// True when some sample shows only part of the picture.
+fn has_mask(keys: &[Key]) -> bool {
+    keys.iter().any(|k| (INSET..INSET + 4).any(|c| k[c].abs() > 1e-4) || k[CIRCLE] < 8.0 || k[DIAMOND] < 8.0 || k[BLINDS] > 1e-4)
+}
+
+/// Where the picture stays visible, black elsewhere. The mask is made small from a copy of
+/// the stream (so its times line up), stretched back up, and merged over black.
+/// A fragment to append after a filter: it ends on a filter, so more can follow.
+fn mask_block(keys: &[Key], cw: u32, ch: u32) -> String {
+    let n = next_tag();
+    let var = "T";
+    let regs: Vec<String> = [INSET, INSET + 1, INSET + 2, INSET + 3, CIRCLE, DIAMOND, BLINDS]
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| format!("st({i},{})", channel(keys, c, var)))
+        .collect();
+    let (w, h) = (cw as f64, ch as f64);
+    // u, v: 0..1 across / down this plane (chroma planes are smaller: SW / SH scale them).
+    let (u, v) = ("(X*SW/W)", "(Y*SH/H)");
+    let inside = format!(
+        "gte({u},ld(0))*lte({u},1-ld(2))*gte({v},ld(1))*lte({v},1-ld(3))\
+         *lte(pow(({u}-0.5)*{w:.0},2)+pow(({v}-0.5)*{h:.0},2),pow(ld(4),2)*{:.1})\
+         *lte(abs({u}-0.5)+abs({v}-0.5),ld(5))\
+         *if(gt(ld(6),0.001),lt(mod({u}*4,1),1-ld(6)),1)",
+        (w * w + h * h) / 2.0
+    );
+    let expr = format!("{};255*{inside}", regs.join(";"));
+    let mh = (((MASK_WIDTH as f64) * h / w).round() as u32).max(2) & !1;
+    format!(
+        ",split=3[xa{n}][xb{n}][xc{n}];\
+         [xb{n}]lutyuv=y=16:u=128:v=128[xk{n}];\
+         [xc{n}]scale={MASK_WIDTH}:{mh}:flags=bilinear,format=yuv420p,geq=lum='{expr}':cb='{expr}':cr='{expr}',scale={cw}:{ch}:flags=bilinear,format=yuv420p[xm{n}];\
+         [xk{n}][xa{n}][xm{n}]maskedmerge"
+    )
+}
+
+/// Blur that follows the samples: a `gblur` that `sendcmd` retunes on every sample.
+/// A fragment to append after a filter.
+fn blur_block(keys: &[Key], cw: u32) -> String {
+    if keys.iter().all(|k| k[BL] < MIN_BLUR) {
+        return String::new();
+    }
+    let n = next_tag();
+    let cmds: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            let sigma = (k[BL] * cw as f64).max(0.01);
+            format!("{:.4} gblur@b{n} sigma {sigma:.3}, gblur@b{n} enable {}", k[T], u8::from(k[BL] >= MIN_BLUR))
+        })
+        .collect();
+    format!(",sendcmd=c='{}',gblur@b{n}=sigma=0.01:enable=0", cmds.join(";"))
+}
+
+/// Filters to append after a part's picture is canvas sized (`cw` x `ch`): empty
+/// when there is nothing to animate. Starts with `fps=` so frame numbers are time.
+pub fn fx_filter(fx: &Fx, cw: u32, ch: u32, fps: u32) -> String {
+    let keys = prepared(fx);
+    if keys.is_empty() {
+        return String::new();
+    }
+    let fps = fps.max(1);
+    let lv = level(&keys, "t");
+    let mask = if has_mask(&keys) { mask_block(&keys, cw, ch) } else { String::new() };
+    format!(
+        ",fps={fps},format=yuv420p{mask},{},\
+         eq=contrast='{lv}':brightness='min(1,max(-1,0.5*{lv}-0.5))':saturation='min(1,{lv})':eval=frame,format=yuv420p{}",
+        geometry(&keys, cw, ch, fps, fx.pivot.unwrap_or([0.5, 0.5])),
+        blur_block(&keys, cw)
+    )
+}
+
+/// The whole chain for a transparent text / image picture (`cw` x `ch`) that animates:
+/// geometry about its own centre, fade through its alpha, blur. `None` when it stays put.
+/// Starts the picture's time at 0 (the caller shifts it to where the item appears).
+pub fn overlay_filter(fx: &Fx, cw: u32, ch: u32, fps: u32) -> Option<String> {
+    let keys = prepared(fx);
+    if keys.is_empty() {
+        return None;
+    }
+    let fps = fps.max(1);
+    let n = next_tag();
+    let fade = channel(&keys, OP, "t");
+    Some(format!(
+        "fps={fps},format=gbrap,{},split[oc{n}][oa{n}];\
+         [oa{n}]alphaextract,eq=contrast='{fade}':brightness='0.5*{fade}-0.5':eval=frame[om{n}];\
+         [oc{n}][om{n}]alphamerge{}",
+        geometry(&keys, cw, ch, fps, fx.pivot.unwrap_or([0.5, 0.5])),
+        blur_block(&keys, cw)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fx(keys: &[Key]) -> Fx {
+        Fx { keys: keys.to_vec(), pivot: None }
+    }
+
+    fn key(t: f64, edit: impl Fn(&mut Key)) -> Key {
+        let mut k = IDENTITY;
+        k[T] = t;
+        edit(&mut k);
+        k
+    }
+
+    fn depth(s: &str) -> usize {
+        s.chars()
+            .fold((0usize, 0usize), |(d, m), c| match c {
+                '(' => (d + 1, m.max(d + 1)),
+                ')' => (d.saturating_sub(1), m),
+                _ => (d, m),
+            })
+            .1
+    }
+
+    #[test]
+    fn untouched_picture_adds_no_filter() {
+        assert_eq!(fx_filter(&Fx::default(), 640, 360, 30), "");
+        assert_eq!(fx_filter(&fx(&[key(0.0, |_| {}), key(1.0, |_| {})]), 640, 360, 30), "");
+        assert!(overlay_filter(&fx(&[key(0.0, |_| {})]), 640, 360, 30).is_none());
+    }
+
+    #[test]
+    fn fade_in_ramps_opacity_and_uses_perspective_and_eq() {
+        let f = fx_filter(&fx(&[key(0.0, |k| k[OP] = 0.0), key(1.0, |_| {})]), 640, 360, 30);
+        assert!(f.starts_with(",fps=30,"));
+        assert!(f.contains("perspective=x0='") && f.contains("sense=destination"));
+        assert!(f.contains("eq=contrast='(if(lt(t,0.0000),0.00000,if(gte(t,1.0000),1.00000,(0.00000+(1.00000)*(t-0.0000)/1.0000)))*(1.00000))'"));
+        assert!(!f.contains("gblur") && !f.contains("maskedmerge"), "no blur or mask without them");
+    }
+
+    #[test]
+    fn slide_moves_the_corners_with_time() {
+        let f = fx_filter(&fx(&[key(0.0, |k| k[TX] = -0.5), key(0.5, |_| {})]), 1280, 720, 60);
+        assert!(f.contains("(on/60)"));
+        assert!(f.contains("st(0,if(lt((on/60),0.0000),-0.50000,if(gte((on/60),0.5000),0.00000,(-0.50000+(0.50000)*((on/60)-0.0000)/0.5000))))"));
+        assert!(f.contains("ld(0)*1280.0"));
+    }
+
+    #[test]
+    fn many_samples_nest_only_log_deep() {
+        let keys: Vec<Key> = (0..200).map(|i| key(i as f64 / 20.0, |k| k[TX] = (i as f64 * 0.7).sin() * 0.05)).collect();
+        let f = fx_filter(&fx(&keys), 640, 360, 30);
+        assert!(depth(&f) < 60, "nesting depth {}", depth(&f));
+        assert!(f.matches("if(lt(").count() > 190);
+    }
+
+    #[test]
+    fn flat_scale_is_clamped_so_flips_never_collapse_the_picture() {
+        let f = fx_filter(&fx(&[key(0.0, |k| k[SX] = 0.0), key(1.0, |_| {})]), 640, 360, 30);
+        assert!(f.contains("st(2,if(lt((on/30),0.0000),0.02000,"));
+    }
+
+    #[test]
+    fn bad_numbers_are_ignored() {
+        assert_eq!(fx_filter(&fx(&[key(0.0, |k| k[OP] = f64::NAN)]), 640, 360, 30), "");
+    }
+
+    #[test]
+    fn blur_is_retuned_per_sample_and_switched_off_when_sharp() {
+        let f = fx_filter(&fx(&[key(0.0, |k| k[BL] = 0.02), key(0.5, |_| {})]), 1000, 500, 30);
+        assert!(f.contains("sendcmd=c='0.0000 gblur@b"), "{f}");
+        assert!(f.contains("sigma 20.000"), "20 px on a 1000 px picture: {f}");
+        assert!(f.contains(" enable 1;0.5000 gblur@") && f.contains("enable 0'"), "{f}");
+        assert!(f.contains("gblur@b") && f.contains("=sigma=0.01:enable=0"));
+    }
+
+    #[test]
+    fn wipes_and_shapes_make_a_mask_over_black() {
+        // A left-to-right wipe: the left edge of the visible box moves in.
+        let f = fx_filter(&fx(&[key(0.0, |k| k[INSET] = 0.8), key(0.5, |_| {})]), 1280, 720, 30);
+        assert!(f.contains("maskedmerge") && f.contains("lutyuv=y=16:u=128:v=128"), "{f}");
+        assert!(f.contains("geq=lum='st(0,") && f.contains("scale=320:180"), "{f}");
+        assert!(f.contains("(0.80000+"), "inset moves over time: {f}");
+        // Circle, diamond and blinds each switch the mask on.
+        for edit in [
+            (|k: &mut Key| k[CIRCLE] = 0.3) as fn(&mut Key),
+            |k: &mut Key| k[DIAMOND] = 0.3,
+            |k: &mut Key| k[BLINDS] = 0.5,
+        ] {
+            let g = fx_filter(&fx(&[key(0.0, edit), key(0.5, |_| {})]), 640, 360, 30);
+            assert!(g.contains("maskedmerge"), "{g}");
+        }
+        assert!(depth(&f) < 60);
+    }
+
+    #[test]
+    fn masks_in_two_parts_do_not_share_labels() {
+        let keys = [key(0.0, |k| k[INSET] = 0.5), key(0.5, |_| {})];
+        let (a, b) = (fx_filter(&fx(&keys), 640, 360, 30), fx_filter(&fx(&keys), 640, 360, 30));
+        let tag = |s: &str| s.split("[xa").nth(1).and_then(|t| t.split(']').next()).map(str::to_string);
+        assert_ne!(tag(&a), tag(&b));
+    }
+
+    #[test]
+    fn overlay_animation_fades_through_alpha_and_turns_about_its_pivot() {
+        let f = Fx { keys: vec![key(0.0, |k| k[OP] = 0.0), key(1.0, |k| k[RT] = 0.5)], pivot: Some([0.25, 0.75]) };
+        let c = overlay_filter(&f, 800, 400, 25).expect("animated");
+        assert!(c.starts_with("fps=25,format=gbrap,perspective="), "{c}");
+        assert!(c.contains("alphaextract,eq=contrast=") && c.contains("alphamerge"), "{c}");
+        assert!(c.contains("200.0+") && c.contains("300.0+"), "pivot in pixels: {c}");
+    }
+}
