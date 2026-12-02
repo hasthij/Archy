@@ -513,7 +513,8 @@ function renderInspector() {
     fb("Copy to clipboard", "share", async () => { try { await invoke("copy_clip", { path: c.path }); toast("Copied. Paste it into Discord or any chat"); } catch (e) { toast(String(e)); } }),
     isShot ? null : compress,
     fb("Show in folder", "folder", () => invoke("reveal_clip", { path: c.path }).catch((e) => toast(String(e)))),
-    fb("Delete", "trash", () => deleteClip(c), "btn del"));
+    fb("Delete", "trash", () => deleteClip(c), "btn del"),
+    isShot ? null : fb("Repair clip", "wrench", () => repairClip(c)));
 }
 
 const openFolder = () => invoke("open_clips_folder").catch((e) => toast(String(e)));
@@ -688,6 +689,17 @@ document.addEventListener("click", closeCtx);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeCtx(); });
 window.addEventListener("blur", closeCtx);
 /// Sends a clip to the Recycle Bin (recoverable from there).
+/// Makes a repaired COPY of a damaged clip (the original is never touched) and says what came back.
+async function repairClip(c) {
+  toast(`Repairing ${c.name}: a copy is being made, the original stays as it is`);
+  try {
+    const r = await invoke("repair_clip", { path: c.path });
+    toast(r.audio_only
+      ? "Only the sound could be saved: it is back under a black picture, as a new copy"
+      : "Repaired: the new copy is next to the original");
+    loadClips();
+  } catch (x) { toast(String(x)); }
+}
 async function deleteClip(c) {
   try { await invoke("recycle_clip", { path: c.path }); toast(`Deleted ${c.name}. It is in the Recycle Bin`); loadClips(); } catch (x) { toast(String(x)); }
 }
@@ -708,6 +720,7 @@ function clipMenu(e, card, c) {
     c.kind === "shot" ? null : item("edit", "Edit", () => openEditor(c)),
     item("folder", "Show in folder", () => invoke("reveal_clip", { path: c.path }).catch((x) => toast(String(x)))),
     item("star", stars.has(c.path) ? "Unstar" : "Star", () => toggleStar(c)),
+    c.kind === "shot" ? null : item("wrench", "Repair clip (makes a copy)", () => repairClip(c)),
     (() => { const b = item("trash", "Delete (Recycle Bin)", () => deleteClip(c)); b.classList.add("danger"); return b; })());
   document.body.append(ctxMenu);
   const r = ctxMenu.getBoundingClientRect();

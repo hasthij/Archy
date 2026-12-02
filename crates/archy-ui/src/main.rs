@@ -630,6 +630,13 @@ async fn clip_info(path: String) -> Result<editor::ClipInfo, String> {
     tauri::async_runtime::spawn_blocking(move || editor::info(&src)).await.map_err(|_| "couldn't read the clip".to_string())?
 }
 
+/// Rebuilds a damaged clip into a new "(repaired)" copy beside it; the original is never changed.
+#[tauri::command]
+async fn repair_clip(path: String) -> Result<editor::Repaired, String> {
+    let src = edit_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || editor::repair(&src)).await.map_err(|_| "the repair stopped unexpectedly".to_string())?
+}
+
 /// Each audio track as its own file, for the editor's live volume preview.
 #[tauri::command]
 async fn editor_tracks(app: AppHandle, path: String, count: usize, from: f64, len: f64) -> Result<Vec<(String, f64)>, String> {
@@ -1269,6 +1276,7 @@ fn main() {
             pick_folder,
             pick_video,
             clip_info,
+            repair_clip,
             editor_tracks,
             editor_ready,
             export_clip,

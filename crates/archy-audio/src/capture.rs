@@ -214,7 +214,92 @@ pub fn list_devices(input: bool) -> Vec<AudioDevice> {
     list().unwrap_or_default()
 }
 
+/// Error code of a track that stopped on purpose because Windows' default device changed
+/// (not a failure: the track restarts on the new default at once, without an alarm).
+pub const DEFAULT_CHANGED: windows::core::HRESULT = windows::core::HRESULT(0x8A5D_0001u32 as i32);
+
+/// True when the default device is now a different one than at start.
+/// `now` None (nothing could be read) never counts as a change.
+fn default_moved(start: &Option<String>, now: Option<String>) -> bool {
+    now.is_some() && now != *start
+}
+
+/// Follows Windows' default microphone / speakers while a track uses "the default":
+/// plug in a headset or change the default in Windows and the track moves with it.
+pub struct DefaultWatch {
+    input: bool,
+    start: Option<String>,
+    last: std::time::Instant,
+}
+
+impl DefaultWatch {
+    pub fn new(input: bool) -> Self {
+        Self { input, start: default_device_id(input), last: std::time::Instant::now() }
+    }
+
+    /// Checked at most once a second (a cheap lookup).
+    pub fn changed(&mut self) -> bool {
+        if self.last.elapsed() < std::time::Duration::from_secs(1) {
+            return false;
+        }
+        self.last = std::time::Instant::now();
+        default_moved(&self.start, default_device_id(self.input))
+    }
+
+    /// Looks right now (no one-second wait): used when a track just failed, to tell a switch from a real death.
+    pub fn moved_now(&mut self) -> bool {
+        self.last = std::time::Instant::now();
+        default_moved(&self.start, default_device_id(self.input))
+    }
+
+    pub fn error() -> Error {
+        Error::new(DEFAULT_CHANGED, "the default device changed")
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::default_moved;
+
+    #[test]
+    fn a_different_default_counts_as_a_change() {
+        assert!(default_moved(&Some("a".into()), Some("b".into())));
+        assert!(default_moved(&None, Some("b".into())));
+    }
+
+    #[test]
+    fn same_or_unreadable_default_is_no_change() {
+        assert!(!default_moved(&Some("a".into()), Some("a".into())));
+        assert!(!default_moved(&Some("a".into()), None));
+        assert!(!default_moved(&None, None));
+    }
+}
+
+/// Runs one source. If it fails while following Windows' default device and that default has
+/// just changed, the failure is reported as a switch (`DEFAULT_CHANGED`), not a death.
 pub fn run(
+    filter: Option<crate::denoise::Filter>,
+    source: Source,
+    kbps: u32,
+    volume: &Volume,
+    stop: &Arc<AtomicBool>,
+    ready: &SyncSender<Result<AacInfo>>,
+    on_packet: &mut dyn FnMut(AudioPacket),
+) -> Result<()> {
+    let mut watch = match &source {
+        Source::System { device: None } => Some(DefaultWatch::new(false)),
+        Source::Microphone { device: None } => Some(DefaultWatch::new(true)),
+        _ => None,
+    };
+    let result = run_on(filter, source, kbps, volume, stop, ready, on_packet, &mut watch);
+    match result {
+        Err(e) if e.code() != DEFAULT_CHANGED && watch.as_mut().is_some_and(DefaultWatch::moved_now) => Err(DefaultWatch::error()),
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_on(
     mut filter: Option<crate::denoise::Filter>,
     source: Source,
     kbps: u32,
@@ -222,6 +307,7 @@ pub fn run(
     stop: &Arc<AtomicBool>,
     ready: &SyncSender<Result<AacInfo>>,
     on_packet: &mut dyn FnMut(AudioPacket),
+    watch: &mut Option<DefaultWatch>,
 ) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     crate::audio_thread();
@@ -272,6 +358,10 @@ pub fn run(
             })
         };
         while !stop.load(Ordering::Acquire) {
+            if watch.as_mut().is_some_and(DefaultWatch::changed) {
+                unsafe { let _ = client.Stop(); }
+                return Err(DefaultWatch::error());
+            }
             // System loopback goes quiet (no events) when nothing plays; the timeout keeps us responsive.
             let _ = unsafe { WaitForSingleObject(event, 100) } == WAIT_OBJECT_0;
             loop {

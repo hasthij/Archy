@@ -15,7 +15,7 @@ mod process;
 mod resample;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{sync_channel, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -132,8 +132,59 @@ pub struct AudioPacket<'a> {
     pub duration: i64,
 }
 
+/// A dead track retries every ~250 ms, so one that fell with a device reset is back the moment Windows has the device again.
+const RETRY_STEPS: u32 = 5;
+const RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Waits a moment before a dead device track is restarted on whatever Windows now offers.
+/// True when the track should give up instead: it was asked to stop, or it follows one app
+/// (an app that closed won't come back under the same process id).
+fn retry_gone_device(source: &Source, stop: &AtomicBool) -> bool {
+    if matches!(source, Source::Process { .. }) {
+        return true;
+    }
+    for _ in 0..RETRY_STEPS {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        std::thread::sleep(RETRY_STEP);
+    }
+    stop.load(Ordering::Acquire)
+}
+
+/// How a track is doing, shared with the app so it can warn the moment one dies.
+#[derive(Default)]
+pub struct Health {
+    /// Times the track died on its own (not counting a switch to a new default device).
+    deaths: AtomicU32,
+    /// Dead and not yet delivering audio again.
+    down: AtomicBool,
+}
+
+impl Health {
+    pub fn deaths(&self) -> u32 {
+        self.deaths.load(Ordering::Acquire)
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down.load(Ordering::Acquire)
+    }
+
+    fn died(&self) {
+        self.deaths.fetch_add(1, Ordering::AcqRel);
+        self.down.store(true, Ordering::Release);
+    }
+
+    fn alive(&self) {
+        if self.down.load(Ordering::Relaxed) {
+            self.down.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
+    health: Arc<Health>,
     thread: Option<JoinHandle<()>>,
     pub info: AacInfo,
 }
@@ -149,32 +200,55 @@ impl AudioCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = sync_channel::<Result<AacInfo>>(1);
         let thread_stop = stop.clone();
+        let health = Arc::new(Health::default());
+        let thread_health = health.clone();
+        let mut on_packet = move |p: AudioPacket| {
+            thread_health.alive();
+            on_packet(p);
+        };
+        let thread_health = health.clone();
         let thread = std::thread::Builder::new()
             .name("archy-audio".into())
             .spawn(move || {
-                let result = match source {
-                    Source::Mix { output, mic } => mix::run(
-                        output,
-                        mic,
-                        bitrate_kbps,
-                        &volumes,
-                        &thread_stop,
-                        &ready_tx,
-                        &mut on_packet,
-                    ),
-                    other => capture::run(
-                        matches!(other, Source::Microphone { .. })
-                            .then(|| Filter::new(volumes.mic_filter.clone())),
-                        other,
-                        bitrate_kbps,
-                        &volumes.main,
-                        &thread_stop,
-                        &ready_tx,
-                        &mut on_packet,
-                    ),
-                };
-                if let Err(e) = result {
-                    let _ = ready_tx.try_send(Err(e));
+                loop {
+                    let result = match source.clone() {
+                        Source::Mix { output, mic } => mix::run(
+                            output,
+                            mic,
+                            bitrate_kbps,
+                            &volumes,
+                            &thread_stop,
+                            &ready_tx,
+                            &mut on_packet,
+                        ),
+                        other => capture::run(
+                            matches!(other, Source::Microphone { .. })
+                                .then(|| Filter::new(volumes.mic_filter.clone())),
+                            other,
+                            bitrate_kbps,
+                            &volumes.main,
+                            &thread_stop,
+                            &ready_tx,
+                            &mut on_packet,
+                        ),
+                    };
+                    let Err(e) = result else { break };
+                    let switched = e.code() == capture::DEFAULT_CHANGED;
+                    // Disconnected = `start` already returned, so this track was running and died
+                    // (the default mic or speakers changed, a headset was unplugged...).
+                    // Otherwise it is a start-up failure, reported to `start`.
+                    let was_running = matches!(ready_tx.try_send(Err(e)), Err(TrySendError::Disconnected(_)));
+                    if !was_running {
+                        break;
+                    }
+                    // A switch to a new default device is quiet and instant; anything else is a death.
+                    if switched {
+                        continue;
+                    }
+                    thread_health.died();
+                    if retry_gone_device(&source, &thread_stop) {
+                        break;
+                    }
                 }
             })
             .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
@@ -183,6 +257,7 @@ impl AudioCapture {
             .map_err(|_| Error::new(E_FAIL, "audio thread exited during start-up"))??;
         Ok(Self {
             stop,
+            health,
             thread: Some(thread),
             info,
         })
@@ -190,6 +265,11 @@ impl AudioCapture {
 }
 
 impl AudioCapture {
+    /// This track's health: has it died, is it down right now.
+    pub fn health(&self) -> &Arc<Health> {
+        &self.health
+    }
+
     /// Asks the capture to stop (returns at once; the thread ends on its own).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);

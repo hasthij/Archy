@@ -1262,8 +1262,199 @@ pub fn compress(src: &Path, target: u64, progress: &dyn Fn(f64)) -> Result<PathB
     unreachable!()
 }
 
+// ---------- repair ----------
+/// What `repair` made.
+#[derive(Serialize)]
+pub struct Repaired {
+    pub path: String,
+    /// True when the picture couldn't be saved: the sound is back, under a black picture.
+    pub audio_only: bool,
+    pub duration: f64,
+}
+
+/// `<name> (repaired).mp4` beside the original, or `(repaired 2)` and so on: never an existing file.
+fn repair_target(src: &Path) -> PathBuf {
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+    let dir = src.parent().map(Path::to_path_buf).unwrap_or_default();
+    (1u32..)
+        .map(|n| dir.join(if n == 1 { format!("{stem} (repaired).mp4") } else { format!("{stem} (repaired {n}).mp4") }))
+        .find(|p| !p.exists())
+        .expect("an unused name exists")
+}
+
+fn run_repair(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), String> {
+    let r = tool("ffmpeg.exe")?
+        .args(["-y", "-v", "error", "-err_detect", "ignore_err"])
+        .args(args)
+        .output()
+        .map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+    // A damaged tail makes ffmpeg exit non-zero even when it wrote everything it could read: the caller checks the file.
+    if r.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&r.stderr).trim().to_string()) }
+}
+
+/// The repaired file plays and has a picture.
+fn usable(path: &Path) -> Option<ClipInfo> {
+    std::fs::metadata(path).ok().filter(|m| m.len() > 0)?;
+    info(path).ok().filter(|i| i.duration > 0.0 && i.width > 0)
+}
+
+/// How many audio streams ffprobe can find in `path`.
+fn audio_count(path: &Path) -> usize {
+    tool("ffprobe.exe")
+        .ok()
+        .and_then(|mut c| c.args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]).arg(path).output().ok())
+        .map_or(0, |o| String::from_utf8_lossy(&o.stdout).matches("audio").count())
+}
+
+/// Wide probing so a damaged header or a late-starting stream is still found.
+const DEEP_PROBE: [&str; 4] = ["-probesize", "200M", "-analyzeduration", "200M"];
+
+/// Candidate quality: a picture first, then the most sound tracks, then the longest.
+fn score(i: &ClipInfo) -> (usize, f64) {
+    (i.tracks.len(), i.duration)
+}
+
+type Candidate = Option<(u32, ClipInfo, bool)>;
+
+/// Keeps `path`'s result in `best` if it beats it: any picture beats sound-only, then more tracks, then longer.
+fn consider(best: &mut Candidate, path: &Path, n: u32, audio_only: bool) {
+    let Some(i) = usable(path) else { return };
+    let better = best.as_ref().is_none_or(|(_, b, bo)| (*bo && !audio_only) || (*bo == audio_only && score(&i) > score(b)));
+    if better { *best = Some((n, i, audio_only)); }
+}
+
+/// Brings a damaged clip back into a NEW file beside it; the original is only ever read, so a
+/// failed repair costs nothing. Several recoveries are tried and the fullest result is kept:
+/// 1) every readable picture and sound copied as it is, 2) the same without dropping odd frames
+/// or trusting timestamps, 3) picture and sound decoded through the damage and re-encoded,
+/// 4) the sound alone under a black picture. Each result lands in a temporary file; only the winner is renamed.
+pub fn repair(src: &Path) -> Result<Repaired, String> {
+    if !src.is_file() {
+        return Err("The clip isn't there any more".into());
+    }
+    let out = repair_target(src);
+    let tmp = |n: u32| out.with_extension(format!("part{n}.mp4"));
+    let input = |extra: &[&str]| -> Vec<std::ffi::OsString> {
+        let mut a: Vec<std::ffi::OsString> = DEEP_PROBE.iter().map(|x| (*x).into()).collect();
+        a.extend(extra.iter().map(|x| (*x).into()));
+        a.push("-i".into());
+        a.push(src.as_os_str().to_owned());
+        a
+    };
+    let want_tracks = audio_count(src);
+    let mut best: Candidate = None;
+    let full = |ok: &Candidate| ok.as_ref().is_some_and(|(_, i, ao)| !*ao && i.tracks.len() >= want_tracks);
+    let copy = |n: u32, flags: &[&str]| {
+        let mut a = input(flags);
+        a.extend(["-map", "0:v?", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"].map(Into::into));
+        a.push(tmp(n).into_os_string());
+        let _ = run_repair(a);
+    };
+    copy(1, &["-fflags", "+genpts+discardcorrupt"]);
+    consider(&mut best, &tmp(1), 1, false);
+    copy(2, &["-fflags", "+genpts+igndts+ignidx", "-ignore_unknown"]);
+    consider(&mut best, &tmp(2), 2, false);
+    if !full(&best) {
+        // Decode through the damage: concealed errors, fresh timestamps, new encode.
+        let mut a = input(&["-fflags", "+genpts+igndts", "-ec", "favor_inter"]);
+        a.extend(["-map", "0:v?", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart"].map(Into::into));
+        a.push(tmp(3).into_os_string());
+        let _ = run_repair(a);
+        consider(&mut best, &tmp(3), 3, false);
+    }
+    if best.is_none() && want_tracks > 0 {
+        // No usable picture: the sounds, kept in sync, under a black picture the editor can open.
+        let mut a: Vec<std::ffi::OsString> = ["-f", "lavfi", "-i", "color=c=black:s=1280x720:r=5"].map(Into::into).to_vec();
+        a.extend(input(&[]));
+        a.extend(["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "40", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", "-movflags", "+faststart"].map(Into::into));
+        a.push(tmp(4).into_os_string());
+        let _ = run_repair(a);
+        consider(&mut best, &tmp(4), 4, true);
+    }
+    let winner = best.as_ref().map(|(n, i, ao)| (*n, i.duration, *ao, i.tracks.len()));
+    let kept = winner.and_then(|(n, d, ao, tr)| std::fs::rename(tmp(n), &out).ok().map(|_| (d, ao, tr)));
+    for n in 1..=4 {
+        let _ = std::fs::remove_file(tmp(n));
+    }
+    let (duration, audio_only, tracks) = kept.ok_or("Nothing in this clip could be brought back. The original is untouched.")?;
+    let names = track_names(src, tracks);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    archy_core::recorder::append_track_names(&out, &refs);
+    Ok(Repaired { path: out.to_string_lossy().into_owned(), audio_only, duration })
+}
+
 #[cfg(test)]
 mod tests {
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("archy-repair-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn make(args: &[&str], out: &std::path::Path) {
+        let r = super::tool("ffmpeg.exe").unwrap().args(["-y", "-v", "error"]).args(args).arg(out).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+
+    #[test]
+    fn repair_rebuilds_a_session_cut_off_mid_write_and_never_touches_the_original() {
+        let dir = scratch("cut");
+        let src = dir.join("session.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=6", "-f", "lavfi", "-i", "sine=d=6", "-c:v", "libx264", "-g", "30",
+            "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov"], &src);
+        let bytes = std::fs::read(&src).unwrap();
+        std::fs::write(&src, &bytes[..bytes.len() * 7 / 10]).unwrap();   // power cut mid-fragment
+        let before = std::fs::read(&src).unwrap();
+        let r = super::repair(&src).expect("repairs");
+        assert!(!r.audio_only && r.duration > 1.0);
+        assert!(r.path.ends_with("session (repaired).mp4"));
+        assert_eq!(std::fs::read(&src).unwrap(), before, "original must stay byte for byte");
+        let again = super::repair(&src).expect("a second repair makes another copy");
+        assert!(again.path.ends_with("session (repaired 2).mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_keeps_the_sound_under_a_black_picture_when_there_is_no_picture() {
+        let dir = scratch("audio");
+        let src = dir.join("sound.mp4");
+        make(&["-f", "lavfi", "-i", "sine=d=4", "-c:a", "aac", "-vn", "-f", "ipod"], &src);
+        let r = super::repair(&src).expect("audio comes back");
+        assert!(r.audio_only && r.duration > 3.0);
+        assert!(super::info(std::path::Path::new(&r.path)).unwrap().width > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_keeps_every_sound_track_and_survives_garbage_in_the_middle() {
+        let dir = scratch("tracks");
+        let src = dir.join("two.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=6", "-f", "lavfi", "-i", "sine=d=6", "-f", "lavfi", "-i", "sine=f=800:d=6",
+            "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-g", "30", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov"], &src);
+        let mut bytes = std::fs::read(&src).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid..mid + 600].fill(0xAB);   // a bad sector in the middle
+        std::fs::write(&src, &bytes).unwrap();
+        let r = super::repair(&src).expect("repairs");
+        assert!(!r.audio_only);
+        assert_eq!(super::info(std::path::Path::new(&r.path)).unwrap().tracks.len(), 2, "both sound tracks kept");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".part")), "no temp files left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_of_garbage_fails_cleanly_and_leaves_no_copy() {
+        let dir = scratch("junk");
+        let src = dir.join("junk.mp4");
+        std::fs::write(&src, vec![7u8; 4096]).unwrap();
+        assert!(super::repair(&src).is_err());
+        assert!(!dir.join("junk (repaired).mp4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn short_graph_goes_inline_and_long_graph_goes_to_a_temp_file_removed_on_drop() {
         let short = super::GraphArg::new("a;b").unwrap();

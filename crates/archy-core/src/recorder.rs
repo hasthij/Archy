@@ -76,7 +76,7 @@ struct AudioTrackState {
     name: String,
     info: AacInfo,
     ring: Arc<Mutex<ReplayBuffer>>,
-    _capture: AudioCapture,
+    capture: AudioCapture,
 }
 
 /// What the recorder ended up running with.
@@ -245,7 +245,7 @@ impl Recorder {
                         name: src.name,
                         info: capture.info.clone(),
                         ring,
-                        _capture: capture,
+                        capture,
                     });
                 }
                 Err(e) => audio_report.push(format!("{}: {}", src.name, e.message())),
@@ -267,7 +267,7 @@ impl Recorder {
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
         for a in &self.audio {
-            a._capture.stop();
+            a.capture.stop();
         }
     }
 
@@ -443,6 +443,14 @@ impl Recorder {
             }
         }
         notes.join(", ")
+    }
+
+    /// Every audio track's health: (name, times it died, down right now).
+    pub fn audio_health(&self) -> Vec<(String, u32, bool)> {
+        self.audio
+            .iter()
+            .map(|t| (t.name.clone(), t.capture.health().deaths(), t.capture.health().is_down()))
+            .collect()
     }
 
     /// (frames recorded, frames dropped because the encoder was busy).

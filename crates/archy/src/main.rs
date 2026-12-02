@@ -166,6 +166,8 @@ struct App {
     /// Last time a session was re-hooked to its game after capture dropped (alt-tab).
     rehooked: Option<std::time::Instant>,
     ticks: u32,
+    /// Per audio track: (deaths already reported, was down).
+    audio_prev: Vec<(u32, bool)>,
     hdr_warned: bool,
     /// "hotkey" session mode: the user has turned session recording on.
     session_wanted: bool,
@@ -790,6 +792,35 @@ impl App {
         );
     }
 
+    /// A track that dies mid-recording is announced at once (alert sound + notification); it is
+    /// already restarting by itself, and the app says when its sound is back.
+    fn check_audio(&mut self) {
+        let Some(s) = &self.session else {
+            self.audio_prev.clear();
+            return;
+        };
+        let now = s.recorder.audio_health();
+        let events = audio_events(&mut self.audio_prev, &now);
+        let window = self.window.0 as isize;
+        for e in events {
+            match e {
+                AudioEvent::Died(name) => {
+                    log(&format!("audio: {name} track stopped, restarting"));
+                    let volume = self.settings.voice_sound_volume.max(60);
+                    match tone_bytes("alert", volume) {
+                        Some(w) => play_bytes(w, volume),
+                        None => play(CLIP_WAV, volume),
+                    }
+                    notify(window, "Audio stopped", &format!("{name} audio stopped, Archy is restarting it. Check the device if it keeps happening."), true);
+                }
+                AudioEvent::Back(name) => {
+                    log(&format!("audio: {name} track is back"));
+                    notify(window, "Audio is back", &format!("{name} is recording again."), false);
+                }
+            }
+        }
+    }
+
     fn watch(&mut self) {
         self.pick_up_settings();
         self.presence.set(if !self.settings.discord_status { presence::Want::Off }
@@ -814,6 +845,7 @@ impl App {
             .and_then(|t| watch::find(t));
         let behind = self.falling_behind();
         self.check_stalled();
+        self.check_audio();
         self.ticks = self.ticks.wrapping_add(1);
         let check_discord = self.ticks % 5 == 0 && self.settings.audio_sources().1;
         let check_apps = self.ticks % 2 == 0; // every ~4 s so Spotify etc. get a track fast
@@ -1575,6 +1607,28 @@ static VOICE_WAV: &[u8] = include_bytes!("../../../assets/voice.wav");
 
 /// Plays the event's sound: the tone picked in Settings when "use my chosen
 /// sounds" is on, otherwise Archy's built-in `fallback`.
+/// What changed about the audio tracks since the last look.
+#[derive(Debug, PartialEq)]
+enum AudioEvent {
+    Died(String),
+    Back(String),
+}
+
+/// Compares the tracks' health with what was already reported (`prev`, updated) and says what is new.
+fn audio_events(prev: &mut Vec<(u32, bool)>, now: &[(String, u32, bool)]) -> Vec<AudioEvent> {
+    prev.resize(now.len(), (0, false));
+    let mut out = Vec::new();
+    for ((name, deaths, down), seen) in now.iter().zip(prev.iter_mut()) {
+        if *deaths > seen.0 {
+            out.push(AudioEvent::Died(name.clone()));
+        } else if seen.1 && !*down {
+            out.push(AudioEvent::Back(name.clone()));
+        }
+        *seen = (*deaths, *down);
+    }
+    out
+}
+
 fn play_for(settings: &Settings, tone: &str, fallback: &'static [u8], volume: u32) {
     if settings.custom_sounds {
         if let Some(w) = tone_bytes(tone, volume) {
@@ -2116,6 +2170,7 @@ fn main() {
         apps_tried: Vec::new(),
         rehooked: None,
         ticks: 0,
+        audio_prev: Vec::new(),
         hdr_warned: false,
         session_wanted: false,
         session_paused: false,
@@ -2207,5 +2262,38 @@ mod sound_tests {
         for name in ["chime", "double", "tick", "rise", "fall"] {
             assert!(ping(tone_bytes(name, 100).unwrap()), "chosen tone {name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod audio_event_tests {
+    use super::{audio_events, AudioEvent};
+
+    fn track(name: &str, deaths: u32, down: bool) -> (String, u32, bool) {
+        (name.to_string(), deaths, down)
+    }
+
+    #[test]
+    fn a_healthy_track_says_nothing() {
+        let mut prev = Vec::new();
+        assert!(audio_events(&mut prev, &[track("Mic", 0, false)]).is_empty());
+        assert!(audio_events(&mut prev, &[track("Mic", 0, false)]).is_empty());
+    }
+
+    #[test]
+    fn a_death_is_reported_once_then_the_comeback() {
+        let mut prev = Vec::new();
+        audio_events(&mut prev, &[track("Mic", 0, false)]);
+        assert_eq!(audio_events(&mut prev, &[track("Mic", 1, true)]), vec![AudioEvent::Died("Mic".into())]);
+        assert!(audio_events(&mut prev, &[track("Mic", 1, true)]).is_empty(), "still down: no repeat alarm");
+        assert_eq!(audio_events(&mut prev, &[track("Mic", 1, false)]), vec![AudioEvent::Back("Mic".into())]);
+    }
+
+    #[test]
+    fn a_second_death_alarms_again_and_tracks_are_independent() {
+        let mut prev = Vec::new();
+        audio_events(&mut prev, &[track("Everything", 0, false), track("Mic", 1, false)]);
+        let e = audio_events(&mut prev, &[track("Everything", 1, true), track("Mic", 1, false)]);
+        assert_eq!(e, vec![AudioEvent::Died("Everything".into())]);
     }
 }

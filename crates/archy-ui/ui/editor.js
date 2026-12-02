@@ -652,8 +652,16 @@ function buildEditor() {
   };
   d.title.classList.add("renameable");
   d.title.addEventListener("click", renameHere);
-  box.addEventListener("keydown", (e) => { if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.target.closest("input,textarea,select")) { e.preventDefault(); toggleFull(); } });
   d.stage.addEventListener("dblclick", toggleFull);
+  // Full screen: a visible way out (the page keeps no focus there, so the box never sees keys), shown while the mouse moves.
+  d.fsBar = el("div", { class: "ed-fsbar" },
+    el("button", { class: "btn", text: "Exit full screen", title: "Exit full screen (F or Esc)", onclick: (e) => { e.stopPropagation(); toggleFull(); } }),
+    el("span", { class: "ed-fshint", text: "F or Esc to exit" }));
+  d.stage.append(d.fsBar);
+  let fsIdle = 0;
+  const fsWake = () => { d.stage.classList.remove("idle"); clearTimeout(fsIdle); fsIdle = setTimeout(() => d.stage.classList.add("idle"), 2500); };
+  d.stage.addEventListener("mousemove", () => { if (document.fullscreenElement === d.stage) fsWake(); });
+  d.stage.addEventListener("fullscreenchange", () => { ed.fsChangedAt = performance.now(); if (document.fullscreenElement === d.stage) fsWake(); else { clearTimeout(fsIdle); d.stage.classList.remove("idle"); } });
   box.addEventListener("keydown", (e) => { if (e.key === "F2" && !e.target.closest("input,textarea")) { e.preventDefault(); renameHere(); } });
 
   const v = d.video;
@@ -1125,6 +1133,7 @@ function tick(ts) {
     const p = pct(t);
     d.head.style.left = p;
     if (d.laneHead) d.laneHead.style.left = p;
+    if (d.rknob) d.rknob.style.left = p;
     if (ed.playing) {                                    // the view follows the playhead during playback
       const x = t * ed.pps, sc = d.tls;
       if (x > sc.scrollLeft + sc.clientWidth - TL_LABEL - 24 || x < sc.scrollLeft) sc.scrollLeft = Math.max(0, x - 40);
@@ -1289,7 +1298,9 @@ function applyAxis() {
   const step = RULER_STEPS.find((s) => s * ed.pps >= 44) || 600;
   const ticks = [];
   for (let s = 0; s <= axisLen(); s += step) ticks.push(el("div", { class: "ed-tick", style: `left:${pct(s)}`, text: s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s}s` }));
-  d.ruler.replaceChildren(...ticks);
+  d.rknob ||= el("div", { class: "ed-rknob" });
+  d.rknob.style.left = pct(ed.t);
+  d.ruler.replaceChildren(...ticks, d.rknob);
   if (d.trimEnd) d.trimEnd.disabled = !(ed.pad > 0);
 }
 
@@ -1303,20 +1314,47 @@ function setZoom(pps) {
   ed.lastT = -1;
 }
 
-/// Drag on the ruler/empty track to move the playhead. Clip bars handle their own pointer.
-function timelineDrag(line) {
-  const at = (e) => {
-    const r = line.getBoundingClientRect();
-    return clamp((e.clientX - r.left) / ed.pps, 0, axisLen());
+const EDGE = 48;                    // px from the timeline's left/right edge where a held drag starts scrolling it
+
+/// While a drag is held near the left or right edge of the timeline, scroll it that way (faster the nearer the edge)
+/// and call `follow(clientX)` so the drag keeps up with the moving view. `move(clientX)` on every pointer move, `stop()` on release.
+function edgeScroller(follow) {
+  let x = null, raf = 0;
+  const step = () => {
+    raf = 0;
+    const sc = ed?.dom.tls;
+    if (!sc || x == null) return;
+    const r = sc.getBoundingClientRect();
+    const lo = r.left + TL_LABEL + EDGE, hi = r.right - EDGE;
+    const over = x < lo ? x - lo : x > hi ? x - hi : 0;
+    if (!over) return;
+    const before = sc.scrollLeft;
+    sc.scrollLeft = Math.max(0, before + clamp(over / EDGE, -2, 2) * 18);
+    if (sc.scrollLeft !== before) follow(x);
+    raf = requestAnimationFrame(step);
   };
+  return {
+    move(cx) { x = cx; if (!raf) raf = requestAnimationFrame(step); },
+    stop() { x = null; cancelAnimationFrame(raf); raf = 0; },
+  };
+}
+
+/// Drag on the ruler/empty track/playhead line to move the playhead; `origin` is the element whose left edge is time 0.
+function timelineDrag(line, origin = line) {
+  const at = (cx) => clamp((cx - origin.getBoundingClientRect().left) / ed.pps, 0, axisLen());
   let grab = false;
+  const edge = edgeScroller((cx) => seek(at(cx)));
   line.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
     grab = true;
     line.setPointerCapture(e.pointerId);
-    seek(at(e));
+    seek(at(e.clientX));
   });
-  line.addEventListener("pointermove", (e) => { if (grab) seek(at(e)); });
-  line.addEventListener("pointerup", () => { grab = false; });
+  line.addEventListener("pointermove", (e) => { if (grab) { seek(at(e.clientX)); edge.move(e.clientX); } });
+  const end = () => { grab = false; edge.stop(); };
+  line.addEventListener("pointerup", end);
+  line.addEventListener("pointercancel", end);
 }
 
 // ---------- bookmarks (from session recordings) ----------
@@ -1671,7 +1709,9 @@ function clipDrag(e, c, mode) {
   const rect = d.timeline.getBoundingClientRect();
   const spp = 1 / ed.pps;                                // timeline seconds per pixel
   const room = (endT) => { ed.axisMin = endT + 8; applyAxis(); };  // the track keeps growing ahead of a clip dragged to the right
-  const x0 = e.clientX, orig = { start: c.start, in: c.in, out: c.out };
+  const x0 = e.clientX, sc0 = d.tls.scrollLeft, orig = { start: c.start, in: c.in, out: c.out };
+  const shift = (cx) => cx - x0 + (d.tls.scrollLeft - sc0);   // pointer travel plus how far the view scrolled meanwhile
+  let lastX = x0;
   const bar = e.currentTarget.closest(".ed-sec");
   const was = state();
   let moved = false;
@@ -1689,8 +1729,10 @@ function clipDrag(e, c, mode) {
     return pins.find((p) => Math.abs(p - t) < 8 * spp) ?? t;
   };
   const onMove = (ev) => {
-    const dx = ev.clientX - x0;
+    lastX = ev.clientX;
+    const dx = shift(ev.clientX);
     if (!moved && Math.abs(dx) < 4) return;
+    if (moved) edge.move(ev.clientX);
     if (!moved) { moved = true; bar?.classList.add("drag"); ed.selClip = c.id; ed.selected = null; }
     const dt = dx * spp;
     if (mode === "move") {
@@ -1712,7 +1754,9 @@ function clipDrag(e, c, mode) {
       place(null);
     }
   };
+  const edge = edgeScroller(() => onMove({ clientX: lastX }));
   const onUp = (ev) => {
+    edge.stop();
     removeEventListener("pointermove", onMove);
     removeEventListener("pointerup", onUp);
     removeEventListener("pointercancel", onUp);
@@ -1724,7 +1768,7 @@ function clipDrag(e, c, mode) {
       return;
     }
     if (mode === "move") {
-      const want = Math.max(0, orig.start + (ev.clientX - x0) * spp);
+      const want = Math.max(0, orig.start + shift(ev.clientX) * spp);
       if (ed.snapOff) c.start = want; else Clips.reorder(ed.clips, c.id, want);
     }
     ed.axisMin = 0;
@@ -2301,7 +2345,9 @@ function renderLanes() {
   for (let n = 0; n < ed.lanes.audio; n++) lane("audio", n);
   // One playhead line across all the tracks.
   d.laneHead = el("div", { class: "ed-head ed-lane-head" });
-  d.lanes.replaceChildren(el("div", { class: "ed-lanes-in" }, ...rows, el("div", { class: "ed-lane-headbox" }, d.laneHead)));
+  const headBox = el("div", { class: "ed-lane-headbox" }, d.laneHead);
+  timelineDrag(d.laneHead, headBox);
+  d.lanes.replaceChildren(el("div", { class: "ed-lanes-in" }, ...rows, headBox));
   ed.lastT = -1;
   const more = (kind, label) => el("button", { class: "btn", text: `+ ${label} track`, disabled: ed.lanes[kind] >= MAX_LANES ? "" : null,
     onclick: () => { ed.lanes[kind]++; renderLanes(); } });
@@ -3308,6 +3354,11 @@ document.addEventListener("keydown", (e) => {
   const a = document.activeElement;
   const typing = a && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && !["range", "checkbox"].includes(a.type)));
   const mod = e.ctrlKey || e.metaKey;
+  if (e.key === "Escape" && (document.fullscreenElement || performance.now() - (ed.fsChangedAt || -1e9) < 400)) {
+    if (document.fullscreenElement) document.exitFullscreen();   // Esc leaves full screen first; it must not close the editor too
+    return;
+  }
+  if ((e.key === "f" || e.key === "F") && !mod && !typing && !e.repeat) { e.preventDefault(); toggleFull(); return; }
   if (e.key === "Escape" && !typing) { if (projectUnsaved()) toast("You have unsaved changes: press Save project, or leave with the Home button"); else closeEditor(); }
   else if (typing) return;
   else if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }

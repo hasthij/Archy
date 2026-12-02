@@ -16,7 +16,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::aac::{AacEncoder, AacInfo};
-use crate::capture::{device_client, pcm_format};
+use crate::capture::{device_client, pcm_format, DefaultWatch};
 use crate::resample::{device_rate, Resampler};
 use crate::{AudioPacket, CHANNELS, SAMPLE_RATE};
 
@@ -154,6 +154,8 @@ fn drain(
     }
 }
 
+/// Runs the mix. A failure while following the default devices, after one of them changed, is
+/// reported as a switch (`DEFAULT_CHANGED`), not a death.
 pub fn run(
     output: Option<String>,
     mic: Option<String>,
@@ -162,6 +164,28 @@ pub fn run(
     stop: &Arc<AtomicBool>,
     ready: &SyncSender<Result<AacInfo>>,
     on_packet: &mut dyn FnMut(AudioPacket),
+) -> Result<()> {
+    let mut watches = [
+        output.is_none().then(|| DefaultWatch::new(false)),
+        mic.is_none().then(|| DefaultWatch::new(true)),
+    ];
+    let result = run_on(output, mic, kbps, volumes, stop, ready, on_packet, &mut watches);
+    match result {
+        Err(e) if e.code() != crate::capture::DEFAULT_CHANGED && watches.iter_mut().flatten().any(DefaultWatch::moved_now) => Err(DefaultWatch::error()),
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_on(
+    output: Option<String>,
+    mic: Option<String>,
+    kbps: u32,
+    volumes: &crate::Volumes,
+    stop: &Arc<AtomicBool>,
+    ready: &SyncSender<Result<AacInfo>>,
+    on_packet: &mut dyn FnMut(AudioPacket),
+    watches: &mut [Option<DefaultWatch>; 2],
 ) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     crate::audio_thread();
@@ -189,6 +213,13 @@ pub fn run(
     while !stop.load(Ordering::Acquire) {
         // Two devices without a shared event: a 10 ms poll is cheap and keeps latency low.
         std::thread::sleep(Duration::from_millis(10));
+        if watches.iter_mut().flatten().any(DefaultWatch::changed) {
+            unsafe {
+                let _ = sys_client.Stop();
+                let _ = mic_client.Stop();
+            }
+            return Err(DefaultWatch::error());
+        }
         drain(&sys, &mut a, None, sys_rs.as_mut())?;
         drain(&mic_cap, &mut b, Some(&mut mic_filter), mic_rs.as_mut())?;
         let ends = [a.end(), b.end()];
