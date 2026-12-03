@@ -82,18 +82,19 @@ const EASE = {
 const AN_IN = [["none", "None"], ["fade", "Fade"], ["slideL", "Slide from left"], ["slideR", "Slide from right"], ["slideU", "Slide up"], ["slideD", "Slide down"],
   ["pop", "Pop"], ["spin", "Spin"], ["blur", "Blur"], ["type", "Typewriter"],
   ["zoomIn", "Zoom in"], ["zoomOut", "Zoom out"], ["flipX", "Flip across"], ["flipY", "Flip down"], ["drop", "Drop"], ["rise", "Rise"],
-  ["swing", "Swing"], ["bounce", "Bounce"], ["glitch", "Glitch"], ["whip", "Whip"], ["stretch", "Stretch"], ["skew", "Skew"], ["roll", "Roll"], ["flash", "Flash"], ["tilt", "Tilt"], ["jello", "Jelly"]];
-const AN_LOOP = [["none", "None"], ["pulse", "Pulse"], ["float", "Float"], ["wiggle", "Wiggle"], ["spin", "Spin"], ["shake", "Shake"], ["blink", "Blink"],
-  ["heartbeat", "Heartbeat"], ["swing", "Swing"], ["bounce", "Bounce"], ["jelly", "Jelly"], ["glitch", "Glitch"], ["flash", "Flash"], ["breathe", "Breathe"], ["orbit", "Orbit"]];
+  ["swing", "Swing"], ["bounce", "Bounce"], ["glitch", "Glitch"], ["whip", "Whip"], ["stretch", "Stretch"], ["skew", "Skew"], ["roll", "Roll"], ["flash", "Flash"], ["tilt", "Tilt"], ["jello", "Jelly"],
+  ["swirl", "Swirl"], ["whirl", "Whirl zoom"], ["slam", "Slam"], ["punch", "Punch"], ["rubber", "Rubber"], ["shake", "Shake"], ["twist", "Twist"], ["slideBlur", "Slide blur"],
+  ["dolly", "Dolly"], ["shutter", "Shutter"], ["cinematic", "Cinematic"], ["fall", "Fall"], ["beat", "Heartbeat"], ["strobe", "Strobe"], ["ghost", "Ghost"], ["stomp", "Stomp"],
+  ["pendulum", "Pendulum"], ["wobble", "Wobble"]];
 const AN_EASE = [["smooth", "Smooth"], ["inout", "In-out"], ["linear", "Linear"], ["back", "Overshoot"], ["elastic", "Elastic"], ["bounce", "Bounce"]];
 const AN_DEFAULT = { in: "none", out: "none", inDur: 0.6, outDur: 0.6, inDelay: 0, outDelay: 0, ease: "smooth", dist: 30, loop: "none", speed: 1, strength: 50 };
 /// An item's animation with defaults filled in. Older projects stored one `delay` (the start delay).
 const anOf = (it) => {
-  const a = { ...AN_DEFAULT, ...(it.an || {}) };
+  const a = { ...AN_DEFAULT, ...(it.an || {}), loop: "none" };   // "While it shows" is retired: old projects stop looping
   if (it.an && it.an.inDelay === undefined && it.an.delay) a.inDelay = it.an.delay;
   return a;
 };
-const hasAnim = (it) => !!it.an && (it.an.in !== "none" || it.an.out !== "none" || it.an.loop !== "none");
+const hasAnim = (it) => !!it.an && (it.an.in !== "none" || it.an.out !== "none");
 /// Steady pseudo-random number in 0..1 for a step number (glitch jitter): same input, same output.
 const noise = (n) => { const x = Math.sin(n * 12.9898) * 43758.5453; return x - Math.floor(x); };
 const NO_STATE = { op: 1, tx: 0, ty: 0, sc: 1, rt: 0, bl: 0, type: 1, sx: 1, sy: 1, sk: 0, br: 1 };
@@ -129,6 +130,24 @@ function animState(o, lt, len, W) {
     else if (kind === "roll") { s.tx -= r * D * 1.5; s.rt -= r * Math.PI * 2; s.op *= Math.min(1, e * 3); }
     else if (kind === "flash") { s.br = 1 + r * 5; s.op *= Math.min(1, e * 6); }
     else if (kind === "tilt") { s.rt += r * 0.5; s.ty += r * D * 0.3; s.op *= e; }
+    else if (kind === "swirl") { s.rt -= r * Math.PI * 2; s.sc *= e; s.op *= Math.min(1, e * 2); }
+    else if (kind === "whirl") { s.sc *= 1 + 1.5 * r; s.rt += r * Math.PI * 0.6; s.op *= Math.min(1, e * 2); s.bl = 8 * r; }
+    else if (kind === "slam") { s.sc *= 1 + 2.2 * r; s.br = 1 + r * 1.5; s.op *= Math.min(1, e * 5); }
+    else if (kind === "punch") { s.sc *= Math.max(0.01, 0.2 + 0.8 * EASE.back(e)); s.op *= Math.min(1, e * 4); }
+    else if (kind === "rubber") { s.sx *= 1 - r * 0.7 * Math.cos(r * 12); s.sy *= 1 + r * 0.5 * Math.cos(r * 12); s.op *= Math.min(1, e * 4); }
+    else if (kind === "shake") { s.tx += Math.sin(r * 40) * D * 0.12 * r; s.op *= Math.min(1, e * 4); }
+    else if (kind === "twist") { s.rt -= r * 0.9; s.sk += r * 0.5; s.sc *= 0.6 + 0.4 * e; s.op *= e; }
+    else if (kind === "slideBlur") { s.tx -= r * D * 1.2; s.bl = 16 * r; s.op *= Math.min(1, e * 3); }
+    else if (kind === "dolly") { s.sc *= 0.6 + 0.4 * e; s.ty += r * D * 0.4; s.bl = 8 * r; s.op *= e; }
+    else if (kind === "shutter") { s.sy *= Math.max(0.02, e); s.op *= Math.min(1, e * 3); }
+    else if (kind === "cinematic") { s.sc *= 1 + 0.18 * r; s.bl = 6 * r; s.op *= e; }
+    else if (kind === "fall") { s.ty -= r * D * 1.2; s.rt += r * 0.6; s.op *= Math.min(1, e * 4); }
+    else if (kind === "beat") { s.sc *= 1 + r * 0.4 * Math.sin(r * Math.PI * 3); s.op *= Math.min(1, e * 4); }
+    else if (kind === "strobe") { if (r > 0.04) s.op *= Math.floor(r * 8) % 2 === 0 ? 1 : 0.1; }
+    else if (kind === "ghost") { s.op *= e * (0.6 + 0.4 * Math.sin(r * 20)); s.bl = 6 * r; }
+    else if (kind === "stomp") { s.ty -= r * D * 0.9; s.sy *= 1 + r * 0.6; s.sx *= 1 - r * 0.2; s.op *= Math.min(1, e * 4); }
+    else if (kind === "pendulum") { s.rt += r * 0.9 * Math.cos(r * 6); s.op *= Math.min(1, e * 4); }
+    else if (kind === "wobble") { s.rt += r * 0.3 * Math.sin(r * 20); s.sx *= 1 + r * 0.15 * Math.sin(r * 20); s.op *= Math.min(1, e * 4); }
     else if (kind === "jello") { s.sx *= 1 + r * 0.5 * Math.sin(r * 14); s.sy *= 1 - r * 0.4 * Math.sin(r * 14); s.op *= Math.min(1, e * 3); }
   };
   // Start animation: waits `inDelay`, then plays for `inDur`. End animation: finishes `outDelay`
@@ -251,8 +270,8 @@ async function openEditor(clip, opts = {}) {
     items: [], lanes: { text: 1, image: 1, video: 1, audio: 1 }, audioLanes: [], media: [], selected: null,
     format: opts.format || "mp4", formats: [opts.format || "mp4"], gifWidth: 480, gifFps: 15,
     // Shape of the result: "original" or a crop like "9:16"; where the frame sits.
-    aspect: "original", cropX: 0.5, cropY: 0.5, free: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 },
-    quietSpeed: false, undo: [], redo: [],
+    aspect: "original", cropView: false, multi: new Set(), cropX: 0.5, cropY: 0.5, free: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 },
+    quietSpeed: false, undo: [], redo: [], showAim: true, aimAsk: false, aimSig: "",
     // Multi-clip timeline: every clip is a real, separate piece (see clips.js). One clock (t) drives everything.
     clips: [{
       id: 1, media: { isRec: true, path: clip.path, info, name: clip.name }, name: clip.name,
@@ -423,6 +442,7 @@ function stopAudio() {
 
 // ---------- icons (Lucide-style, 24x24 stroke) ----------
 const ED_ICONS = {
+  pen: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   film: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/>',
   type: '<path d="M4 7V4h16v3M9 20h6M12 4v16"/>',
   captions: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 12h3M14 12h3M7 15.5h6"/>',
@@ -430,6 +450,9 @@ const ED_ICONS = {
   sparkles: '<path d="M12 3l1.8 4.7 4.7 1.8-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2 2.2.8-2.2.8L19 21l-.8-2.2-2.2-.8 2.2-.8z"/>',
   trans: '<path d="M4 8h13l-3-3M20 16H7l3 3"/>',
   crop: '<path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/>',
+  target: '<circle cx="12" cy="12" r="8"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/>',
+  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  eyeoff: '<path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4M6.3 6.3C3.6 8.2 2 12 2 12s3.6 7 10 7a10 10 0 0 0 4-.8M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
   play: '<path d="M7 4l13 8-13 8z" fill="currentColor"/>',
   pause: '<path d="M8 5v14M16 5v14" stroke-width="3.2"/>',
   prev: '<path d="M6 5v14M18 5l-9 7 9 7z"/>',
@@ -489,7 +512,9 @@ function buildEditor() {
   d.canvas = el("canvas", { class: "ed-canvas" });
   d.cropGrip = el("div", { class: "ed-crop-grip", text: "Drag to move", role: "slider", "aria-label": "Move the crop frame", tabindex: "0" });
   d.crop = el("div", { class: "ed-crop", hidden: true }, d.cropGrip);
-  d.stage = el("div", { class: "ed-stage" }, d.video, d.canvas, d.crop);
+  d.aimOver = el("div", { class: "ed-aimover", hidden: true });
+  d.aimOver.addEventListener("pointerdown", (e) => { if (e.target.closest(".msg")) return; e.preventDefault(); e.stopPropagation(); aimOverClick(e); });
+  d.stage = el("div", { class: "ed-stage" }, d.video, d.canvas, d.crop, d.aimOver);
   cropDrag(d.cropGrip);
   cropHandles(d.crop);
   stagePointer(d.canvas);
@@ -540,6 +565,7 @@ function buildEditor() {
     return { bar, panes };
   };
   d.showTab = (name, id) => {
+    if (name === "right" && id !== "sel" && (ed?.aiming || ed?.aimAsk)) cancelAim();   // the spot picker lives in the Selected tab
     const root = name === "left" ? d.leftBox : d.side;
     root.querySelectorAll(".ed-tab").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === id)));
     root.querySelectorAll(".ed-pane").forEach((p) => { p.hidden = p.dataset.pane !== id; });
@@ -549,6 +575,7 @@ function buildEditor() {
     ["text", "Text", (d.txtBox = el("div")), "type"],
     ["captions", "Captions", (d.capBox = el("div", { class: "cap-opt" })), "captions"],
     ["images", "Images", (d.imgBox = el("div")), "film"],
+    ["draw", "Draw", (d.drawBox = el("div")), "pen"],
     ["anim", "Animations", (d.animBox = el("div")), "sparkles"],
     ["trans", "Transitions", (d.trBox = el("div")), "swap"],
     ["crop", "Crop", (d.cropBox = el("div")), "crop"],
@@ -634,11 +661,13 @@ function buildEditor() {
     const m = d.stage.parentElement; if (!m) return;
     const cs = getComputedStyle(m), avail = m.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
     const availH = m.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - 56; // 56 = transport row
-    const w = Math.max(160, Math.min(avail, Math.max(120, availH) * info.width / info.height));
-    d.stage.style.setProperty("--ar", String(info.width / Math.max(1, info.height)));
+    const view = cropView(), sw = info.width * (view ? view.w : 1), sh = info.height * (view ? view.h : 1); // the picture the stage shows
+    const w = Math.max(160, Math.min(avail, Math.max(120, availH) * sw / sh));
+    d.stage.style.setProperty("--ar", String(sw / Math.max(1, sh)));
     d.stage.style.width = `${w}px`;
-    d.stage.style.height = `${Math.round(w * info.height / Math.max(1, info.width))}px`;
+    d.stage.style.height = `${Math.round(w * sh / Math.max(1, sw))}px`;
   };
+  d.fitStage = fitStage;
   fitStage();
   d.fit = new ResizeObserver(fitStage); d.fit.observe(d.stage.parentElement);
   dropAllSetup(box);
@@ -688,7 +717,7 @@ function buildEditor() {
   refreshSaveChip();
   ed.saveTimer = setInterval(refreshSaveChip, 2500);
   magnetLabel();
-  renderBay(); renderAudio(); renderLanes(); renderProps(); renderExport(); renderCrop(); renderSections();
+  renderBay(); renderAudio(); renderLanes(); renderProps(); renderExport(); renderCrop(); renderSections(); applyCropView();
 }
 
 // ---------- auto captions ----------
@@ -937,7 +966,9 @@ function renderCaptions() {
           })() : null,
           el("div", { class: "ed-row", role: "group", "aria-label": `${sp.name} colour` }, CAP_COLORS.map((col) => el("button", {
             class: "ed-swatch", style: `background:${col}`, "aria-label": col, "aria-pressed": String(sp.color === col),
-            onclick: () => { sp.color = col; applySpeaker(n); renderCaptions(); } }))),
+            onclick: () => { sp.color = col; applySpeaker(n); renderCaptions(); } })).concat(
+            (() => { const pk = el("input", { type: "color", class: "ed-colorpick", "aria-label": `${sp.name}: pick any colour`, value: /^#[0-9a-f]{6}$/i.test(sp.color) ? sp.color : "#ffffff" });
+              pk.addEventListener("input", () => { sp.color = pk.value; applySpeaker(n); }); pk.addEventListener("change", () => renderCaptions()); return pk; })())),
           chipGroup("Font", FONTS.map(([f, label]) => [f, label, `font-family:"${f}"`]), sp.font, (v) => { sp.font = v; applySpeaker(n); }),
           sizeSlider("Size", sp.size * 100, 2, 20, (v) => { sp.size = v / 100; applySpeaker(n); }),
           el("div", { class: "chips ed-chips", role: "group", "aria-label": "Position" },
@@ -1127,6 +1158,7 @@ function tick(ts) {
   const t = ed.t;
   const c = shownClip();
   followClip(c, t);
+  syncAimOver();   // the crosshair and path travel with the playhead
   updateMeters();
   if (t !== ed.lastT) {
     ed.lastT = t;
@@ -1214,6 +1246,7 @@ function drawPreview(t) {
     const hs = 12 / k;
     ctx.fillRect(x + w - hs / 2, y + h - hs / 2, hs, hs);
   }
+  syncAimOver();
 }
 
 // ---------- moving and resizing on the video ----------
@@ -1390,6 +1423,7 @@ async function loadBookmarks() {
 // ---------- clips: split, speed, zoom, move, trim ----------
 const SPEEDS = [[0.25, "0.25×"], [0.5, "0.5×"], [1, "1×"], [2, "2×"]];
 const ZOOMS = [[1, "None"], [1.5, "1.5×"], [2, "2×"]];
+const ZOOM_PICKS = [150, 200, 300, 400];
 
 /// Everything after a change to the clips: lengths, selection, bars, panels.
 function clipsChanged() {
@@ -1406,6 +1440,8 @@ function clipsChanged() {
 function settle(c) { if (ed.snapOff) Clips.fixOverlap(ed.clips, c?.id); else Clips.pack(ed.clips); }
 
 function selectClip(id, seekTo) {
+  if (ed.aiming?.id !== id) ed.aiming = null;                 // picking a spot belongs to one clip: leave it behind with the selection
+  if (ed.selClip !== id) ed.aimAsk = false;
   ed.selClip = id; ed.selected = null;
   if (seekTo != null) seek(seekTo);
   renderSections(); renderProps(); renderLanes();
@@ -1467,9 +1503,15 @@ function transitionFx(t, c) {
   if (live(c) && touching(c) && t - c.start < c.tr.dur / 2) { tr = c.tr; q = 0.5 + (t - c.start) / tr.dur; }
   else if (live(next) && touching(next) === c && next.start - t < next.tr.dur / 2) { tr = next.tr; q = 0.5 - (next.start - t) / tr.dur; }
   if (!tr) return none;
-  const e = (EASE[tr.ease] || EASE.smooth)(clamp(q, 0, 1));
+  return trLook(tr.type, (EASE[tr.ease] || EASE.smooth)(clamp(q, 0, 1)), t);
+}
+
+/// The picture's look at eased progress `e` (0 = start of the cut, 0.5 = middle, 1 = end) of a transition kind.
+/// Shared by the preview, the transition tiles and (as numbers) the saved video.
+function trLook(T, e, t) {
+  const none = { tf: "", op: "", cp: "", fl: "" };
   const m = Math.abs(2 * e - 1), mid = 1 - m, side = e < 0.5 ? -1 : 1; // m: 1 = clear picture, 0 = middle of the cut
-  const T = tr.type, n = noise(Math.floor(t * 30));
+  const n = noise(Math.floor(t * 30));
   const out = (o) => ({ ...none, ...o });
   if (T === "fade") return out({ op: String(0.25 + 0.75 * m) });
   if (T === "dip") return out({ op: String(m) });
@@ -1515,10 +1557,12 @@ function clipAnimFx(c, t) {
 /// Every frame: the clip's zoom and transition look on the picture, and its volume on a clip change.
 function followClip(c, t) {
   const fx = transitionFx(t, c);
-  const zoom = c ? Clips.zoomAt(c, Clips.toSource(c, t)) : 1;   // follows the zoom line when the clip has one
+  const zoom = c && !ed.aiming ? Clips.zoomAt(c, Clips.toSource(c, t)) : 1;   // follows the zoom line when the clip has one; whole picture while picking a spot
   const an = clipAnimFx(c, t);
-  const z = (zoom === 1 ? "" : `scale(${zoom.toFixed(3)})`) + an.tf + fx.tf;
-  const fl = (fx.fl + " " + an.fl).trim();
+  const aim = zoom === 1 ? null : Clips.aimAt(c, Clips.toSource(c, t));   // the point the zoom closes in on
+  const shift = aim ? `translate(${((1 - zoom) * (aim.x - 0.5) * 100).toFixed(2)}%, ${((1 - zoom) * (aim.y - 0.5) * 100).toFixed(2)}%) ` : "";
+  const z = (zoom === 1 ? "" : `${shift}scale(${zoom.toFixed(3)})`) + an.tf + fx.tf;
+  const fl = (Clips.lookCss(c || {}) + " " + fx.fl + " " + an.fl).trim();
   const op = an.op && fx.op ? String(+an.op * +fx.op) : an.op || fx.op;
   const d = ed.dom;
   const key = z + "|" + op + "|" + fx.cp + "|" + fl;
@@ -1682,7 +1726,9 @@ function renderSecPanel() {
     el("p", { class: "ed-note", text: ed.clips.length > 1
       ? "Click a clip to select it, drag it to move it, drag its edges to trim. Press S to split at the playhead."
       : "Play to a moment and press Split at playhead to cut the clip into separate clips." }),
+    c ? el("b", { text: "Speed of this clip" }) : null,
     c ? chipGroup(`Speed (${c.name || "clip"})`, SPEEDS, c.speed, (v) => { snap(); Clips.setSpeed(c, v); settle(c); clipsChanged(); }) : null,
+    c ? el("b", { text: "Zoom of this clip" }) : null,
     c ? chipGroup(`Zoom (${c.name || "clip"})`, ZOOMS, c.zoom, (v) => { if (c.auto) c.auto.zoom = []; set({ zoom: v }); }) : null,
   ].filter(Boolean));
 }
@@ -1805,29 +1851,100 @@ const TEXT_PRESETS = [
   ["Spaced", { font: "Trebuchet MS", color: "#FFFFFF", outline: true, spacing: 0.25, size: 0.05 }],
   ["Big", { font: "Impact", color: "#FFFFFF", outline: true, size: 0.14, lineGap: 0.9 }],
 ];
-const STICKERS = [
-  ["Arrow", '<path d="M10 50h70M55 25l30 25-30 25" fill="none" stroke="#FFE14D" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>'],
-  ["Star", '<path d="M50 8l12 27 29 3-22 20 7 29-26-15-26 15 7-29L9 38l29-3z" fill="#FFE14D" stroke="#000" stroke-width="3"/>'],
-  ["Circle", '<circle cx="50" cy="50" r="38" fill="none" stroke="#FF5C5C" stroke-width="9"/>'],
-  ["Badge", '<rect x="8" y="28" width="84" height="44" rx="12" fill="#4D8DFF"/><text x="50" y="58" font-family="Impact" font-size="24" text-anchor="middle" fill="#fff">NEW</text>'],
-  ["Heart", '<path d="M50 88C20 62 8 46 8 30a20 20 0 0 1 42-6 20 20 0 0 1 42 6c0 16-12 32-42 58z" fill="#FF5C5C" stroke="#fff" stroke-width="4"/>'],
-  ["Check", '<circle cx="50" cy="50" r="42" fill="#5CFF8F" stroke="#0B3D1E" stroke-width="4"/><path d="M28 52l16 16 30-34" fill="none" stroke="#0B3D1E" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>'],
-  ["Cross", '<circle cx="50" cy="50" r="42" fill="#FF5C5C" stroke="#fff" stroke-width="4"/><path d="M32 32l36 36M68 32L32 68" stroke="#fff" stroke-width="10" stroke-linecap="round"/>'],
-  ["Fire", '<path d="M50 6c4 18 26 28 26 52a26 26 0 0 1-52 0c0-14 8-20 12-30 6 6 6 12 8 14 4-10 2-22 6-36z" fill="#FF8A3D" stroke="#FFE14D" stroke-width="4" stroke-linejoin="round"/>'],
-  ["Bolt", '<path d="M58 4L20 56h26l-8 40 42-56H54z" fill="#FFE14D" stroke="#000" stroke-width="3" stroke-linejoin="round"/>'],
-  ["Crown", '<path d="M10 76V30l24 22 16-30 16 30 24-22v46z" fill="#FFE14D" stroke="#000" stroke-width="3" stroke-linejoin="round"/><rect x="10" y="76" width="80" height="10" fill="#FFB020" stroke="#000" stroke-width="3"/>'],
-  ["Skull", '<path d="M50 8C28 8 14 24 14 44c0 12 6 20 14 24v16h12v-8h4v8h12v-8h4v8h12V68c8-4 14-12 14-24C86 24 72 8 50 8z" fill="#fff" stroke="#000" stroke-width="3"/><circle cx="36" cy="46" r="9" fill="#000"/><circle cx="64" cy="46" r="9" fill="#000"/>'],
-  ["Target", '<circle cx="50" cy="50" r="42" fill="none" stroke="#FF5C5C" stroke-width="8"/><circle cx="50" cy="50" r="26" fill="none" stroke="#FF5C5C" stroke-width="8"/><circle cx="50" cy="50" r="8" fill="#FF5C5C"/>'],
-  ["Speech", '<path d="M12 14h76a6 6 0 0 1 6 6v46a6 6 0 0 1-6 6H44L24 90V72H12a6 6 0 0 1-6-6V20a6 6 0 0 1 6-6z" fill="#fff" stroke="#000" stroke-width="4"/>'],
-  ["Play", '<circle cx="50" cy="50" r="42" fill="#4D8DFF" stroke="#fff" stroke-width="4"/><path d="M40 30l32 20-32 20z" fill="#fff"/>'],
-  ["Pointer", '<path d="M20 8l56 40-26 4 14 30-12 6-14-30-18 18z" fill="#fff" stroke="#000" stroke-width="4" stroke-linejoin="round"/>'],
-  ["Ribbon", '<rect x="6" y="34" width="88" height="32" fill="#FF5C5C" stroke="#fff" stroke-width="3"/><text x="50" y="58" font-family="Impact" font-size="22" text-anchor="middle" fill="#fff">GG</text>'],
+// Stickers: one drawing style (dark outline, glossy gradient fill, white die-cut edge) in groups, drawn on a 100 x 100 sheet.
+const STK = { yellow: "#FFD93B", red: "#FF4D4D", blue: "#4D8DFF", green: "#35D07F", orange: "#FF8A3D", ink: "#14161C" };
+const stkGrad = (id, a, b) => `<linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient>`;
+/// Shared fills for every sticker: top-light gradients so the shapes read as solid, glossy badges instead of flat blobs.
+const STICKER_FILLS = stkGrad("gy", "#FFEB7A", "#FFA91A") + stkGrad("gr", "#FF8A8A", "#DC2323") + stkGrad("gb", "#8DBBFF", "#2358DB") + stkGrad("gg", "#7BF5B0", "#10A653")
+  + stkGrad("go", "#FFBE7A", "#F2630C") + stkGrad("gp", "#CFA6FF", "#7436DC") + stkGrad("gw", "#FFFFFF", "#BFC8D8") + stkGrad("gk", "#667086", "#171B26") + stkGrad("gc", "#8AF3FF", "#139FD6");
+/// A thick outlined stroke (ink under, colour on top) for arrows, scribbles and brackets.
+const stkLine = (d, color, w = 11) => `<path d="${d}" fill="none" stroke="${STK.ink}" stroke-width="${w + 7}" stroke-linecap="round" stroke-linejoin="round"/><path d="${d}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+const stkFill = (d, g, w = 5) => `<path d="${d}" fill="url(#${g})" stroke="${STK.ink}" stroke-width="${w}" stroke-linejoin="round" stroke-linecap="round"/>`;
+const stkDisc = (cx, cy, r, g, w = 5) => `<circle cx="${cx}" cy="${cy}" r="${r}" fill="url(#${g})" stroke="${STK.ink}" stroke-width="${w}"/>`;
+const stkShine = (d, o = 0.34) => `<path d="${d}" fill="#fff" opacity="${o}"/>`;
+const stkText = (t, x, y, size, fill = "#fff") => `<text x="${x}" y="${y}" font-family="Impact, 'Arial Black', sans-serif" font-size="${size}" text-anchor="middle" fill="${fill}" stroke="${STK.ink}" stroke-width="4" stroke-linejoin="round" paint-order="stroke">${t}</text>`;
+const stkTag = (text, g, color, size) => `<rect x="4" y="28" width="92" height="44" rx="12" fill="url(#${g})" stroke="${STK.ink}" stroke-width="5"/><rect x="10" y="32" width="80" height="12" rx="6" fill="#fff" opacity=".3"/>${stkText(text, 50, 50 + size * 0.36, size, color)}`;
+const stkFace = (g = "gy") => stkDisc(50, 50, 42, g) + stkShine("M22 30C28 14 48 8 62 12 46 16 34 26 30 40z", 0.4);
+/// A starburst with `n` points between radii r1 (valleys) and r2 (tips).
+const stkBurst = (cx, cy, r1, r2, n) => {
+  const pts = Array.from({ length: n * 2 }, (_, i) => { const a = (Math.PI * i) / n - Math.PI / 2, r = i % 2 ? r1 : r2; return `${(cx + r * Math.cos(a)).toFixed(1)} ${(cy + r * Math.sin(a)).toFixed(1)}`; });
+  return `M${pts.join("L")}z`;
+};
+/// Short lines pointing away from the middle: speed / focus lines.
+const stkRays = (n, r1, r2) => Array.from({ length: n }, (_, i) => { const a = (Math.PI * 2 * i) / n; return `M${(50 + r1 * Math.cos(a)).toFixed(1)} ${(50 + r1 * Math.sin(a)).toFixed(1)}L${(50 + r2 * Math.cos(a)).toFixed(1)} ${(50 + r2 * Math.sin(a)).toFixed(1)}`; }).join("");
+const stkStar4 = (cx, cy, r) => `M${cx} ${cy - r}C${cx + r * 0.12} ${cy - r * 0.3} ${cx + r * 0.3} ${cy - r * 0.12} ${cx + r} ${cy}C${cx + r * 0.3} ${cy + r * 0.12} ${cx + r * 0.12} ${cy + r * 0.3} ${cx} ${cy + r}C${cx - r * 0.12} ${cy + r * 0.3} ${cx - r * 0.3} ${cy + r * 0.12} ${cx - r} ${cy}C${cx - r * 0.3} ${cy - r * 0.12} ${cx - r * 0.12} ${cy - r * 0.3} ${cx} ${cy - r}z`;
+
+const STICKER_GROUPS = [
+  ["Point at it", [
+    ["Arrow", stkFill("M6 38H52V14L94 50 52 86V62H6z", "gy") + stkShine("M10 41H54V22L76 42H10z")],
+    ["Arrow down", stkFill("M38 6H62V52H86L50 94 14 52H38z", "gy") + stkShine("M41 10H59V52H41z")],
+    ["Curved arrow", stkLine("M14 80C14 42 44 24 72 30", STK.yellow, 11) + stkFill("M58 8L96 30 64 56z", "gy")],
+    ["Ring", `<circle cx="50" cy="50" r="34" fill="none" stroke="${STK.ink}" stroke-width="19"/><circle cx="50" cy="50" r="34" fill="none" stroke="url(#gr)" stroke-width="12"/>`],
+    ["Crosshair", stkLine("M50 8V32M50 68V92M8 50H32M68 50H92", STK.red, 8) + `<circle cx="50" cy="50" r="24" fill="none" stroke="${STK.ink}" stroke-width="14"/><circle cx="50" cy="50" r="24" fill="none" stroke="url(#gr)" stroke-width="7"/>` + stkDisc(50, 50, 4, "gw", 2)],
+    ["Corners", stkLine("M16 36V16H36M64 16H84V36M84 64V84H64M36 84H16V64", "#FFFFFF", 8)],
+    ["Scribble", stkLine("M8 58C22 40 32 74 46 54S68 40 80 56 90 62 94 52", STK.red, 9)],
+    ["Cursor", stkFill("M24 6l52 44-26 4 14 30-13 6-14-30-17 18z", "gw")],
+    ["Bullseye", stkDisc(50, 50, 40, "gr") + stkDisc(50, 50, 27, "gw", 4) + stkDisc(50, 50, 14, "gr", 4) + stkDisc(50, 50, 4, "gk", 2)],
+  ]],
+  ["Words", [
+    ["LIVE", stkTag("LIVE", "gr", "#fff", 30)], ["NEW", stkTag("NEW", "gb", "#fff", 32)], ["CLUTCH", stkTag("CLUTCH", "gy", "#FFFFFF", 23)],
+    ["GG", stkTag("GG", "gg", "#fff", 34)], ["EZ", stkTag("EZ", "gg", "#fff", 34)], ["WOW", stkTag("WOW", "go", "#fff", 30)],
+    ["OMG", stkTag("OMG", "gp", "#fff", 30)], ["MVP", stkTag("MVP", "gy", "#fff", 30)], ["ACE", stkTag("ACE", "gr", "#fff", 32)],
+    ["1v5", stkTag("1v5", "gb", "#fff", 34)], ["HEADSHOT", stkTag("HEADSHOT", "gr", "#fff", 15)], ["LOL", stkTag("LOL", "gy", "#fff", 32)],
+    ["SUBSCRIBE", stkTag("SUBSCRIBE", "gr", "#fff", 15)], ["FOLLOW", stkTag("FOLLOW", "gb", "#fff", 18)],
+  ]],
+  ["Gaming", [
+    ["Trophy", stkLine("M26 20H12C12 38 18 46 28 48M74 20H88C88 38 82 46 72 48", STK.yellow, 7) + stkFill("M24 10H76V40C76 58 64 66 50 66S24 58 24 40z", "gy") + stkShine("M30 14H46V50C36 46 30 40 30 30z") + stkFill("M44 66H56V80H44zM28 80H72V92H28z", "gy")],
+    ["Medal", stkFill("M24 4H44L58 38 40 46z", "gb") + stkFill("M76 4H56L42 38 60 46z", "gr") + stkDisc(50, 66, 28, "gy") + stkDisc(50, 66, 19, "go", 3) + stkFill("M50 54l4 9 10 1-8 7 2 10-8-5-8 5 2-10-8-7 10-1z", "gw", 2)],
+    ["Shield", stkFill("M50 6L88 18V48C88 70 70 86 50 94 30 86 12 70 12 48V18z", "gb") + stkShine("M50 14L20 24V48C20 66 34 78 50 86z", 0.3)],
+    ["Gem", stkFill("M24 14H76L94 38 50 90 6 38z", "gc") + `<path d="M6 38H94M36 14L28 38 50 90M64 14L72 38 50 90" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="3"/>`],
+    ["Coin", stkDisc(50, 50, 40, "gy") + stkDisc(50, 50, 30, "go", 3) + stkText("$", 50, 66, 44, "#FFE27A")],
+    ["Controller", stkFill("M22 28H78C92 28 98 52 94 68 90 82 78 78 72 66H28C22 78 10 82 6 68 2 52 8 28 22 28z", "gk") + stkLine("M26 44H40M33 37V51", "#fff", 5) + stkDisc(68, 41, 5, "gr", 2) + stkDisc(77, 49, 5, "gb", 2) + stkDisc(59, 49, 5, "gg", 2) + stkDisc(68, 57, 5, "gy", 2)],
+    ["Crown", stkFill("M8 80V26l26 22 16-30 16 30 26-22v54z", "gy") + stkShine("M14 34L34 52 40 62 14 62z") + stkDisc(50, 14, 6, "gr", 3) + stkDisc(8, 24, 5, "gb", 3) + stkDisc(92, 24, 5, "gb", 3)],
+    ["Skull", stkFill("M50 6C28 6 12 22 12 44c0 12 6 20 14 24v16h12v-8h4v8h12v-8h4v8h12V68c8-4 14-12 14-24C88 22 72 6 50 6z", "gw") + `<circle cx="34" cy="46" r="10" fill="${STK.ink}"/><circle cx="66" cy="46" r="10" fill="${STK.ink}"/><path d="M50 56l-5 10h10z" fill="${STK.ink}"/>`],
+    ["Fire", stkFill("M50 4c6 20 28 30 28 54a28 28 0 0 1-56 0c0-14 8-22 12-32 6 6 8 12 10 16 4-10 2-24 6-38z", "go") + stkFill("M50 46c4 10 14 14 14 26a14 14 0 0 1-28 0c0-8 4-10 6-16 4 4 4 6 6 8 2-6 0-12 2-18z", "gy", 3)],
+    ["Bolt", stkFill("M60 2L18 56h26l-8 42 46-60H54z", "gy") + stkShine("M58 10L30 50h14z", 0.5)],
+    ["Star", stkFill("M50 6l13 27 30 4-22 21 5 30-26-14-26 14 5-30L7 37l30-4z", "gy") + stkShine("M50 14l8 18-14 4z", 0.5)],
+    ["Heart", stkFill("M50 90C20 66 6 50 6 32a22 22 0 0 1 44-6 22 22 0 0 1 44 6c0 18-14 34-44 58z", "gr") + stkShine("M20 26C22 18 30 14 38 16 30 20 26 26 26 34z", 0.5)],
+  ]],
+  ["Reactions", [
+    ["Laugh", stkFace() + stkLine("M24 40Q32 30 42 40M58 40Q68 30 76 40", STK.ink, 4) + `<path d="M24 54H76C76 76 64 88 50 88S24 76 24 54z" fill="#7A1F1F" stroke="${STK.ink}" stroke-width="4" stroke-linejoin="round"/><path d="M28 56H72V64H28z" fill="#fff"/><path d="M36 82C40 72 60 72 64 82 58 88 42 88 36 82z" fill="#FF7A7A"/>` + stkFill("M10 44q-6 10 0 14 6-4 0-14z", "gc", 2) + stkFill("M90 44q6 10 0 14-6-4 0-14z", "gc", 2)],
+    ["Cool", stkFace() + stkFill("M12 36H88V50C88 60 80 64 72 64S58 60 58 50H42C42 60 34 64 28 64S12 60 12 50z", "gk", 4) + stkLine("M20 42L30 42M64 42L74 42", "#fff", 3) + stkLine("M30 74Q50 88 70 74", STK.ink, 5)],
+    ["Shock", stkFace() + stkDisc(35, 42, 11, "gw", 4) + stkDisc(65, 42, 11, "gw", 4) + `<circle cx="35" cy="44" r="4.5" fill="${STK.ink}"/><circle cx="65" cy="44" r="4.5" fill="${STK.ink}"/><ellipse cx="50" cy="72" rx="10" ry="13" fill="${STK.ink}"/>` + stkLine("M24 24L42 28M76 24L58 28", STK.ink, 4)],
+    ["Rage", stkFace("gr") + stkLine("M22 30L42 42M78 30L58 42", STK.ink, 6) + `<circle cx="36" cy="50" r="5" fill="${STK.ink}"/><circle cx="64" cy="50" r="5" fill="${STK.ink}"/>` + stkLine("M32 76Q50 60 68 76", STK.ink, 5)],
+    ["Cry", stkFace() + stkLine("M26 44Q34 38 42 44M58 44Q66 38 74 44", STK.ink, 4) + stkFill("M30 52V82a4 4 0 0 0 8 0V52zM62 52V82a4 4 0 0 0 8 0V52z", "gc", 2) + stkLine("M36 74Q50 62 64 74", STK.ink, 5)],
+  ]],
+  ["Social", [
+    ["Like", stkFill("M10 46H28V90H10z", "gb") + stkFill("M32 46L46 8C58 6 64 18 58 32L56 42H86C94 42 96 50 94 58L88 82C86 88 82 90 76 90H32z", "gb") + stkShine("M38 52H80V58H38z", 0.35)],
+    ["Bell", stkFill("M50 6C34 6 28 20 28 36V52L14 72H86L72 52V36C72 20 66 6 50 6z", "gy") + stkDisc(50, 82, 8, "go", 3) + stkShine("M34 20C36 14 42 10 50 10 42 16 40 26 40 40L34 50z", 0.45)],
+    ["Speech", stkFill("M12 12H88a6 6 0 0 1 6 6v46a6 6 0 0 1-6 6H46L26 92V70H12a6 6 0 0 1-6-6V18a6 6 0 0 1 6-6z", "gw")],
+    ["Speech !", stkFill("M12 12H88a6 6 0 0 1 6 6v46a6 6 0 0 1-6 6H46L26 92V70H12a6 6 0 0 1-6-6V18a6 6 0 0 1 6-6z", "gy") + stkText("!", 50, 58, 50, "#fff")],
+    ["Speech ?", stkFill("M12 12H88a6 6 0 0 1 6 6v46a6 6 0 0 1-6 6H46L26 92V70H12a6 6 0 0 1-6-6V18a6 6 0 0 1 6-6z", "gb") + stkText("?", 50, 58, 50, "#fff")],
+  ]],
+  ["Callouts", [
+    ["Burst", stkFill(stkBurst(50, 50, 30, 46, 10), "gy") + stkShine("M30 24L46 14 40 34z", 0.45)],
+    ["POW", stkFill(stkBurst(50, 50, 32, 48, 9), "gr") + stkText("POW", 50, 60, 28, "#FFE95E")],
+    ["BOOM", stkFill(stkBurst(50, 50, 32, 48, 12), "go") + stkText("BOOM", 50, 58, 22, "#fff")],
+    ["Focus lines", stkLine(stkRays(14, 26, 46), "#FFFFFF", 5)],
+    ["Sparkles", stkFill(stkStar4(42, 56, 36), "gw", 4) + stkFill(stkStar4(76, 22, 16), "gy", 3) + stkFill(stkStar4(80, 76, 12), "gy", 3)],
+    ["Question", stkDisc(50, 50, 42, "gb") + stkText("?", 50, 72, 62)],
+    ["Exclaim", stkDisc(50, 50, 42, "go") + stkText("!", 50, 72, 62)],
+  ]],
+  ["Frames", [
+    ["REC", `<rect x="4" y="30" width="92" height="40" rx="20" fill="url(#gk)" stroke="${STK.ink}" stroke-width="5"/>` + stkDisc(27, 50, 9, "gr", 3) + stkText("REC", 62, 61, 28)],
+    ["Viewfinder", stkLine("M12 34V12H34M66 12H88V34M88 66V88H66M34 88H12V66", "#FFFFFF", 7) + stkLine("M42 50H58M50 42V58", "#FFFFFF", 4)],
+    ["Play", stkDisc(50, 50, 42, "gb") + stkFill("M40 28l32 22-32 22z", "gw", 3)],
+  ]],
 ];
+
+const STICKER_EDGE = '<defs><filter id="stk-edge" x="-15%" y="-15%" width="130%" height="130%"><feMorphology in="SourceAlpha" operator="dilate" radius="2.5" result="g"/><feFlood flood-color="#fff"/><feComposite in2="g" operator="in" result="edge"/><feMerge><feMergeNode in="edge"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>';
+const STICKER_DEFS = STICKER_EDGE.replace("<defs>", "<defs>" + STICKER_FILLS);
+const stickerSvg = (body, size) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 108 108" width="${size}" height="${size}">${STICKER_DEFS}<g filter="url(#stk-edge)">${body}</g></svg>`;
 
 function addSticker(name, body) {
   const img = new Image();
   img.onload = () => { if (ed) addImage({ img, name, src: img.src }, 0, ed.t); };
-  img.src = "data:image/svg+xml;utf8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="400" height="400">${body}</svg>`);
+  img.src = "data:image/svg+xml;utf8," + encodeURIComponent(stickerSvg(body, 400));
 }
 
 function pickCut(id) { ed.clipTab = "tr"; selectClip(id); }
@@ -1846,13 +1963,16 @@ function renderTools() {
   const pick = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
   pick.addEventListener("change", () => { importFiles(pick.files); pick.value = ""; });
   d.imgBox.replaceChildren(
-    el("button", { class: "btn primary", text: "Add image or GIF", onclick: () => pick.click() }), pick,
+    el("div", { class: "ed-row" }, el("button", { class: "btn primary", text: "Add image or GIF", onclick: () => pick.click() }), pick),
     el("b", { text: "Your images" }),
     (d.imgList = el("div", { class: "ed-media ed-imglist" })),
     el("b", { text: "Stickers" }),
-    el("div", { class: "ed-grid" }, STICKERS.map(([name, body]) => el("button", {
-      class: "ed-pre", title: `Add ${name}`, "aria-label": `Add ${name}`, onclick: () => addSticker(name, body),
-    }, (() => { const w = el("span", { class: "ed-stk" }); w.innerHTML = `<svg viewBox="0 0 100 100" width="36" height="36">${body}</svg>`; return w; })(), el("small", { text: name })))));
+    ...STICKER_GROUPS.flatMap(([group, list]) => [
+      el("p", { class: "ed-note", text: group }),
+      el("div", { class: "ed-grid ed-stks" }, list.map(([name, body]) => el("button", {
+        class: "ed-pre", title: `Add ${name}`, "aria-label": `Add ${name} sticker`, onclick: () => addSticker(name, body),
+      }, (() => { const w = el("span", { class: "ed-stk" }); w.innerHTML = stickerSvg(body, 48); return w; })(), el("small", { text: name })))),
+    ]));
   renderImgList();
   const aClip = !it ? selectedClip() : null;
   d.animBox.replaceChildren(it && it.kind !== "audio" ? el("div", {}, el("p", { class: "ed-note", text: `Animating: ${it.kind === "text" ? it.text : it.name}` }), animatePanel(it))
@@ -1866,25 +1986,114 @@ function renderTools() {
     cuts.length ? el("div", { class: "ed-seclist" }, cuts.map((c) => el("div", { class: "ed-secrow" + (c === sc ? " on" : ""), onclick: () => pickCut(c.id) },
       el("b", { text: `${touching(c).name || "Clip"} → ${c.name || "Clip"}` }), el("span", { text: trOf(c).type === "none" ? "cut" : TR.find(([v]) => v === trOf(c).type)[1] }))))
       : el("p", { class: "ed-note", text: "Split the clip first. Every cut between two touching clips can have a transition." }),
-    sc && touching(sc) ? clipPanelTrans(sc) : null);
+    ...(sc && touching(sc) ? [clipPanelTrans(sc)] : []));
   d.projBox.replaceChildren(
     el("div", { class: "ed-row" },
       el("button", { class: "btn", "aria-pressed": String(!ed.snapOff), text: ed.snapOff ? "Magnet: off" : "Magnet: on", title: "On: no gaps. Off: free placement.",
         onclick: () => setMagnet(!ed.snapOff) })),
     el("div", { class: "ed-row" }, el("button", { class: "btn", text: ed.projectPath ? "Update project" : "Save project", onclick: saveProject })),
     el("p", { class: "ed-note", text: ed.projectPath ? `Project: ${ed.projectName}. Saving updates this same project, it never makes a copy.` : "Not saved yet. Saving creates the project once; after that it updates the same one." }),
-    el("p", { class: "ed-note", text: `Length ${fmt(ed.total)} · ${ed.clips.length} clip(s) · ${ed.items.length} item(s).` }),
-    el("p", { class: "ed-note", text: "Keys: Space play · S split · M magnet · Del delete · Ctrl+Z undo · Ctrl+Shift+Z redo · F full screen." }));
+    el("p", { class: "ed-note", text: `Length ${fmt(ed.total)} · ${ed.clips.length} clip${ed.clips.length === 1 ? "" : "s"} · ${ed.items.length} item${ed.items.length === 1 ? "" : "s"}.` }),
+    el("p", { class: "ed-note", text: "Keys: Space play · S split · M magnet · Del delete · arrows nudge a picked item · Ctrl+D copy · C zoom crosshair · Ctrl+Z undo · ? all shortcuts." }));
+}
+
+// ---------- preview tiles (name + a small live picture of what it does) ----------
+/// Moves that change where the picture is rest on their settled frame, so a play never jumps out and back.
+const POSITIONAL = /^(slide|drop|rise|whip|roll|skew|swing|fall|dolly|stomp|twist|swirl|pendulum|shake|wobble|rubber|slam|punch)/;
+const TILE_STILL = 0.34;       // the frame a tile rests on: far enough in to show the look
+const TILE_MS = 1300;          // one play, from the corner button or a pick
+const reducedMotion = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/// A square button: a small picture and the name under it. `make(box)` builds the picture and returns what `paint(p)` needs,
+/// `paint(layers, p)` draws it at progress p (0..1). Resting on a still frame (`rest`, p) it does not move on hover:
+/// the little play button in the corner, or picking the tile, plays it once.
+let tilePlayNext = "";
+function previewTile({ key, label, selected, onpick, make, paint, rest = TILE_STILL }) {
+  const box = el("span", { class: "ed-tile-box" });
+  const layers = make(box);
+  paint(layers, rest);
+  let raf = 0;
+  const play = () => {
+    if (reducedMotion()) { paint(layers, rest); return; }
+    cancelAnimationFrame(raf);
+    const t0 = performance.now();
+    const step = (now) => {
+      const p = (now - t0) / TILE_MS;
+      if (p >= 1) { raf = 0; paint(layers, rest); return; }
+      paint(layers, p);
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+  };
+  const b = el("button", { class: "ed-tile" + (selected ? " on" : ""), "aria-pressed": String(!!selected), title: label, onclick: () => {
+    onpick();
+    if (b.isConnected) play(); else tilePlayNext = key;   // the panel redraws on a pick: the new tile plays itself
+  } }, box, el("small", { text: label }));
+  const eye = el("button", { class: "ed-tplay", title: `Preview ${label}`, "aria-label": `Preview ${label}`, onclick: (e) => { e.stopPropagation(); play(); } });
+  eye.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1.2 8.6 5 2 8.8z" fill="currentColor"/></svg>';
+  const wrap = el("div", { class: "ed-tilew" }, b, eye);
+  if (tilePlayNext && tilePlayNext === key) { tilePlayNext = ""; requestAnimationFrame(play); }
+  return wrap;
+}
+
+/// A grid of tiles for a transition kind.
+function transitionTiles(current, pick) {
+  const grid = el("div", { class: "ed-tiles", role: "group", "aria-label": "Transition" });
+  for (const [type, label] of TR) {
+    grid.append(previewTile({
+      key: `tr:${type}`, label, selected: type === current, onpick: () => pick(type),
+      make: (box) => {
+        const a = el("i", { class: "a", text: "A" }), b = el("i", { class: "b", text: "B" });
+        box.append(a, b);
+        return { a, b, type };
+      },
+      paint: (L, p) => {
+        const e = (EASE.smooth)(p), first = e < 0.5, look = L.type === "none" ? { tf: "", op: "", cp: "", fl: "" } : trLook(L.type, e, p * 9);
+        const on = first ? L.a : L.b, off = first ? L.b : L.a;
+        off.style.display = "none";
+        on.style.display = "";
+        on.style.transform = look.tf.trim();
+        on.style.opacity = look.op;
+        on.style.clipPath = look.cp;
+        on.style.filter = look.fl.replace(/(\d+(\.\d+)?)px/g, (_, n) => `${(+n * 0.3).toFixed(1)}px`);
+      },
+    }));
+  }
+  return grid;
+}
+
+/// A grid of tiles for a start (`side` "in") or end ("out") animation kind.
+function animationTiles(kinds, current, side, pick) {
+  const grid = el("div", { class: "ed-tiles", role: "group", "aria-label": side === "in" ? "Start animation" : "End animation" });
+  for (const [kind, label] of kinds) {
+    grid.append(previewTile({
+      key: `an:${side}:${kind}`, rest: POSITIONAL.test(kind) ? (side === "in" ? 1 : 0) : TILE_STILL, label, selected: kind === current, onpick: () => pick(kind),
+      make: (box) => { const chip = el("i", { class: "chip", text: "Aa" }); box.append(chip); return { chip, kind }; },
+      paint: (L, p) => {
+        const W = 54;
+        const o = { ...AN_DEFAULT, in: side === "in" ? L.kind : "none", out: side === "out" ? L.kind : "none", inDur: 1, outDur: 1, ease: "smooth", dist: 30 };
+        const s = animState(o, p, 1, W);
+        const st = L.chip.style;
+        st.transform = `translate(${s.tx}px, ${s.ty}px) rotate(${s.rt}rad)${s.sk ? ` skewX(${s.sk}rad)` : ""} scale(${s.sc * s.sx}, ${s.sc * s.sy})`;
+        st.opacity = String(Math.max(0, Math.min(1, s.op)));
+        st.filter = `${s.bl > 0.2 ? `blur(${(s.bl * 0.3).toFixed(1)}px)` : ""} ${s.br !== 1 ? `brightness(${s.br})` : ""}`.trim();
+        st.clipPath = s.type < 1 ? `inset(0 ${((1 - s.type) * 100).toFixed(0)}% 0 0)` : "";
+      },
+    }));
+  }
+  return grid;
 }
 
 function clipPanelTrans(s) {
   const tr = trOf(s);
   const put = (patch) => { snap(); s.tr = { ...trOf(s), ...patch }; ed.dirty = true; renderSections(); renderProps(); };
+  const on = tr.type !== "none";
   return el("div", {},
-    chipGroup("Transition", TR, tr.type, (v) => put({ type: v })),
-    tr.type !== "none" ? numSlider("Length", tr.dur, 0.2, 3, 0.1, (v) => `${(+v).toFixed(1)} s`, (v) => { s.tr = { ...trOf(s), dur: v }; }) : null,
-    tr.type !== "none" ? chipGroup("Easing", AN_EASE, tr.ease, (v) => put({ ease: v })) : null,
-    tr.type !== "none" ? el("div", { class: "ed-row" },
+    numSlider("Length", tr.dur, 0.2, 3, 0.1, (v) => `${(+v).toFixed(1)} s`, (v) => { s.tr = { ...trOf(s), dur: v }; }),
+    el("p", { class: "ed-note", text: on ? "How long the cut takes, half before it and half after. Press a tile’s ▶ (or pick it) to see it move." : "Pick a transition. Press a tile’s ▶ (or pick it) to see it move." }),
+    transitionTiles(tr.type, (v) => put({ type: v })),
+    on ? chipGroup("Easing", AN_EASE, tr.ease, (v) => put({ ease: v })) : null,
+    on ? el("div", { class: "ed-row" },
       el("button", { class: "btn", text: "Replay", onclick: () => { seek(Math.max(0, s.start - 1)); setPlaying(true); } }),
       el("button", { class: "btn", text: "Use on every cut", onclick: () => { snap(); ed.clips.forEach((x) => { if (touching(x)) x.tr = { ...trOf(s) }; }); renderSections(); toast("Transition set on every cut"); } })) : null,
     el("p", { class: "ed-note", text: "Saved in the video too, including wipes, circle, diamond, blinds and blur." }));
@@ -1993,8 +2202,16 @@ function updateMeters() {
 // ---------- text and image tracks ----------
 function selectedItem() { return ed.items.find((it) => it.id === ed.selected) || null; }
 
+/// What the next action (delete, duplicate, nudge) applies to: the box-selected items, else the picked one.
+function pickedItems() {
+  if (ed.multi.size) return ed.items.filter((i) => ed.multi.has(i.id));
+  const it = selectedItem();
+  return it ? [it] : [];
+}
+
 function select(id) {
   ed.selected = id;
+  ed.multi.clear();
   if (id != null) { ed.selClip = null; renderSections(); }
   ed.dirty = true;
   renderLanes();
@@ -2072,9 +2289,10 @@ function itemMenu(e, it) {
   e.preventDefault();
   e.stopPropagation();
   closeCtx();
-  if (ed.selected !== it.id) select(it.id);
+  if (ed.selected !== it.id && !ed.multi.has(it.id)) select(it.id);
+  const many = ed.multi.size > 1;
   const del = el("button", { class: "ctx-item danger", role: "menuitem", onclick: () => { closeCtx(); deleteSelected(); } },
-    svgEl(ICON_D.trash), el("span", { text: it.cap ? "Delete this caption" : "Delete" }));
+    svgEl(ICON_D.trash), el("span", { text: many ? `Delete ${ed.multi.size} items` : it.cap ? "Delete this caption" : "Delete" }));
   ctxMenu = el("div", { class: "ctx-menu", role: "menu" }, del);
   document.body.append(ctxMenu);
   const r = ctxMenu.getBoundingClientRect();
@@ -2084,9 +2302,60 @@ function itemMenu(e, it) {
 }
 
 function deleteSelected() {
+  const ids = new Set(pickedItems().map((i) => i.id));
+  if (!ids.size) return;
   snap(); // the item's media element stays alive so Undo can bring it back
-  ed.items = ed.items.filter((it) => it.id !== ed.selected);
+  ed.items = ed.items.filter((it) => !ids.has(it.id));
   select(null);
+}
+
+const NUDGE_BURST_MS = 600;   // arrow presses closer together than this are one undo step
+const NUDGE_BIG = 0.01;       // Shift+arrow moves 1% of the picture
+
+/// Moves the picked items on the picture by one pixel (a big step with Shift). Returns false when nothing can move.
+function nudgeSelected(dx, dy, big) {
+  const its = pickedItems().filter((i) => i.kind !== "audio" && typeof i.x === "number");
+  if (!its.length) return false;
+  const { width: W, height: H } = ed.info;
+  const now = performance.now();
+  if (now - (ed.nudgeAt || -1e9) > NUDGE_BURST_MS) snap();
+  ed.nudgeAt = now;
+  for (const it of its) {
+    it.x = clamp(it.x + dx * (big ? NUDGE_BIG : 1 / W), 0, 1);
+    it.y = clamp(it.y + dy * (big ? NUDGE_BIG : 1 / H), 0, 1);
+    if (it.cap) it.moved = true;
+  }
+  ed.dirty = true;
+  ed.lastT = -1;
+  return true;
+}
+
+/// Puts a copy of each picked item right after it (or on the first track with room) and picks the copies.
+function duplicateItems() {
+  const src = pickedItems().filter((i) => !i.cap);
+  if (!src.length) return false;
+  const made = [];
+  snap();
+  for (const it of src) {
+    if (full()) break;
+    const len = it.end - it.start;
+    const free = (lane, at) => at + len <= ed.total + 0.001 &&
+      !ed.items.some((x) => own(x, it.kind, lane) && x.start < at + len - 0.001 && x.end > at + 0.001);
+    const lanes = it.kind === "audio" ? ed.lanes.audio : ed.lanes[it.kind] ?? 1;
+    let spot = null;
+    for (let n = it.lane; n < lanes && !spot; n++) for (const at of [it.end, it.start]) if (!spot && free(n, at)) spot = [n, at];
+    for (let n = 0; n < it.lane && !spot; n++) if (free(n, it.start)) spot = [n, it.start];
+    if (!spot) { toast("No room next to it for a copy. Free some space on the track first"); continue; }
+    const copy = { ...it, id: nextId++, lane: spot[0], start: spot[1], end: spot[1] + len, stuck: false };
+    if (it.media) copy.el = mediaElement(it.media, it.kind === "audio" ? "audio" : "video");
+    ed.items.push(copy);
+    made.push(copy.id);
+  }
+  if (!made.length) { ed.undo.pop(); return true; }
+  select(made[made.length - 1]);
+  if (made.length > 1) { ed.multi = new Set(made); ed.selected = null; renderLanes(); }
+  toast(made.length > 1 ? `Copied ${made.length} items` : "Copied. Drag it where you want it");
+  return true;
 }
 
 // ---------- undo / redo, split, join, stick ----------
@@ -2107,6 +2376,7 @@ function restore(s) {
   ed.nextClipId = Math.max(ed.nextClipId, s.nextClipId);
   magnetLabel();
   if (!ed.items.some((i) => i.id === ed.selected)) ed.selected = null;
+  ed.multi.clear();
   clipsChanged();
 }
 
@@ -2114,6 +2384,7 @@ function undo() {
   const s = ed.undo.pop();
   if (!s) { toast("Nothing to undo"); return; }
   ed.redo.push(state());
+  ed.aiming = null; ed.aimAsk = false; ed.aimSig = "";
   restore(s);
 }
 
@@ -2121,6 +2392,7 @@ function redo() {
   const s = ed.redo.pop();
   if (!s) { toast("Nothing to redo"); return; }
   ed.undo.push(state());
+  ed.aiming = null; ed.aimAsk = false; ed.aimSig = "";
   restore(s);
 }
 
@@ -2211,9 +2483,95 @@ const autoVal = (key, y) => {
 const svgNode = (tag, attrs = {}) => { const n = document.createElementNS(SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
 const autoText = (key, v) => (key === "speed" ? `${(+v).toFixed(2)}×` : `${(+v).toFixed(2)}× zoom`);
 
+function autoHead(key) {
+  const tab = (k, label) => el("button", { class: "ed-auto-tab" + (k === key ? " on" : ""), text: label, "aria-pressed": String(k === key), title: `Chart the clip's ${label.toLowerCase()} over time`, onclick: () => { ed.autoKey = k; renderLanes(); } });
+  return el("div", { class: "ed-lane-name ed-auto-head", title: "Click the line to add a point, drag a point to move it, double-click it to remove it" },
+    el("span", { text: "Chart" }), tab("zoom", "Zoom"), tab("speed", "Speed"));
+}
+
+/// The Aim X·Y chart: two lines over the clip, X (left to right) and Y (top to bottom) of the zoom target, from 0% to 100%.
+/// Click a line to add a stop there, drag a dot up or down to change that coordinate and sideways to move it in time, double-click to remove.
+function aimRow(c, shown = "aim") {
+  const svg = svgNode("svg", { class: "ed-auto-svg", width: Math.max(1, Math.round(axisLen() * ed.pps)), height: AUTO_H });
+  const at = (s) => Clips.toTimeline(c, s) * ed.pps;
+  const yOf = (v) => AUTO_PAD + (1 - clamp(v, 0, 1)) * (AUTO_H - 2 * AUTO_PAD);
+  const vOf = (y) => Math.round(clamp(1 - (y - AUTO_PAD) / (AUTO_H - 2 * AUTO_PAD), 0, 1) * 100) / 100;
+  const draw = () => {
+    const pts = c.auto?.aim || [], N = 96, x0 = at(c.in), x1 = at(c.out);
+    const kids = [svgNode("rect", { class: "ed-auto-clip", x: x0, y: 0, width: Math.max(1, x1 - x0), height: AUTO_H })];
+    for (const t of [0, 0.5, 1]) {
+      kids.push(svgNode("line", { class: "ed-auto-grid", x1: x0, x2: x1, y1: yOf(t), y2: yOf(t) }));
+      if (t === 0.5) continue;                                  // the stops' own labels sit around the middle line
+      const lab = svgNode("text", { class: "ed-auto-lab", x: x0 + 3, y: yOf(t) - 2 }); lab.textContent = `${t * 100}%`; kids.push(lab);
+    }
+    for (const ax of ["x", "y"]) {
+      const line = [];
+      for (let i = 0; i <= N; i++) { const s = c.in + ((c.out - c.in) * i) / N; line.push(`${at(s).toFixed(1)},${yOf(Clips.aimAt(c, s)[ax]).toFixed(1)}`); }
+      kids.push(svgNode("polyline", { class: `ed-auto-line ${ax}` + (pts.length ? "" : " plain"), points: line.join(" ") }));
+    }
+    pts.forEach((p, i) => {
+      if (p.s < c.in - 1e-6 || p.s > c.out + 1e-6) return;   // a trimmed-off stop is not drawn
+      for (const ax of ["x", "y"]) {
+        kids.push(svgNode("circle", { class: `ed-auto-pt ${ax}`, "data-i": i, "data-ax": ax, cx: at(p.s), cy: yOf(p[ax]), r: 5 }));
+        const last = i === pts.length - 1, high = p[ax] > p[ax === "x" ? "y" : "x"] || (p.x === p.y && ax === "x");   // the higher line's label goes above its dot, the other's below, so they never collide
+        const lab = svgNode("text", { class: "ed-auto-val", x: at(p.s) + (last ? -8 : 8), y: yOf(p[ax]) + (high ? -7 : 14), "text-anchor": last ? "end" : "start" }); lab.textContent = `${ax.toUpperCase()} ${Math.round(p[ax] * 100)}%`; kids.push(lab);
+      }
+    });
+    svg.replaceChildren(...kids);
+  };
+  const place = (e, base) => { const r = svg.getBoundingClientRect(); return { s: Clips.toSource(base, (e.clientX - r.left) / ed.pps), y: e.clientY - r.top }; };
+  svg.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const tapped = e.target.getAttribute?.("data-i");
+    if (tapped != null && dotDoubleTap(`${c.id}:aim:${tapped}`)) return dropAt(tapped);
+    snap();
+    const base = { ...c, auto: Clips.cloneAuto(c.auto) };       // x -> time stays steady while a stop moves
+    const q = place(e, base);
+    let i = e.target.getAttribute?.("data-i"), ax = e.target.getAttribute?.("data-ax");
+    if (i == null) {
+      const cur = Clips.aimAt(c, q.s);                          // a click adds a stop on whichever line it is nearer to
+      ax = Math.abs(q.y - yOf(cur.x)) <= Math.abs(q.y - yOf(cur.y)) ? "x" : "y";
+      i = Clips.addAimPoint(c, q.s, { [ax]: vOf(q.y) });
+    } else i = Number(i);
+    svg.setPointerCapture(e.pointerId);
+    ed.aimSig = ""; draw(); ed.dirty = true;
+    let moved = false;
+    const move = (ev) => { moved = true; const m = place(ev, base); Clips.moveAimPoint(c, i, { s: m.s, [ax]: vOf(m.y) }); ed.dirty = true; ed.lastT = -1; draw(); };
+    const up = () => { svg.removeEventListener("pointermove", move); svg.removeEventListener("pointerup", up); if (!moved && tapped != null) ed.undo.pop(); ed.aimSig = ""; clipsChanged(); };   // a tap on a dot changed nothing: no undo step
+    svg.addEventListener("pointermove", move); svg.addEventListener("pointerup", up);
+  });
+  const dropAt = (hit) => {
+    snap();
+    if (!Clips.removeAim(c, Number(hit))) { ed.undo.pop(); toast("The start and end stay. Drag them up or down instead"); return; }
+    ed.aimSig = ""; clipsChanged();
+  };
+  const drop = (e) => { const hit = chartDotAt(e); if (hit != null) { e.preventDefault(); dropAt(hit); } };
+  svg.addEventListener("dblclick", drop); svg.addEventListener("contextmenu", drop);
+  draw();
+  const note = el("div", { class: "ed-auto-note" }, el("i", { class: "kx", text: "X" }), " left↔right  ", el("i", { class: "ky", text: "Y" }), " up↕down · click = add stop · drag · double-click = remove");
+  return el("div", { class: "ed-tl ed-auto" }, el("div", { class: "ed-lane-name ed-auto-head", title: "Part of the Zoom chart: where the zoom is aimed" }, el("span", { text: "Zoom aim X·Y" })), el("div", { class: "ed-lane-track ed-auto-track" }, svg, note));
+}
+
+/// The dot under a double-click or right-click. The pointer is captured while pressing, so the event target is the chart, not the dot.
+let lastDotTap = { at: 0, id: "" };
+/// A chart row is rebuilt the moment a press ends, so the browser never sees a double-click on a dot: spot the second quick press ourselves.
+function dotDoubleTap(id) {
+  const now = performance.now(), twice = lastDotTap.id === id && now - lastDotTap.at < 400;
+  lastDotTap = twice ? { at: 0, id: "" } : { at: now, id };
+  return twice;
+}
+
+function chartDotAt(e) {
+  const dot = document.elementsFromPoint(e.clientX, e.clientY).find((n) => n.classList?.contains("ed-auto-pt"));
+  return dot ? dot.getAttribute("data-i") : null;
+}
+
 /// The chart row for one clip: a line you click to add points to, drag to change, double-click to remove.
-function autoRow(c) {
-  const key = ed.autoKey || "zoom", ticks = key === "speed" ? [0.25, 0.5, 1, 2, 4] : [1, 2, 3, 4];
+function autoRow(c, forced) {
+  const key = forced || (ed.autoKey === "speed" ? "speed" : "zoom"), shown = key;
+  if (key === "aim") return aimRow(c, shown);
+  const ticks = key === "speed" ? [0.25, 0.5, 1, 2, 4] : [1, 2, 3, 4];
   const svg = svgNode("svg", { class: "ed-auto-svg", width: Math.max(1, Math.round(axisLen() * ed.pps)), height: AUTO_H });
   const at = (s) => Clips.toTimeline(c, s) * ed.pps;
   const valueAt = (s) => (key === "speed" ? Clips.speedAt(c, s) : Clips.zoomAt(c, s));
@@ -2229,6 +2587,7 @@ function autoRow(c) {
     }
     kids.push(svgNode("polyline", { class: "ed-auto-line" + (pts.length ? "" : " plain"), points: line.join(" ") }));
     pts.forEach((p, i) => {
+      if (p.s < c.in - 1e-6 || p.s > c.out + 1e-6) return;   // a trimmed-off stop is not drawn
       kids.push(svgNode("circle", { class: "ed-auto-pt", "data-i": i, cx: at(p.s), cy: autoY(key, p.v), r: 5 }));
       const lab = svgNode("text", { class: "ed-auto-val", x: at(p.s) + 8, y: autoY(key, p.v) - 7 }); lab.textContent = autoText(key, p.v); kids.push(lab);
     });
@@ -2238,9 +2597,10 @@ function autoRow(c) {
   svg.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault(); e.stopPropagation();
+    const hit = e.target.getAttribute?.("data-i");
+    if (hit != null && dotDoubleTap(`${c.id}:${key}:${hit}`)) return dropAt(hit);
     snap();
     const base = { ...c, auto: Clips.cloneAuto(c.auto) };       // x -> time stays steady while a point moves
-    const hit = e.target.getAttribute?.("data-i");
     const q = place(e, base);
     let i = hit != null ? Number(hit) : Clips.setPoint(c, key, q.s, q.v);
     svg.setPointerCapture(e.pointerId);
@@ -2249,16 +2609,11 @@ function autoRow(c) {
     const up = () => { svg.removeEventListener("pointermove", move); svg.removeEventListener("pointerup", up); clipsChanged(); };
     svg.addEventListener("pointermove", move); svg.addEventListener("pointerup", up);
   });
-  const drop = (e) => {
-    const hit = e.target.getAttribute?.("data-i");
-    if (hit == null) return;
-    e.preventDefault(); snap(); Clips.removePoint(c, key, Number(hit)); clipsChanged();
-  };
+  const dropAt = (hit) => { snap(); Clips.removePoint(c, key, Number(hit)); clipsChanged(); };
+  const drop = (e) => { const hit = chartDotAt(e); if (hit != null) { e.preventDefault(); dropAt(hit); } };
   svg.addEventListener("dblclick", drop); svg.addEventListener("contextmenu", drop);
   draw();
-  const tab = (k, label) => el("button", { class: "ed-auto-tab" + (k === key ? " on" : ""), text: label, title: `Chart the clip's ${label.toLowerCase()} over time`, onclick: () => { ed.autoKey = k; renderLanes(); } });
-  const head = el("div", { class: "ed-lane-name ed-auto-head", title: "Click the line to add a point, drag a point to move it, double-click it to remove it" },
-    el("span", { text: "Chart" }), tab("zoom", "Zoom"), tab("speed", "Speed"));
+  const head = autoHead(shown);
   const note = el("div", { class: "ed-auto-note", text: "Click the line to add a point · drag to move · double-click a point to remove. The saved video follows the line in short steps." });
   return el("div", { class: "ed-tl ed-auto" }, head, el("div", { class: "ed-lane-track ed-auto-track" }, svg, note));
 }
@@ -2271,7 +2626,7 @@ function renderLanes() {
     const track = el("div", { class: "ed-lane-track" + (kind === "audio" ? " audio" : ""), "data-lane-kind": kind, "data-lane-n": String(n) });
     for (const it of ed.items.filter((x) => own(x, kind, n))) {
       const bar = el("div", {
-        class: `ed-item ${kind}` + (it.cap ? " cap" : "") + (it.id === ed.selected ? " on" : "") + (it.stuck ? " stuck" : ""),
+        class: `ed-item ${kind}` + (it.cap ? " cap" : "") + (it.id === ed.selected || ed.multi.has(it.id) ? " on" : "") + (it.stuck ? " stuck" : ""),
         "data-id": String(it.id),
         style: `left:${pct(it.start)};width:${pct(it.end - it.start)}`,
         title: (kind === "text" ? it.text : it.name) + (kind === "text" ? "" : " · drag the ends to trim"),
@@ -2341,17 +2696,61 @@ function renderLanes() {
   for (let n = ed.lanes.video - 1; n >= 0; n--) lane("video", n);
   rows.push(d.mainRow); // the main video sits under the overlays, above the sounds (as in the lab)
   const chartClip = clipById(ed.selClip);
-  if (chartClip && chartClip.media.isRec) rows.push(autoRow(chartClip));
+  if (chartClip && chartClip.media.isRec) {
+    // Two charts: Zoom (with the aim X·Y lines of a moving zoom right under it) and Speed.
+    if (ed.autoKey === "speed") rows.push(autoRow(chartClip, "speed"));
+    else rows.push(autoRow(chartClip, "zoom"), ...(chartClip.auto?.aim?.length ? [autoRow(chartClip, "aim")] : []));
+  }
   for (let n = 0; n < ed.lanes.audio; n++) lane("audio", n);
   // One playhead line across all the tracks.
   d.laneHead = el("div", { class: "ed-head ed-lane-head" });
   const headBox = el("div", { class: "ed-lane-headbox" }, d.laneHead);
   timelineDrag(d.laneHead, headBox);
-  d.lanes.replaceChildren(el("div", { class: "ed-lanes-in" }, ...rows, headBox));
+  const lanesIn = el("div", { class: "ed-lanes-in" }, ...rows, headBox);
+  marquee(lanesIn);
+  d.lanes.replaceChildren(lanesIn);
   ed.lastT = -1;
   const more = (kind, label) => el("button", { class: "btn", text: `+ ${label} track`, disabled: ed.lanes[kind] >= MAX_LANES ? "" : null,
     onclick: () => { ed.lanes[kind]++; renderLanes(); } });
   d.laneButtons.replaceChildren(more("text", "Text"), more("image", "Image"), more("video", "Video"), more("audio", "Audio"));
+}
+
+/// Drag on empty track space to draw a box; every item it touches is picked (Shift keeps the ones already picked).
+function marquee(host) {
+  host.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !e.target.closest(".ed-lane-track") || e.target.closest(".ed-item, .ed-clipvol, svg, button, input")) return;
+    const x0 = e.clientX, y0 = e.clientY;
+    const keep = e.shiftKey ? new Set(pickedItems().map((i) => i.id)) : new Set();
+    let box = null, hits = new Set();
+    host.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      if (!box && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
+      if (!box) { box = el("div", { class: "ed-marquee" }); document.body.append(box); }
+      const l = Math.min(x0, ev.clientX), t = Math.min(y0, ev.clientY), r = Math.max(x0, ev.clientX), b = Math.max(y0, ev.clientY);
+      Object.assign(box.style, { left: `${l}px`, top: `${t}px`, width: `${r - l}px`, height: `${b - t}px` });
+      hits = new Set(keep);
+      for (const bar of host.querySelectorAll(".ed-item")) {
+        const q = bar.getBoundingClientRect();
+        const on = q.left < r && q.right > l && q.top < b && q.bottom > t;
+        if (on) hits.add(Number(bar.dataset.id));
+        bar.classList.toggle("on", on || keep.has(Number(bar.dataset.id)));
+      }
+    };
+    const up = () => {
+      host.removeEventListener("pointermove", move);
+      host.removeEventListener("pointerup", up);
+      host.removeEventListener("pointercancel", up);
+      box?.remove();
+      if (!box) { if (!e.shiftKey && (ed.multi.size || ed.selected != null)) select(null); return; }   // a plain click on empty space puts everything down
+      ed.multi = hits; ed.selected = hits.size === 1 ? [...hits][0] : null; ed.selClip = hits.size ? null : ed.selClip;
+      ed.dirty = true;
+      renderLanes(); renderProps();
+      if (hits.size > 1) toast(`${hits.size} items picked: drag to move them, Delete removes them, Ctrl+D copies them`);
+    };
+    host.addEventListener("pointermove", move);
+    host.addEventListener("pointerup", up);
+    host.addEventListener("pointercancel", up);
+  });
 }
 
 function syncClipVol(it) {
@@ -2367,17 +2766,25 @@ function barDrag(bar, it, track) {
   bar.addEventListener("pointerdown", (e) => {
     e.stopPropagation();
     if (e.button !== 0) return; // right-click opens the menu instead
-    const wasSelected = ed.selected === it.id;
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {   // Shift/Ctrl+click adds or removes this one from the picked set
+      const set = new Set(pickedItems().map((i) => i.id));
+      if (!set.delete(it.id)) set.add(it.id);
+      ed.multi = set; ed.selected = null; ed.dirty = true;
+      renderLanes(); renderProps();
+      return;
+    }
+    const inMulti = ed.multi.size > 1 && ed.multi.has(it.id);
+    const wasSelected = !inMulti && ed.selected === it.id;
     const r = track.getBoundingClientRect();
     const secPerPx = 1 / ed.pps;
     const br = bar.getBoundingClientRect();
     const mode = e.clientX - br.left < 10 ? "start" : br.right - e.clientX < 10 ? "end" : "move";
     const x0 = e.clientX, s0 = it.start, e0 = it.end, o0 = it.offset || 0;
     const len = it.media?.info.duration;
-    if (ed.selected !== it.id) { ed.selected = it.id; ed.dirty = true; renderProps(); bar.classList.add("on"); }
+    if (!inMulti && ed.selected !== it.id) { ed.multi.clear(); ed.selected = it.id; ed.dirty = true; renderProps(); bar.classList.add("on"); }
     bar.setPointerCapture(e.pointerId);
-    // Moving drags everything stuck to it; edges magnet to neighbours and the playhead.
-    const group = mode === "move" ? chainOf(it) : [it];
+    // Moving drags everything stuck to it (and every box-selected item); edges magnet to neighbours and the playhead.
+    const group = mode !== "move" ? [it] : inMulti ? [...new Set(pickedItems().flatMap(chainOf))] : chainOf(it);
     const orig = group.map((x) => [x, x.start, x.end]);
     const others = ed.items.filter((x) => x.kind === it.kind && x.lane === it.lane && !group.includes(x));
     const pins = [ed.t, ...others.flatMap((x) => [x.start, x.end])];
@@ -2395,7 +2802,7 @@ function barDrag(bar, it, track) {
     };
     const move = (ev) => {
       if (!snapped) { snapped = true; snap(); }
-      if (mode === "move" && Math.abs(ev.clientY - y0) > 4) {
+      if (mode === "move" && !inMulti && Math.abs(ev.clientY - y0) > 4) {
         bar.style.transform = `translateY(${ev.clientY - y0}px)`; bar.style.zIndex = "9"; bar.style.opacity = "0.85";
         const t = laneUnder(ev);
         if (t !== dropEl) {
@@ -2442,7 +2849,7 @@ function barDrag(bar, it, track) {
         else { for (const x of group) x.lane = dropLane; toast(`Moved to ${it.kind === "audio" ? audioLane(dropLane).name : `${KIND_NAME[it.kind]} track ${dropLane + 1}`}`); }
       }
       // Dropped touching another item: they stick together (Unstick in the panel undoes it).
-      if (mode === "move" && snapped) {
+      if (mode === "move" && snapped && !inMulti) {
         const first = group[0];
         const hit = others.find((x) => Math.abs(x.end - first.start) < 0.02);
         if (hit && !first.stuck) {
@@ -2453,6 +2860,7 @@ function barDrag(bar, it, track) {
       }
       // A plain click on the item that is already picked puts it down again.
       if (wasSelected && !snapped && mode === "move") { ed.selected = null; ed.dirty = true; }
+      if (inMulti && !snapped) { select(it.id); return; }   // a plain click inside a box selection picks just that one
       renderLanes();
       renderProps();
     };
@@ -2473,9 +2881,7 @@ function renderBay() {
   zone.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); zone.classList.add("over"); } });
   zone.addEventListener("dragleave", () => zone.classList.remove("over"));
   zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("over"); importFiles(e.dataTransfer.files); });
-  const drawBtn = el("button", { class: "btn", text: "Draw…", title: "Draw arrows, circles, boxes, lines or freehand, then drop it on the clip", onclick: openDraw });
-  zone.append(drawBtn);
-  const list = el("div", { class: "ed-media" }, ed.media.map((m) => {
+  const list = el("div", { class: "ed-media" }, ed.media.filter((m) => !m.drawn).map((m) => {
     const kind = m.kind || "image";
     const tip = `${m.name}${m.info ? ` (${m.info.duration.toFixed(1)} s)` : ""}: drag onto the clip or ${KIND_NAME[kind].startsWith("A") ? "an" : "a"} ${KIND_NAME[kind]} track, or click to add it now`;
     const thumb = kind === "video"
@@ -2493,13 +2899,14 @@ function renderBay() {
   }));
   ed.dom.bay.replaceChildren(zone, list);
   renderImgList();
+  renderDrawList();
 }
 
 /// The Images tab shows only the bay's images (videos and sounds stay in Media).
 function renderImgList() {
   const box = ed.dom.imgList;
   if (!box) return;
-  const imgs = ed.media.filter((m) => (m.kind || "image") === "image");
+  const imgs = ed.media.filter((m) => (m.kind || "image") === "image" && !m.drawn);
   box.replaceChildren(...(imgs.length ? imgs.map((m) => {
     const img = el("img", { src: m.src, alt: m.name, draggable: "true", title: `${m.name}: drag it onto the picture or an Image track, or click to add it now` });
     img.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/archy-media", String(m.id)); startDrag(m); });
@@ -2507,6 +2914,25 @@ function renderImgList() {
     img.addEventListener("click", () => place(m, 0, ed.t));
     return el("div", { class: "ed-thumb image" }, img);
   }) : [el("p", { class: "ed-note", text: "No images yet. Add one above, or drop files on the editor." })]));
+}
+
+/// The Draw tab: open the board, and keep every drawing apart from Media.
+function renderDrawList() {
+  const box = ed.dom.drawBox;
+  if (!box) return;
+  const list = ed.media.filter((m) => m.drawn);
+  box.replaceChildren(
+    el("div", { class: "ed-row" }, el("button", { class: "btn primary", text: "Draw on this frame", title: "Draw arrows, circles, boxes, lines or freehand on the paused frame", onclick: openDraw })),
+    el("p", { class: "ed-note", text: "Pause on a frame, draw over it, then add it to the clip. Your drawings are kept here, apart from Media. Click one to add it again." }),
+    el("b", { text: "Your drawings" }),
+    el("div", { class: "ed-media ed-imglist" }, list.length ? list.map((m) => {
+      const img = el("img", { src: m.src, alt: m.name, draggable: "true", title: `${m.name}: drag it onto the picture, or click to add it now` });
+      img.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/archy-media", String(m.id)); startDrag(m); });
+      img.addEventListener("dragend", endDrag);
+      img.addEventListener("click", () => { place(m, 0, ed.t); const it = selectedItem(); if (it) it.w = 1; });
+      return el("div", { class: "ed-thumb image" }, img,
+        el("button", { class: "ed-thumb-x", text: "×", "aria-label": `Remove ${m.name}`, onclick: () => { ed.media = ed.media.filter((x) => x !== m); renderBay(); } }));
+    }) : [el("p", { class: "ed-note", text: "No drawings yet." })]));
 }
 
 /// What a clip needs to know about a bay video.
@@ -2776,7 +3202,9 @@ function openDraw() {
   const showTools = () => toolChips.replaceChildren(...TOOLS.map(([v, t]) => el("button", { class: "chip", "aria-pressed": String(v === tool), onclick: () => { tool = v; showTools(); } }, t)));
   showTools();
   const colorChips = el("div", { class: "chips ed-chips", role: "group", "aria-label": "Colour" });
-  const showColors = () => colorChips.replaceChildren(...COLORS.map((c) => el("button", { class: "chip", "aria-pressed": String(c === color), "aria-label": c, style: `background:${c};min-width:28px;min-height:28px`, onclick: () => { color = c; showColors(); } })));
+  const showColors = () => colorChips.replaceChildren(...COLORS.map((c) => el("button", { class: "chip", "aria-pressed": String(c === color), "aria-label": c, style: `background:${c};min-width:28px;min-height:28px`, onclick: () => { color = c; showColors(); } })),
+    (() => { const pk = el("input", { type: "color", class: "ed-colorpick", "aria-label": "Pick any colour", value: /^#[0-9a-f]{6}$/i.test(color) ? color : "#ff3b30" });
+      pk.addEventListener("input", () => { color = pk.value; }); return pk; })());
   showColors();
   const fill = el("input", { type: "checkbox", "aria-label": "Fill circles and boxes" });
   fill.addEventListener("change", () => { filled = fill.checked; });
@@ -2785,9 +3213,18 @@ function openDraw() {
   const add = el("button", { class: "btn primary", text: "Add to clip", onclick: () => {
     if (!shapes.length) { toast("Draw something first"); return; }
     const url = cv.toDataURL("image/png"), img = new Image();
-    img.onload = () => { if (!ed) return; addImage({ img, name: "Drawing" }, 0, ed.t, [0.5, 0.5]); const it = selectedItem(); if (it) it.w = 1; close(); };
+    img.onload = () => {
+      if (!ed) return;
+      const n = ed.media.filter((m) => m.drawn).length + 1;
+      const m = { id: nextId++, kind: "image", drawn: true, name: `Drawing ${n}`, src: url, img };
+      ed.media.push(m);
+      addImage(m, 0, ed.t, [0.5, 0.5]);
+      const it = selectedItem(); if (it) it.w = 1;
+      renderBay();
+      close();
+    };
     img.src = url;
-  } }, "Add to clip");
+  } });
   const box = el("div", { class: "trim-box", role: "dialog", "aria-modal": "true", "aria-label": "Draw" },
     el("h3", { text: "Draw on the clip" }),
     el("div", { class: "draw-wrap" }, bg, cv),
@@ -2867,9 +3304,257 @@ function numSlider(label, value, min, max, step, show, set) {
   return el("div", { class: "ed-slider ed-row" }, el("span", { text: label }), range, out);
 }
 
+// ---------- picture look (brightness, contrast, colour, hue) ----------
+const LOOK_PRESETS = [
+  ["Original", {}], ["Vivid", { sat: 1.4, con: 1.1 }], ["Punchy", { con: 1.25, sat: 1.2 }], ["Bright", { bri: 1.2, con: 1.05 }],
+  ["Muted", { sat: 0.6 }], ["Night", { bri: 0.75, con: 1.15, sat: 0.85 }], ["Mono", { sat: 0 }], ["Faded", { con: 0.85, bri: 1.1, sat: 0.8 }],
+  ["Cinema", { con: 1.2, sat: 0.9, bri: 0.95, hue: -8 }], ["Warm", { hue: -14, sat: 1.15, bri: 1.05 }], ["Cool", { hue: 16, sat: 1.1, con: 1.05 }], ["Noir", { sat: 0, con: 1.4, bri: 0.9 }],
+  ["Dream", { bri: 1.15, con: 0.9, sat: 1.3, hue: 6 }], ["Sunset", { hue: -22, sat: 1.4, con: 1.1 }], ["Neon", { sat: 1.9, con: 1.2, hue: 24 }], ["Retro", { sat: 0.7, con: 1.1, hue: -10, bri: 1.05 }],
+  ["Crisp", { con: 1.3, sat: 1.1 }], ["Moody", { bri: 0.8, con: 1.25, sat: 0.7, hue: 10 }], ["Pop", { sat: 1.6, bri: 1.1 }], ["Ice", { hue: 30, sat: 0.8, bri: 1.1 }],
+];
+
+/// Set the clip's look (a whole new object, so copies of the clip never share it); a neutral look is dropped.
+function setLook(c, patch) {
+  const l = { ...Clips.lookOf(c), ...patch };
+  if (Object.keys(Clips.LOOK_NEUTRAL).every((k) => Math.abs(l[k] - Clips.LOOK_NEUTRAL[k]) < 1e-6)) delete c.look; else c.look = l;
+  ed.dirty = true; ed.lastT = -1; ed.fxKey = "";
+}
+
+/// A small still from the clip itself (the frame under the playhead), so each preset tile shows what it does to this footage.
+/// Drawn onto a canvas per tile: the video is cross-origin, so its pixels can be shown but never exported as an image.
+function lookStill() {
+  const v = ed.dom.video;
+  if (!v.videoWidth) return null;
+  const W = 400; // wide enough to stay sharp on a high-density screen
+  const cv = el("canvas", { width: W, height: Math.max(1, Math.round(W * v.videoHeight / v.videoWidth)), class: "ed-tile-still" });
+  const cx = cv.getContext("2d");
+  cx.imageSmoothingQuality = "high";
+  cx.drawImage(v, 0, 0, cv.width, cv.height);
+  return cv;
+}
+
+function lookPanel(c) {
+  const l = Clips.lookOf(c);
+  const frame = lookStill();
+  const tileStill = () => { if (!frame) return null; const t = el("canvas", { width: frame.width, height: frame.height, class: "ed-tile-still" }); const x = t.getContext("2d"); x.imageSmoothingQuality = "high"; x.drawImage(frame, 0, 0); return t; };
+  const slide = (label, key, min, max, step, show) => numSlider(label, l[key], min, max, step, show, (v) => setLook(c, { [key]: v }));
+  const pct = (v) => `${Math.round(v * 100)}%`;
+  const same = (p) => Object.entries({ ...Clips.LOOK_NEUTRAL, ...p }).every(([k, v]) => Math.abs(l[k] - v) < 1e-6);
+  return el("div", {},
+    el("p", { class: "ed-note", text: "Preview: pick a look (shown on a frame from this clip) or fine-tune it. Changes only this clip. Saved in the video too." }),
+    el("div", { class: "ed-tiles" }, LOOK_PRESETS.map(([name, p]) => el("button", {
+      class: "ed-tile" + (same(p) ? " on" : ""), "aria-pressed": String(same(p)), title: `${name} look`,
+      onclick: () => { snap(); setLook(c, { ...Clips.LOOK_NEUTRAL, ...p }); renderProps(); },
+    }, el("span", { class: "ed-tile-box", style: `filter:${Clips.lookCss({ look: { ...Clips.LOOK_NEUTRAL, ...p } }) || "none"};background:linear-gradient(135deg,#e8744f,#f2c14e 45%,#4d8dff)` }, tileStill()), el("small", { text: name })))),
+    slide("Brightness", "bri", 0.2, 1.8, 0.02, pct),
+    slide("Contrast", "con", 0.2, 1.8, 0.02, pct),
+    slide("Saturation", "sat", 0, 2.5, 0.02, pct),
+    slide("Hue", "hue", -180, 180, 1, (v) => `${Math.round(v)}°`),
+    el("p", { class: "ed-note", text: "100% = as recorded. Saturation 0% is black and white." }),
+    el("div", { class: "ed-row" },
+      el("button", { class: "btn", text: "Reset", onclick: () => { snap(); delete c.look; ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; renderProps(); } }),
+      el("button", { class: "btn", text: "Use on every clip", title: "Copy this clip's look to every clip (a global look)", onclick: () => {
+        snap();
+        ed.clips.forEach((x) => { if (x !== c) { if (c.look) x.look = { ...c.look }; else delete x.look; } });
+        ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; toast("Look set on every clip");
+      } })),
+    el("p", { class: "ed-note", text: "Imported videos placed on top keep their own picture." }));
+}
+
+// ---------- zoom target ----------
+/// Aim mode: the big preview shows a crosshair prompt and the next click on it sets the spot.
+/// mode: "spot" (fixed target), "pt" (re-pick stop `idx` of the path), "add" (new stop at the playhead). `next` = stops still to pick after this one.
+function startAim(c, mode, idx = 0, next = []) {
+  if (mode === "add" && (ed.t < c.start || ed.t > Clips.clipEnd(c))) { toast("Move the playhead onto this clip first"); return; }
+  ed.aiming = { id: c.id, mode, idx, next };
+  ed.aimAsk = false;
+  setPlaying(false);
+  ed.aimSig = ""; ed.dirty = true;
+  syncAimOver();
+  renderProps();
+}
+/// Several spots: pick how much to zoom, click the picture to drop dots in order (the first is the start), then confirm.
+function startDraw(c) {
+  ed.aiming = { id: c.id, mode: "draw", idx: 0, next: [], pts: [], zoom: c.zoom > 1 ? c.zoom : 2 };
+  ed.aimAsk = false; ed.showAim = true;
+  setPlaying(false);
+  ed.aimSig = ""; ed.dirty = true;
+  syncAimOver(); renderProps();
+}
+function confirmDraw(c) {
+  const a = ed.aiming;
+  if (!a?.pts.length) { toast("Click the picture to place at least one dot first"); return; }
+  snap();
+  Clips.pathFromDots(c, a.pts, a.zoom);
+  if (a.pts.length > 1) ed.autoKey = "zoom";
+  ed.stopSel = 0; ed.aiming = null; ed.aimSig = ""; ed.dirty = true; ed.lastT = -1; ed.fxKey = "";
+  syncAimOver(); renderProps(); renderLanes(); renderSections();
+}
+/// The panel while dots are being drawn: zoom amount, dot count, undo last dot, Confirm zoom regions.
+function drawPanel(c) {
+  const a = ed.aiming, n = a.pts.length;
+  const out = el("span", { class: "ed-vol", text: `${Math.round(a.zoom * 100)}%` });
+  const range = el("input", { type: "range", min: "100", max: String(Clips.ZOOM_MAX * 100), step: "5", value: String(Math.round(a.zoom * 100)), "aria-label": "How much to zoom" });
+  const set = (pct) => { a.zoom = pct / 100; out.textContent = `${pct}%`; range.value = String(pct); chips.forEach((b, i) => b.classList.toggle("on", ZOOM_PICKS[i] === pct)); };
+  const chips = ZOOM_PICKS.map((v) => el("button", { class: "chip" + (Math.round(a.zoom * 100) === v ? " on" : ""), text: `${v}%`, onclick: () => set(v) }));
+  range.addEventListener("input", () => set(Number(range.value)));
+  return el("div", { class: "ed-aimwrap" },
+    el("p", { class: "ed-note" }, el("b", { text: "Zoom regions" })),
+    el("p", { class: "ed-note", text: "1. Choose how much to zoom. 2. Click the picture to drop a dot for each place, in order: the first dot is where the zoom starts. 3. Press Confirm zoom regions." }),
+    el("div", { class: "ed-stopzoom" }, el("span", { text: "Zoom amount" }), range, out, el("div", { class: "chips ed-chips" }, chips)),
+    el("p", { class: "ed-note", text: n ? `${n} dot${n === 1 ? "" : "s"} placed. ${n === 1 ? "One dot aims the whole clip there; add more to make the zoom travel." : "Keep clicking to add more."}` : "No dots yet. Click the picture." }),
+    el("div", { class: "ed-row" },
+      el("button", { class: "btn primary", text: "Confirm zoom regions", disabled: !n, onclick: () => confirmDraw(c) }),
+      el("button", { class: "btn", text: "Undo last dot", disabled: !n, onclick: () => { a.pts.pop(); ed.aimSig = ""; syncAimOver(); renderProps(); } }),
+      el("button", { class: "btn", text: "Cancel", onclick: cancelAim })));
+}
+function cancelAim() { if (!ed.aiming && !ed.aimAsk) return; ed.aiming = null; ed.aimAsk = false; ed.aimSig = ""; ed.dirty = true; syncAimOver(); renderProps(); }
+
+/// The layer on the preview: while picking, a dimmed click-catcher; otherwise (crosshair switched on) a look-only crosshair
+/// that follows the zoom target at the playhead, with the path drawn when the zoom moves around.
+function syncAimOver() {
+  const over = ed.dom.aimOver, a = ed.aiming;
+  const sel = ed.clipTab === "video" ? selectedClip() : null;
+  if (a && (!sel || sel.id !== a.id)) ed.aiming = null;
+  const picking = ed.aiming, c = picking ? sel : ed.showAim ? sel : null;
+  const at = c ? Clips.aimAt(c, Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)))) : null;
+  const zk = c && !picking ? Clips.zoomAt(c, Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)))) : 1;
+  const sig = c ? [c.id, !!picking, picking?.mode, picking?.idx, JSON.stringify(picking?.pts), JSON.stringify(c.auto?.aim), c.aim?.x, c.aim?.y, at.x.toFixed(3), at.y.toFixed(3), zk.toFixed(3), (c.auto?.aim || []).filter((p) => p.s <= Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)))).length].join("|") : "";
+  if (c && sig === ed.aimSig) return;   // hidden (no clip / switched off) must always be applied
+  ed.aimSig = sig;
+  over.hidden = !c;
+  over.classList.toggle("view", !!c && !picking);
+  over.replaceChildren();
+  if (!c) return;
+  const path = picking?.mode === "draw" ? picking.pts.map((p, i) => ({ s: i, ...p })) : c.auto?.aim || [];
+  // While picking the picture is shown whole, so a spot sits where it is on the picture. In the zoomed view a spot sits where the zoom puts it.
+  const scr = (p) => (picking || zk === 1 ? p : { x: 0.5 + zk * (p.x - 0.5) + (1 - zk) * (at.x - 0.5), y: 0.5 + zk * (p.y - 0.5) + (1 - zk) * (at.y - 0.5) });
+  const pos = (p) => { const q = scr(p); return `left:${(q.x * 100).toFixed(1)}%;top:${(q.y * 100).toFixed(1)}%`; };
+  const cur = Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)));
+  const xy = (p) => { const q = scr(p); return `${(q.x * 100).toFixed(1)},${(q.y * 100).toFixed(1)}`; };
+  if (path.length > 1) {
+    // Dashed = still to come, solid glowing = already travelled, so the path visibly plays along with the video.
+    const done = path.filter((p) => p.s <= cur);
+    const trail = picking || !done.length ? "" : `<polyline class="trail" points="${[...done.map(xy), xy(at)].join(" ")}" />`;
+    over.insertAdjacentHTML("beforeend", `<svg viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points="${path.map(xy).join(" ")}" />${trail}</svg>`);
+  }
+  const nextIdx = path.findIndex((p) => p.s > cur);
+  path.forEach((p, i) => over.append(el("i", { class: "pt" + (!picking && p.s <= cur ? " done" : "") + (!picking && i === nextIdx ? " next" : ""), style: pos(p), text: String(i + 1) })));
+  if (!picking || (!path.length && picking.mode !== "draw")) {
+    over.append(el("u", { class: "xl", style: `left:${(at.x * 100).toFixed(1)}%` }), el("u", { class: "yl", style: `top:${(at.y * 100).toFixed(1)}%` }), el("b", { class: "aim", style: pos(at) }));
+  }
+  if (picking?.mode === "draw") {
+    const n = picking.pts.length, go = el("button", { class: "btn primary", text: "Confirm zoom regions", disabled: !n });
+    go.addEventListener("pointerdown", (e) => e.stopPropagation());
+    go.addEventListener("click", (e) => { e.stopPropagation(); confirmDraw(c); });
+    over.append(el("div", { class: "msg" }, el("b", { text: n ? `Click for dot ${n + 1}, or confirm` : "Click the picture to place the start" }), el("small", { text: "First dot = start · Esc to cancel" }), go));
+  } else if (picking) {
+    const what = picking.mode === "add" ? "to add a stop at the playhead" : picking.mode === "pt" ? `for ${picking.idx === 0 ? "the start" : picking.idx === path.length - 1 ? "the end" : `stop ${picking.idx}`}` : "to aim the zoom";
+    over.append(el("div", { class: "msg" }, el("b", { text: `Click the picture ${what}` }), el("small", { text: "Showing the whole picture · Esc to cancel" })));
+  }
+}
+
+function aimOverClick(ev) {
+  const a = ed.aiming, c = a && ed.clips.find((x) => x.id === a.id);
+  if (!c) return;
+  const r = ed.dom.canvas.getBoundingClientRect();
+  const x = (ev.clientX - r.left) / (r.width || 1), y = (ev.clientY - r.top) / (r.height || 1);
+  if (a.mode === "draw") { a.pts.push({ x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) }); ed.aimSig = ""; syncAimOver(); renderProps(); return; }
+  snap();
+  if (a.mode === "spot") Clips.setAim(c, x, y, c.in, false);
+  else if (a.mode === "add") Clips.setAim(c, x, y, Clips.toSource(c, ed.t), true);
+  else if (c.auto?.aim?.[a.idx]) Clips.moveAimPoint(c, a.idx, { x, y });
+  ed.dirty = true; ed.lastT = -1; ed.fxKey = "";
+  ed.aimSig = "";
+  const [more, ...rest] = a.next || [];
+  if (more != null && c.auto?.aim?.[more]) { ed.aiming = { id: c.id, mode: "pt", idx: more, next: rest }; syncAimOver(); renderProps(); renderLanes(); return; }
+  ed.aiming = null; ed.dirty = true;
+  syncAimOver(); renderProps(); renderLanes();
+}
+
+/// The Zoom target block: crosshair on/off, a "pick on the preview" button that asks one spot or several, quick corners, and the stops of a moving zoom.
+/// Adds a stop at the playhead, on the path where it is now (as many stops as you like); Pick or the chart then moves it.
+function addStopHere(c, redo) {
+  if (ed.t < c.start || ed.t > Clips.clipEnd(c)) { toast("Move the playhead onto this clip first"); return; }
+  const s = Clips.toSource(c, ed.t), near = (c.auto?.aim || []).some((p) => Math.abs(p.s - s) < 0.05);
+  if (near) { toast("There is already a stop here. Move the playhead first"); return; }
+  snap();
+  const cur = Clips.aimAt(c, s);
+  Clips.addAimPoint(c, s, { x: cur.x, y: cur.y });
+  ed.autoKey = "zoom";
+  redo();
+}
+
+/// How close the picture is at one stop: a slider and quick sizes, saved as a point on the Zoom line.
+function stopZoom(c, p, redo, i) {
+  const now = () => Clips.zoomAt(c, p.s);
+  const out = el("span", { class: "ed-vol", text: `${Math.round(now() * 100)}%` });
+  const range = el("input", { type: "range", min: "100", max: String(Clips.ZOOM_MAX * 100), step: "5", value: String(Math.round(now() * 100)), "aria-label": "Zoom at this stop" });
+  let snapped = false;
+  const apply = (pct) => { if (!snapped) { snap(); snapped = true; } Clips.setZoomAt(c, p.s, pct / 100); ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; };
+  range.addEventListener("input", () => { apply(Number(range.value)); out.textContent = `${Math.round(Clips.zoomAt(c, p.s) * 100)}%`; });
+  range.addEventListener("change", () => { snapped = false; redo(); });
+  const chips = [100, 150, 200, 300].map((v) => el("button", { class: "chip", text: `${v}%`, title: `Zoom ${v}% at this stop`, onclick: () => { snapped = false; apply(v); snapped = false; redo(); } }));
+  return el("div", { class: "ed-stopzoom" }, el("span", { text: `Zoom at stop ${i + 1}` }), range, out, el("div", { class: "chips ed-chips" }, chips));
+}
+
+function zoomTargetPanel(c) {
+  const path = c.auto?.aim || [];
+  const moving = path.length > 0;
+  const base = Clips.aimAt(c, c.in);
+  const pct = (v) => `${Math.round(v * 100)}%`;
+  const redo = () => { ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; renderProps(); renderLanes(); };
+  const corner = (label, x, y) => el("button", { class: "btn", text: label, onclick: () => { snap(); Clips.setAim(c, x, y, c.in, false); redo(); } });
+  const eye = el("button", { class: "btn ed-aimbtn", "aria-pressed": String(ed.showAim), title: "Show or hide the crosshair on the preview, to see where the zoom is aimed", onclick: () => { ed.showAim = !ed.showAim; ed.aimSig = ""; syncAimOver(); renderProps(); } },
+    edIcon(ed.showAim ? "eye" : "eyeoff"), ed.showAim ? "Crosshair shown" : "Crosshair hidden");
+  if (ed.aiming?.mode === "draw" && ed.aiming.id === c.id) return drawPanel(c);
+  const kids = [
+    el("p", { class: "ed-note" }, el("b", { text: "Zoom target" })),
+    el("p", { class: "ed-note", text: "Where the zoom closes in. Pick any spot on the picture, such as a corner. It only shows once Zoom is above 100%." }),
+    el("div", { class: "ed-row" }, eye, el("span", { class: "ed-vol", text: `${pct(base.x)}, ${pct(base.y)}` })),
+  ];
+  if (!moving) {
+    kids.push(ed.aimAsk
+      ? el("div", { class: "ed-aimask" },
+        el("b", { text: "One spot or several?" }),
+        el("div", { class: "ed-row" },
+          el("button", { class: "btn primary", text: "One spot", title: "The zoom aims at one place the whole clip", onclick: () => startAim(c, "spot") }),
+          el("button", { class: "btn primary", text: "Several spots", title: "The zoom moves between places along the clip; X and Y get a line each on the timeline", onclick: () => startDraw(c) }),
+          el("button", { class: "btn", text: "Cancel", onclick: cancelAim })))
+      : el("div", { class: "ed-row" }, el("button", { class: "btn primary ed-aimbtn", onclick: () => { ed.aimAsk = true; renderProps(); } }, edIcon("target"), "Pick spot on preview")),
+    el("div", { class: "ed-row" }, corner("Centre", 0.5, 0.5), corner("Top left", 0.1, 0.1), corner("Top right", 0.9, 0.1), corner("Bottom left", 0.1, 0.9), corner("Bottom right", 0.9, 0.9)));
+  }
+  kids.push(checkBox("Move around (zoom travels between spots)", moving, (v) => {
+    snap();
+    if (v) { Clips.setAim(c, base.x, base.y, c.in, true); ed.autoKey = "zoom"; }
+    else { c.aim = { ...base }; Clips.clearAim(c); }
+    ed.aimAsk = false;
+    redo();
+  }));
+  if (moving) {
+    kids.push(
+      el("p", { class: "ed-note", text: "The zoom starts at Start, glides through each stop and ends at End. Pick each spot on the preview, or shape the X and Y lines on the timeline." }),
+      el("div", { class: "ed-aimlist" }, path.map((p, i) => {
+        const name = i === 0 ? "Start" : i === path.length - 1 ? "End" : `Stop ${i}`;
+        const pick = () => { ed.stopSel = i; seek(Clips.toTimeline(c, p.s)); renderProps(); };
+        const row = el("div", { class: "ed-aimrow" + (i === Math.min(ed.stopSel ?? 0, path.length - 1) ? " on" : ""), title: "Select this stop", onclick: (ev) => { if (!ev.target.closest("button")) pick(); } },
+          el("button", { class: "ed-aimname", title: "Jump to this moment", text: `${i + 1} · ${name}`, onclick: pick }),
+          el("small", { text: `${fmt(p.s - c.in)} · X ${pct(p.x)} · Y ${pct(p.y)}` }),
+          el("button", { class: "btn", text: "Pick", title: "Pick this spot on the preview", onclick: () => startAim(c, "pt", i) }),
+          i > 0 && i < path.length - 1 ? el("button", { class: "btn danger", text: "×", title: "Remove this stop", "aria-label": `Remove stop ${i}`, onclick: () => { snap(); Clips.removeAim(c, i); redo(); } }) : el("span"));
+        return row;
+      })),
+      stopZoom(c, path[Math.min(ed.stopSel ?? 0, path.length - 1)], redo, Math.min(ed.stopSel ?? 0, path.length - 1)),
+      el("div", { class: "ed-row" },
+        el("button", { class: "btn", text: "+ Add stop at playhead", title: "Adds a stop here as many times as you like, then Pick its spot or drag it on the chart", onclick: () => addStopHere(c, redo) }),
+        el("button", { class: "btn", text: "Redraw zoom regions", title: "Pick the zoom amount and click new dots in order, replacing these stops", onclick: () => startDraw(c) })));
+  }
+  return el("div", { class: "ed-aimwrap" }, ...kids);
+}
+
 function clipPanel(s) {
   const edit = (patch, redraw = false) => { Object.assign(s, patch); ed.lastT = -1; ed.fxKey = ""; ed.dirty = true; applyVolumes(); if (patch.speed != null) clipsChanged(); else renderSections(); if (redraw) renderProps(); };
-  const tabs = [["video", "Video"], ["audio", "Audio"], ["speed", "Speed"], ["tr", "Transition"]];
+  const tabs = [["video", "Video"], ["audio", "Audio"], ["speed", "Speed"], ["look", "Preview"], ["tr", "Transition"]];
   const bar = el("div", { class: "ed-rtabs", role: "tablist" }, tabs.map(([id, label]) => el("button", {
     class: "ed-rtab", role: "tab", text: label, "aria-selected": String(ed.clipTab === id), onclick: () => { ed.clipTab = id; renderProps(); },
   })));
@@ -2877,6 +3562,7 @@ function clipPanel(s) {
   if (ed.clipTab === "video") {
     kids.push(chipGroup("Zoom", ZOOMS, s.zoom, (v) => { snap(); edit({ zoom: v }, true); }),
       numSlider("Zoom", s.zoom * 100, 100, 300, 5, (v) => `${Math.round(v)}%`, (v) => { s.zoom = v / 100; ed.lastT = -1; ed.fxKey = ""; renderSections(); }),
+      zoomTargetPanel(s),
       chipGroup("Picture", [["fit", "Fit"], ["fill", "Fill"]], s.fit || "fit", (v) => { snap(); edit({ fit: v }, true); }),
       el("p", { class: "ed-note", text: "Fit keeps the whole picture; Fill crops the edges to cover the frame." }),
       el("div", { class: "ed-row" }, el("button", { class: "btn", onclick: gotoCrop }, edIcon("crop"), `Crop: ${ASPECTS.find(([v]) => v === ed.aspect)[1]}`)),
@@ -2893,6 +3579,8 @@ function clipPanel(s) {
     kids.push(chipGroup("Speed", [[0.25, "0.25×"], [0.5, "0.5×"], [1, "1×"], [1.5, "1.5×"], [2, "2×"], [4, "4×"]], s.speed, (v) => { snap(); edit({ speed: v }, true); }),
       numSlider("Speed", s.speed, 0.25, 4, 0.05, (v) => `${(+v).toFixed(2)}×`, (v) => { s.speed = v; ed.lastT = -1; clipsChanged(); }),
       el("p", { class: "ed-note", text: "Sound keeps its pitch in the saved video. The preview shifts pitch at other speeds." }));
+  } else if (ed.clipTab === "look") {
+    kids.push(lookPanel(s));
   } else if (!touching(s)) {
     kids.push(el("p", { class: "ed-note", text: "A transition sits on the cut before a clip, and the two clips must touch. Pick a clip that starts where another ends." }));
   } else kids.push(clipPanelTrans(s));
@@ -2909,35 +3597,37 @@ function rotatePanel(it) {
       el("button", { class: "btn", text: "Reset", onclick: () => { snap(); it.rot = 0; ed.dirty = true; renderProps(); } })));
 }
 
-/// Animation controls. Shown in the preview; the saved video does not move these yet.
+/// Animation controls: Start / End switch, a bar showing where each plays on the item's time, tiles, timing.
 function animatePanel(it) {
   const a = anOf(it);
-  const put = (patch, redraw = false) => { it.an = { ...anOf(it), ...patch }; ed.dirty = true; ed.lastT = -1; if (redraw) renderProps(); };
+  const put = (patch, redraw = false) => { it.an = { ...anOf(it), ...patch }; ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; if (redraw) renderProps(); };
   const isClip = !it.kind;
-  const ins = it.kind === "text" ? AN_IN : AN_IN.filter(([v]) => v !== "type");
-  const outs = AN_IN.filter(([v]) => v !== "type");
-  const sec = (title, why, ...body) => el("div", { class: "ed-an" }, el("h4", { text: title }), el("p", { class: "ed-note", text: why }), ...body.filter(Boolean));
-  const s1 = (v) => `${(+v).toFixed(1)} s`;
+  const side = ed.anTab === "out" ? "out" : "in";
+  const kinds = side === "in" && it.kind === "text" ? AN_IN : AN_IN.filter(([v]) => v !== "type");
   const shown = isClip ? Clips.clipLen(it) : it.end - it.start;
+  const top = Math.max(0.2, Math.min(3, +(shown * 0.9).toFixed(1)));
+  const s1 = (v) => `${(+v).toFixed(2)} s`;
+  const durKey = side === "in" ? "inDur" : "outDur", delayKey = side === "in" ? "inDelay" : "outDelay";
+  const cur = a[side];
+
+  const bar = animBar(it, shown, top, put);
+  const seg = el("div", { class: "seg ed-anseg", role: "tablist" }, [["in", "Start"], ["out", "End"]].map(([id, label]) => el("button", {
+    class: id === side ? "on" : "", role: "tab", "aria-selected": String(id === side), text: label + (a[id] !== "none" ? " ●" : ""),
+    onclick: () => { ed.anTab = id; renderProps(); },
+  })));
   const kids = [
-    el("p", { class: "ed-note ed-an-time", text: `Shows for ${shown.toFixed(1)} s. Timeline: Start animation → the item sitting still → End animation.` }),
-    sec("1 · Start animation", "How it appears when its time begins.",
-      chipGroup("Start animation", ins, a.in, (v) => { snap(); put({ in: v }, true); replay(it); }),
-      a.in !== "none" ? numSlider("Length", a.inDur, 0.1, 3, 0.1, s1, (v) => put({ inDur: v })) : null,
-      a.in !== "none" ? numSlider("Delay", a.inDelay, 0, 3, 0.1, s1, (v) => put({ inDelay: v })) : null,
-      a.in !== "none" ? el("p", { class: "ed-note", text: "Length: how long the move takes. Delay: how long it waits (invisible) before starting." }) : null),
-    sec("2 · End animation", "How it leaves just before its time is over.",
-      chipGroup("End animation", outs, a.out, (v) => { snap(); put({ out: v }, true); }),
-      a.out !== "none" ? numSlider("Length", a.outDur, 0.1, 3, 0.1, s1, (v) => put({ outDur: v })) : null,
-      a.out !== "none" ? numSlider("Delay", a.outDelay, 0, 3, 0.1, s1, (v) => put({ outDelay: v })) : null,
-      a.out !== "none" ? el("p", { class: "ed-note", text: "Length: how long the move takes. Delay: how long before the very end it finishes (it then stays gone)." }) : null),
-    sec("3 · While it shows", "A move that repeats the whole time it is on screen.",
-      chipGroup("While showing", AN_LOOP, a.loop, (v) => { snap(); put({ loop: v }, true); }),
-      a.loop !== "none" ? numSlider("Speed", a.speed, 0.2, 4, 0.1, (v) => `${(+v).toFixed(1)}×`, (v) => put({ speed: v })) : null,
-      a.loop !== "none" ? numSlider("Strength", a.strength, 10, 100, 5, (v) => `${Math.round(v)}%`, (v) => put({ strength: v })) : null),
+    seg, bar,
+    el("p", { class: "ed-note", text: `Shows for ${shown.toFixed(1)} s. ${side === "in" ? "How it appears when its time begins." : "How it leaves just before its time is over."} Press a tile’s ▶ (or pick it) to see it move.` }),
+    animationTiles(kinds, cur, side, (v) => { snap(); put({ [side]: v }, true); replay(it); }),
   ];
-  if (/^slide/.test(a.in) || /^slide/.test(a.out)) kids.push(numSlider("Slide distance", a.dist, 5, 100, 1, (v) => `${Math.round(v)}%`, (v) => put({ dist: v })));
-  if (a.in !== "none" || a.out !== "none") kids.push(chipGroup("Easing", AN_EASE, a.ease, (v) => put({ ease: v }, true)));
+  if (cur !== "none") {
+    kids.push(
+      numSlider("Length", Math.min(a[durKey], top), 0.1, top, 0.05, s1, (v) => { put({ [durKey]: v }); refreshAnimBar(); }),
+      numSlider(side === "in" ? "Wait before" : "Finish early", Math.min(a[delayKey], top), 0, top, 0.05, s1, (v) => { put({ [delayKey]: v }); refreshAnimBar(); }),
+      el("p", { class: "ed-note", text: side === "in" ? "Length: how long the move takes. Wait before: how long it stays hidden before starting." : "Length: how long the move takes. Finish early: how long before the very end it is already gone." }));
+    if (/^slide/.test(cur)) kids.push(numSlider("Slide distance", a.dist, 5, 100, 1, (v) => `${Math.round(v)}%`, (v) => put({ dist: v })));
+    kids.push(chipGroup("Easing", AN_EASE, a.ease, (v) => put({ ease: v }, true)));
+  }
   kids.push(el("div", { class: "ed-row" },
     el("button", { class: "btn", text: "Replay", onclick: () => replay(it) }),
     el("button", { class: "btn", text: "Copy to all", onclick: () => {
@@ -2949,6 +3639,52 @@ function animatePanel(it) {
     el("button", { class: "btn", text: "Reset", onclick: () => { snap(); delete it.an; ed.dirty = true; renderProps(); } })),
     el("p", { class: "ed-note", text: "Saved in the video too, for clips, text and stickers." }));
   return el("div", {}, ...kids);
+}
+
+let animBarRedraw = null;
+const refreshAnimBar = () => { if (animBarRedraw) animBarRedraw(); };
+
+/// The item's time as a bar: the Start move at the left, the End move at the right, the item sitting still between.
+/// Drag the inner edge of a coloured part (or press the arrow keys on it) to change its length.
+function animBar(it, shown, top, put) {
+  const track = el("div", { class: "ed-antl", role: "group", "aria-label": "Where the start and end animations play" });
+  const inZone = el("span", { class: "z in", title: "Start animation" }), outZone = el("span", { class: "z out", title: "End animation" });
+  const inH = el("span", { class: "h", role: "slider", tabindex: "0", "aria-label": "Start length", "aria-valuemin": "0.1", "aria-valuemax": String(top) });
+  const outH = el("span", { class: "h", role: "slider", tabindex: "0", "aria-label": "End length", "aria-valuemin": "0.1", "aria-valuemax": String(top) });
+  inZone.append(inH); outZone.append(outH);
+  const hint = el("small", { class: "ed-antl-t" });
+  track.append(inZone, outZone);
+  const pct = (v) => `${Math.max(0, Math.min(100, (v / shown) * 100)).toFixed(2)}%`;
+  const draw = () => {
+    const a = anOf(it);
+    const inOn = a.in !== "none", outOn = a.out !== "none";
+    inZone.style.display = inOn ? "" : "none"; outZone.style.display = outOn ? "" : "none";
+    inZone.style.left = pct(a.inDelay); inZone.style.width = pct(Math.min(a.inDur, shown - a.inDelay));
+    outZone.style.right = pct(a.outDelay); outZone.style.width = pct(Math.min(a.outDur, shown - a.outDelay));
+    inH.setAttribute("aria-valuenow", a.inDur.toFixed(2)); outH.setAttribute("aria-valuenow", a.outDur.toFixed(2));
+    hint.textContent = `${inOn ? `Start ${a.inDur.toFixed(1)} s` : "No start"} · ${outOn ? `End ${a.outDur.toFixed(1)} s` : "No end"}`;
+  };
+  animBarRedraw = draw;
+  const setDur = (key, v) => { put({ [key]: Math.round(Math.max(0.1, Math.min(top, v)) * 20) / 20 }); draw(); };
+  const drag = (h, key, dir) => {
+    h.addEventListener("pointerdown", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      h.setPointerCapture(e.pointerId);
+      snap();
+      const w = track.getBoundingClientRect().width || 1, x0 = e.clientX, v0 = anOf(it)[key];
+      const move = (ev) => setDur(key, v0 + dir * ((ev.clientX - x0) / w) * shown);
+      const up = () => { h.removeEventListener("pointermove", move); h.removeEventListener("pointerup", up); renderProps(); };
+      h.addEventListener("pointermove", move); h.addEventListener("pointerup", up);
+    });
+    h.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault(); e.stopPropagation();
+      setDur(key, anOf(it)[key] + (e.key === "ArrowRight" ? dir : -dir) * 0.05);
+    });
+  };
+  drag(inH, "inDur", 1); drag(outH, "outDur", -1);
+  draw();
+  return el("div", { class: "ed-antl-wrap" }, track, hint);
 }
 
 /// Jump the playhead just before the item so its animation plays from the beginning.
@@ -2974,6 +3710,14 @@ function renderProps() {
     return;
   }
   const kids = [];
+  if (ed.rsubFor !== it) { ed.rsubFor = it; ed.rsub = "basic"; }
+  if (it.kind !== "audio") {
+    kids.push(el("div", { class: "seg ed-anseg", role: "tablist" }, [["basic", "Basic"], ["anim", "Animate"]].map(([id, label]) => el("button", {
+      class: id === ed.rsub ? "on" : "", role: "tab", "aria-selected": String(id === ed.rsub), text: label,
+      onclick: () => { ed.rsub = id; renderProps(); },
+    }))));
+    if (ed.rsub === "anim") { box.replaceChildren(...kids, animatePanel(it)); return; }
+  }
   if (it.kind === "text") {
     const input = el("textarea", { rows: "2", "aria-label": "Text" });
     input.value = it.text;
@@ -3023,7 +3767,7 @@ function renderProps() {
     kids.push(el("p", { class: "ed-note", text: it.name }),
       sizeSlider("Size", it.w * 100, 3, 150, (v) => (it.w = v / 100)));
   }
-  if (it.kind !== "audio") kids.push(section("Rotate", rotatePanel(it)), el("p", { class: "ed-note", text: "Animations are in the left panel: Animations tab." }));
+  if (it.kind !== "audio") kids.push(section("Rotate", rotatePanel(it)), el("p", { class: "ed-note", text: "Animations: open the Animate tab above, or the Animations tab on the left." }));
   kids.push(timeInputs(it),
     el("div", { class: "ed-row" },
       it.kind === "audio" ? null : el("button", { class: "btn", text: "Center", onclick: () => { snap(); it.x = 0.5; it.y = 0.5; ed.dirty = true; } }),
@@ -3054,10 +3798,36 @@ function cropRect() {
   return { x: clampTo(ed.cropX, w), y: clampTo(ed.cropY, h), w, h };
 }
 
+/// The confirmed crop: the preview shows only this part of the picture (null while still choosing the frame).
+function cropView() { return ed.cropView ? cropRect() : null; }
+
+/// Show or leave the cropped preview: the stage takes the crop's shape and the picture is moved so only the frame shows.
+function applyCropView() {
+  const d = ed.dom, v = cropView();
+  d.stage.classList.toggle("cropped", !!v);
+  if (v) {
+    d.stage.style.setProperty("--cl", `${-v.x / v.w * 100}%`);
+    d.stage.style.setProperty("--ct", `${-v.y / v.h * 100}%`);
+    d.stage.style.setProperty("--cw", `${100 / v.w}%`);
+    d.stage.style.setProperty("--ch", `${100 / v.h}%`);
+  }
+  d.fitStage?.();
+  ed.lastT = -1;
+}
+
+function confirmCrop() {
+  if (!cropRect()) return;
+  ed.cropView = true;
+  renderCrop(); applyCropView();
+  toast("Crop applied. This is how the video will be saved. Edit crop to change it");
+}
+
+function editCrop() { ed.cropView = false; renderCrop(); applyCropView(); }
+
 function showCrop() {
   const r = cropRect();
   const box = ed.dom.crop;
-  box.hidden = !r;
+  box.hidden = !r || !!ed.cropView;
   box.classList.toggle("free", ed.aspect === "free");
   if (!r) return;
   Object.assign(box.style, { left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` });
@@ -3148,8 +3918,9 @@ function cropHandles(box) {
 }
 
 function setShape(v) {
+  ed.cropView = false;
   ed.aspect = v; ed.cropX = 0.5; ed.cropY = 0.5; ed.free = { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
-  renderCrop(); renderExport();
+  renderCrop(); renderExport(); applyCropView();
 }
 
 /// Opens the Crop tab (clip panel button, monitor bar).
@@ -3169,9 +3940,12 @@ function renderCrop() {
       ASPECTS.map(([v, label]) => el("button", { class: "ed-cropcell", "aria-pressed": String(ed.aspect === v), onclick: () => setShape(v) },
         el("span", { class: `ed-cropshape s${v.replace(":", "x")}` }), el("span", { text: label }))))),
     el("div", { class: "ed-row" },
+      ed.cropView ? el("button", { class: "btn primary", onclick: editCrop }, "Edit crop")
+        : el("button", { class: "btn primary", disabled: !on, title: "Apply the frame and show the cropped video", onclick: confirmCrop }, "Confirm crop"),
       el("button", { class: "btn", disabled: !on, onclick: () => setShape("original") }, "Reset crop"),
       el("span", { class: "ed-note", text: on ? `Cropping to ${cur}` : "Not cropped" })),
     el("p", { class: "ed-note", text: !on ? "Pick a shape, or Free to crop to anything you like. The original clip is never changed."
+      : ed.cropView ? "Showing the cropped video: this is what is saved. Edit crop to move the frame again."
       : (ed.aspect === "free" ? "Drag the corners or edges to crop to any size, and the top tab to move it. " : "Drag the frame on the video to choose what's in shot. ") + "Put text inside the frame; anything outside is cut off." }));
   showCrop();
 }
@@ -3218,7 +3992,7 @@ function renderExport() {
 function untouched() {
   const sound = ed.main === 100 && !ed.mmute && !sourcesTouched() && (ed.ev >= 0 || ed.sep.every((v, i) => v === 100 && !ed.mute[i]));
   const c = ed.clips[0];
-  const plain = ed.clips.length === 1 && c.media.isRec && c.in < 0.05 && c.out > ed.info.duration - 0.05 && c.speed === 1 && c.zoom === 1 && !c.auto?.speed && !c.auto?.zoom && !c.mute && (c.vol ?? 100) === 100 && !hasAnim(c);
+  const plain = ed.clips.length === 1 && c.media.isRec && c.in < 0.05 && c.out > ed.info.duration - 0.05 && c.speed === 1 && c.zoom === 1 && !c.auto?.speed && !c.auto?.zoom && !c.mute && (c.vol ?? 100) === 100 && !hasAnim(c) && !Clips.hasLook(c);
   return ed.formats.length === 1 && ed.format === "mp4" && ed.aspect === "original" && plain && !ed.items.length && sound;
 }
 
@@ -3359,23 +4133,70 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if ((e.key === "f" || e.key === "F") && !mod && !typing && !e.repeat) { e.preventDefault(); toggleFull(); return; }
-  if (e.key === "Escape" && !typing) { if (projectUnsaved()) toast("You have unsaved changes: press Save project, or leave with the Home button"); else closeEditor(); }
-  else if (typing) return;
-  else if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
-  else if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
-  else if (!mod && e.key.toLowerCase() === "s") { e.preventDefault(); selectedItem() ? splitItem() : splitHere(); }
-  else if (!mod && (e.key === "ArrowLeft" || e.key === "ArrowRight") && a?.type !== "range") {
-    e.preventDefault();
-    seek(clamp(ed.t + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 1 : 0.1), 0, ed.total));
+  const key = e.key.toLowerCase();
+  if (e.key === "Escape" && !typing) {
+    if (document.querySelector(".ed-keys")) closeKeys();
+    else if (ed.aiming || ed.aimAsk) cancelAim();
+    else if (ed.multi.size || ed.selected != null || ed.selClip != null) { ed.selClip = null; select(null); renderSections(); }
+    else if (projectUnsaved()) toast("You have unsaved changes: press Save project, or leave with the Home button");
+    else closeEditor();
   }
-  else if (!mod && e.key.toLowerCase() === "m") { e.preventDefault(); setMagnet(!ed.snapOff); }
+  else if (typing) return;
+  else if (e.key === "?" || (e.key === "/" && e.shiftKey)) { e.preventDefault(); toggleKeys(); }
+  else if (key === "c" && !mod && !e.repeat) { e.preventDefault(); ed.showAim = !ed.showAim; ed.aimSig = ""; syncAimOver(); renderProps(); toast(ed.showAim ? "Crosshair shown" : "Crosshair hidden"); }
+  else if (mod && key === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+  else if (mod && key === "y") { e.preventDefault(); redo(); }
+  else if (mod && key === "a") { e.preventDefault(); ed.multi = new Set(ed.items.map((i) => i.id)); ed.selected = null; ed.selClip = null; renderLanes(); renderProps(); toast(`Picked all ${ed.multi.size} items`); }
+  else if (mod && key === "d") { e.preventDefault(); if (!duplicateItems() && ed.selClip != null) duplicateClip(ed.selClip); }
+  else if (mod && key === "s") { e.preventDefault(); if (!ed.dom.save.disabled) ed.dom.save.click(); }
+  else if (mod && key === "e") { e.preventDefault(); ed.dom.exportBtn.click(); }
+  else if (mod && (e.key === "=" || e.key === "+")) { e.preventDefault(); setZoom(ed.pps * 1.25); }
+  else if (mod && e.key === "-") { e.preventDefault(); setZoom(ed.pps / 1.25); }
+  else if (mod) return;
+  else if (key === "s") { e.preventDefault(); selectedItem() ? splitItem() : splitHere(); }
+  else if (e.key.startsWith("Arrow") && a?.type !== "range") {
+    const [dx, dy] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    e.preventDefault();
+    // With something picked on the picture the arrows nudge it; otherwise they move the playhead.
+    if (nudgeSelected(dx, dy, e.shiftKey)) return;
+    if (dx) seek(clamp(ed.t + dx * (e.shiftKey ? 1 : 0.1), 0, ed.total));
+    else cutJump(dy);
+  }
+  else if (e.key === "Home") { e.preventDefault(); seek(0); }
+  else if (e.key === "End") { e.preventDefault(); seek(ed.total); }
+  else if (e.key === "," || e.key === ".") { e.preventDefault(); seek(clamp(ed.t + (e.key === "," ? -1 : 1) / FRAME_FPS, 0, ed.total)); }
+  else if (e.key === "+" || e.key === "=") { e.preventDefault(); setZoom(ed.pps * 1.25); }
+  else if (e.key === "-") { e.preventDefault(); setZoom(ed.pps / 1.25); }
+  else if (key === "m") { e.preventDefault(); setMagnet(!ed.snapOff); }
   else if (e.key === " ") { e.preventDefault(); togglePlay(); }
-  else if ((e.key === "Delete" || e.key === "Backspace") && ed.selected != null) { e.preventDefault(); deleteSelected(); }
+  else if ((e.key === "Delete" || e.key === "Backspace") && (ed.selected != null || ed.multi.size)) { e.preventDefault(); deleteSelected(); }
   else if ((e.key === "Delete" || e.key === "Backspace") && ed.selClip != null) { e.preventDefault(); deleteClip(ed.selClip); }
 });
 
+const FRAME_FPS = 30;   // "," and "." step one frame at a typical 30 fps
+
+const KEYS = [
+  ["Playback", [["Space", "Play / pause"], ["← →", "Step 0.1 s (Shift: 1 s)"], [", .", "Back / forward one frame"], ["↑ ↓", "Jump to the previous / next cut"], ["Home End", "Go to start / end"]]],
+  ["Editing", [["S", "Split at the playhead"], ["Delete", "Remove the picked item or clip"], ["Ctrl D", "Copy the picked items"], ["Ctrl A", "Pick every item"], ["Esc", "Put everything down"], ["C", "Show / hide the zoom crosshair on the preview"], ["Ctrl Z / Ctrl Shift Z", "Undo / redo"], ["M", "Magnet on / off"]]],
+  ["On the picture", [["← → ↑ ↓", "Nudge the picked item 1 px (Shift: 1%)"], ["Drag", "Move it · drag the corner to resize"]]],
+  ["Timeline", [["Drag on empty space", "Pick every item the box touches"], ["Shift / Ctrl click", "Add or remove one from the picked set"], ["+ −", "Zoom the timeline"]]],
+  ["Project", [["Ctrl S", "Save the project"], ["Ctrl E", "Open the export menu"], ["F", "Full screen"], ["?", "This list"]]],
+];
+
+function closeKeys() { document.querySelector(".ed-keys")?.remove(); }
+
+function toggleKeys() {
+  if (document.querySelector(".ed-keys")) return closeKeys();
+  const body = KEYS.map(([title, rows]) => el("section", {}, el("h4", { text: title }),
+    ...rows.map(([k, what]) => el("div", { class: "ed-keys-row" }, el("kbd", { text: k }), el("span", { text: what })))));
+  const box = el("div", { class: "ed-keys", role: "dialog", "aria-label": "Keyboard shortcuts", onclick: (e) => { if (e.target === box) closeKeys(); } },
+    el("div", { class: "ed-keys-card" }, el("div", { class: "ed-keys-head" }, el("b", { text: "Keyboard shortcuts" }),
+      el("button", { class: "btn", text: "Close", onclick: closeKeys })), el("div", { class: "ed-keys-grid" }, ...body)));
+  document.body.append(box);
+}
+
 // ---------- projects (a .archyproj bundle: the edit plus every file it uses) ----------
-const PROJECT_KEYS = ["main", "mmute", "sep", "mute", "solo", "aspect", "cropX", "cropY", "free",
+const PROJECT_KEYS = ["main", "mmute", "sep", "mute", "solo", "aspect", "cropX", "cropY", "free", "cropView",
   "format", "formats", "gifWidth", "gifFps", "quietSpeed", "lanes", "audioLanes", "snapOff"];
 
 /// Saved clips refer to their media by id: "rec" is the recording itself, anything else is a bay entry.
@@ -3407,7 +4228,7 @@ function v1Clips(s, rec, dur) {
 function projectData() {
   const files = [ed.clip.path];
   const media = ed.media.map((m) => {
-    if (m.kind === "image") return { id: m.id, kind: "image", name: m.name, src: m.src };
+    if (m.kind === "image") return { id: m.id, kind: "image", name: m.name, src: m.src, drawn: !!m.drawn };
     files.push(m.info.path);
     return { id: m.id, kind: m.kind, name: m.name, file: files.length - 1, duration: m.info.duration };
   });
@@ -3488,7 +4309,7 @@ async function openProjectInner(path) {
       if (m.kind === "image") {
         const img = new Image();
         await new Promise((ok, no) => { img.onload = ok; img.onerror = () => no(new Error(`${m.name} is damaged`)); img.src = m.src; });
-        byId.set(m.id, { id: m.id, kind: "image", name: m.name, src: m.src, img });
+        byId.set(m.id, { id: m.id, kind: "image", name: m.name, src: m.src, img, drawn: !!m.drawn });
       } else {
         const info = await invoke("finish_media", { path: packed.files[m.file], start: 0, end: m.duration });
         byId.set(m.id, { id: m.id, kind: m.kind, name: m.name, info, staged: null });
@@ -3523,7 +4344,7 @@ async function openProjectInner(path) {
     mine.projectPath = path; mine.projectName = s.name;
     mine.dom.title.textContent = `Edit · ${s.name}`;
     mine.dirty = true;
-    clipsChanged(); renderCrop(); renderBay(); renderAudio();
+    clipsChanged(); renderCrop(); applyCropView(); renderBay(); renderAudio();
     mine.savedSig = projectSig();
     mine.savedAt = clockNow();
     refreshSaveChip();

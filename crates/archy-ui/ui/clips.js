@@ -28,6 +28,82 @@
   const speedAt = (c, s) => { const p = autoPts(c, "speed"); return p ? clamp(ramp(p, s), RATE_MIN, RATE_MAX) : c.speed || 1; };
   const zoomAt = (c, s) => { const p = autoPts(c, "zoom"); return p ? clamp(ramp(p, s), ZOOM_MIN, ZOOM_MAX) : c.zoom || 1; };
 
+  // Zoom target: where the zoom aims, as fractions (0..1) of the picture. c.aim = {x, y} is the fixed target; c.auto.aim = [{s, x, y}]
+  // is a path the target follows (straight between points, flat before the first and after the last). Centre when nothing is set.
+  const CENTRE = { x: 0.5, y: 0.5 };
+  const AIM_JOIN = 0.15;              // a new point this close (media s) to an old one moves that one instead
+  const aimBase = (c) => ({ x: clamp(c.aim?.x ?? 0.5, 0, 1), y: clamp(c.aim?.y ?? 0.5, 0, 1) });
+  function aimAt(c, s) {
+    const p = autoPts(c, "aim");
+    if (!p) return aimBase(c);
+    if (s <= p[0].s) return { x: p[0].x, y: p[0].y };
+    const last = p[p.length - 1];
+    if (s >= last.s) return { x: last.x, y: last.y };
+    let i = 1;
+    while (p[i].s < s) i++;
+    const a = p[i - 1], b = p[i], f = b.s === a.s ? 1 : (s - a.s) / (b.s - a.s);
+    if (f >= 1) return { x: b.x, y: b.y };
+    return { x: a.x + f * (b.x - a.x), y: a.y + f * (b.y - a.y) };
+  }
+  /// Aim at (x, y). With a path, that sets the point at media time `s` (adding it, or moving one right beside it); without, the fixed target.
+  function setAim(c, x, y, s, path) {
+    const q = { x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
+    if (!path && !hasAuto(c, "aim")) { c.aim = q; return; }
+    c.auto ??= { speed: [], zoom: [] };
+    let pts = c.auto.aim || [];
+    if (!pts.length) { const b = aimBase(c); pts = [{ s: c.in, ...b }, { s: c.out, ...b }]; }
+    const at = clamp(s, c.in, c.out), near = pts.findIndex((p) => Math.abs(p.s - at) < AIM_JOIN);
+    if (near >= 0) pts[near] = { s: pts[near].s, ...q }; else pts.push({ s: at, ...q });
+    c.auto.aim = sortPts(pts);
+  }
+  /// Turn dots drawn on the picture, in order, into the zoom's travel: the first dot is the start, the last the end, the rest spread evenly between.
+  /// One dot is a fixed target. `zoom` becomes the clip's zoom (any zoom line is flattened to it). Returns false when there are no dots.
+  function pathFromDots(c, dots, zoom) {
+    if (!dots.length) return false;
+    const q = dots.map((d) => ({ x: clamp(d.x, 0, 1), y: clamp(d.y, 0, 1) }));
+    c.zoom = clamp(zoom, ZOOM_MIN, ZOOM_MAX);
+    c.auto ??= { speed: [], zoom: [] };
+    c.auto.zoom = [];
+    if (q.length === 1) { c.aim = q[0]; c.auto.aim = []; return true; }
+    c.auto.aim = q.map((d, i) => ({ s: c.in + (c.out - c.in) * i / (q.length - 1), ...d }));
+    return true;
+  }
+  const clearAim = (c) => { if (c.auto) c.auto.aim = []; };
+  /// Drop one stop of the path; the first and last stay (a path needs a start and an end). Returns whether it was removed.
+  function removeAim(c, i) {
+    const pts = c.auto?.aim;
+    if (!pts || i <= 0 || i >= pts.length - 1) return false;
+    pts.splice(i, 1);
+    return true;
+  }
+  /// Add a stop at media time `s` where only the given coordinates differ from the path there (X or Y alone). Returns its index.
+  function addAimPoint(c, s, patch) {
+    const at = clamp(s, c.in, c.out), cur = aimAt(c, at);
+    setAim(c, patch.x ?? cur.x, patch.y ?? cur.y, at, true);
+    return c.auto.aim.findIndex((p) => Math.abs(p.s - at) < AIM_JOIN);
+  }
+  /// Change stop `i`: its X and/or Y, and (for inner stops only) its time, kept between its neighbours so the order never changes.
+  function moveAimPoint(c, i, patch) {
+    const pts = c.auto?.aim, p = pts && pts[i];
+    if (!p) return i;
+    if (patch.x != null) p.x = clamp(patch.x, 0, 1);
+    if (patch.y != null) p.y = clamp(patch.y, 0, 1);
+    if (patch.s != null && i > 0 && i < pts.length - 1) p.s = clamp(patch.s, pts[i - 1].s + 0.05, pts[i + 1].s - 0.05);
+    return i;
+  }
+  const aimAtIs = (c, s, v) => { const a = aimAt(c, s); return Math.abs(a.x - v.x) < 1e-6 && Math.abs(a.y - v.y) < 1e-6; };
+
+  // Picture look: c.look = { bri, con, sat, hue } (1 = unchanged, hue in degrees). Same maths as CSS filters and the saved video.
+  const LOOK_NEUTRAL = { bri: 1, con: 1, sat: 1, hue: 0 };
+  const lookOf = (c) => ({ ...LOOK_NEUTRAL, ...(c.look || {}) });
+  const hasLook = (c) => { const l = lookOf(c); return Object.keys(LOOK_NEUTRAL).some((k) => Math.abs(l[k] - LOOK_NEUTRAL[k]) > 1e-6); };
+  /// CSS filter text for a look ("" when nothing changes).
+  const lookCss = (c) => {
+    if (!hasLook(c)) return "";
+    const l = lookOf(c);
+    return [l.bri !== 1 ? `brightness(${l.bri.toFixed(2)})` : "", l.con !== 1 ? `contrast(${l.con.toFixed(2)})` : "", l.sat !== 1 ? `saturate(${l.sat.toFixed(2)})` : "", l.hue ? `hue-rotate(${l.hue.toFixed(0)}deg)` : ""].filter(Boolean).join(" ");
+  };
+
   /// Media time cut into short steps with their timeline length: [{s0, s1, dt}]. One step when the speed is constant.
   function stepsOf(c) {
     if (!hasAuto(c, "speed")) return [{ s0: c.in, s1: c.out, dt: (c.out - c.in) / (c.speed || 1) }];
@@ -118,6 +194,22 @@
     return clips;
   }
 
+  /// Cut a clip's chart lines (speed, zoom, aim) to its own range [from, to]: stops outside go, and each edge gets a stop holding the value the line had there.
+  /// Run before changing the range, while the lines still cover the old one, so a split leaves each half a clean line instead of stops floating beyond its end.
+  function trimAuto(c, from, to) {
+    const a = c.auto;
+    if (!a) return;
+    const cut = (k, val) => {
+      const pts = autoPts(c, k);
+      if (!pts) return;
+      const lo = val(from), hi = val(to), inner = pts.filter((p) => p.s > from + 1e-6 && p.s < to - 1e-6);
+      a[k] = [{ s: from, ...lo }, ...inner, { s: to, ...hi }];
+    };
+    cut("speed", (s) => ({ v: ramp(autoPts(c, "speed"), s) }));
+    cut("zoom", (s) => ({ v: ramp(autoPts(c, "zoom"), s) }));
+    cut("aim", (s) => aimAt(c, s));
+  }
+
   /// Split the clip under t into two real clips; the new right one gets `newId`, copies of the
   /// volume/mute arrays and no transition. Returns [left, right] or null when t is too close to an edge.
   function split(clips, t, newId) {
@@ -130,6 +222,8 @@
     if (c.name) right.name = c.name.replace(/ \(\d+\)$/, "") + " (2)";
     // The start animation stays on the left half, the end animation moves to the right half.
     if (c.an) { right.an = { ...c.an, in: "none" }; c.an = { ...c.an, out: "none" }; }
+    trimAuto(right, s, right.out);
+    trimAuto(c, c.in, s);
     c.out = s;
     clips.push(right);
     return [c, right];
@@ -156,7 +250,7 @@
   /// Change speed, keeping the clip's start; the timeline length follows. A fixed speed replaces a speed line.
   function setSpeed(c, speed) { c.speed = speed; if (c.auto) c.auto.speed = []; }
 
-  const cloneAuto = (a) => (a ? { speed: (a.speed || []).map((p) => ({ ...p })), zoom: (a.zoom || []).map((p) => ({ ...p })) } : undefined);
+  const cloneAuto = (a) => (a ? { speed: (a.speed || []).map((p) => ({ ...p })), zoom: (a.zoom || []).map((p) => ({ ...p })), aim: (a.aim || []).map((p) => ({ ...p })) } : undefined);
 
   /// Add or move a point of a chart line, keeping points ordered. Values are clamped to what the saved video can do.
   function setPoint(c, key, s, v, replaceIndex) {
@@ -173,6 +267,14 @@
     return c.auto[key].indexOf(p);
   }
 
+  /// Set the zoom wanted at media time `s`: a stop already there is changed, otherwise one is added. Returns the zoom actually kept.
+  function setZoomAt(c, s, v) {
+    const at = clamp(s, c.in, c.out), pts = c.auto?.zoom || [];
+    const i = pts.findIndex((p) => Math.abs(p.s - at) < AIM_JOIN);
+    setPoint(c, "zoom", i >= 0 ? pts[i].s : at, v, i >= 0 ? i : undefined);
+    return zoomAt(c, at);
+  }
+
   function removePoint(c, key, i) {
     const pts = c.auto?.[key];
     if (!pts) return;
@@ -180,18 +282,21 @@
     if (pts.length === 1) pts.length = 0;                            // one point alone is no line
   }
 
+  const aimXY = (c, s) => { const a = aimAt(c, s); return { zx: +a.x.toFixed(4), zy: +a.y.toFixed(4) }; };
+
   /// A clip cut into pieces of steady speed and zoom for the export: [{ start, end, speed, zoom }] in media seconds.
   function autoPieces(c) {
     const cuts = new Set([c.in, c.out]);
-    for (const k of ["speed", "zoom"]) for (const p of autoPts(c, k) || []) if (p.s > c.in && p.s < c.out) cuts.add(p.s);
+    for (const k of ["speed", "zoom", "aim"]) for (const p of autoPts(c, k) || []) if (p.s > c.in && p.s < c.out) cuts.add(p.s);
     const edges = [...cuts].sort((a, b) => a - b), out = [];
     for (let i = 1; i < edges.length; i++) {
       const a = edges[i - 1], b = edges[i];
       const moving = (k) => { const p = autoPts(c, k); return !!p && Math.abs(ramp(p, a) - ramp(p, b)) > 1e-6; };
-      const n = moving("speed") || moving("zoom") ? clamp(Math.ceil((b - a) / 0.5), 2, 12) : 1;
+      const aimMoves = hasAuto(c, "aim") && (zoomAt(c, a) > 1 || zoomAt(c, b) > 1) && !aimAtIs(c, a, aimAt(c, b));
+      const n = moving("speed") || moving("zoom") || aimMoves ? clamp(Math.ceil((b - a) / 0.5), 2, 12) : 1;
       for (let j = 0; j < n; j++) {
         const s0 = a + ((b - a) * j) / n, s1 = a + ((b - a) * (j + 1)) / n, mid = (s0 + s1) / 2;
-        out.push({ start: s0, end: s1, speed: speedAt(c, mid), zoom: zoomAt(c, mid) });
+        out.push({ start: s0, end: s1, speed: speedAt(c, mid), zoom: zoomAt(c, mid), ...aimXY(c, mid) });
       }
     }
     return out;
@@ -223,10 +328,11 @@
       const gap = c.start - (i ? clipEnd(recs[i - 1]) : 0);
       const volume = c.mute ? 0 : (c.vol ?? 100) / 100;
       // A clip with a speed or zoom line becomes several steady pieces; only the first carries the gap before the clip.
-      const parts = hasAuto(c, "speed") || hasAuto(c, "zoom") ? autoPieces(c) : [{ start: c.in, end: c.out, speed: c.speed || 1, zoom: c.zoom || 1 }];
+      const parts = hasAuto(c, "speed") || hasAuto(c, "zoom") || hasAuto(c, "aim") ? autoPieces(c) : [{ start: c.in, end: c.out, speed: c.speed || 1, zoom: c.zoom || 1, ...aimXY(c, c.in) }];
       return parts.map((p, k) => {
+        const look = lookOf(c), lk = hasLook(c) ? { look } : {};
         const tl0 = toTimeline(c, p.start) - c.start, keys = fxKeys ? fxKeys(c, tl0, (p.end - p.start) / p.speed) : [];
-        return { ...p, volume, gap: k === 0 && gap > GAP ? gap : 0, ...(keys.length ? { fx: { keys } } : {}) };
+        return { ...p, ...lk, volume, gap: k === 0 && gap > GAP ? gap : 0, ...(keys.length ? { fx: { keys } } : {}) };
       });
     });
     const extras = [];
@@ -240,6 +346,6 @@
     return { ok: true, start: Math.min(...recs.map((c) => c.in)), end: Math.max(...recs.map((c) => c.out)), sections, extras };
   }
 
-  const api = { exportPlan, speedAt, zoomAt, hasAuto, setPoint, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, split, trimLeft, trimRight, setSpeed, gaps };
+  const api = { trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

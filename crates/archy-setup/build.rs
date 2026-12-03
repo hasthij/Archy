@@ -5,8 +5,12 @@ use std::path::PathBuf;
 
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    // OUT_DIR = target/<profile>/build/archy-setup-*/out
-    let profile_dir = out.ancestors().nth(3).expect("target dir").to_path_buf();
+    // OUT_DIR sits a few folders under target/<profile>/ (the depth differs between cargo layouts), so look upwards for the folder holding the built exes.
+    let profile_dir = out
+        .ancestors()
+        .find(|p| p.join("archy.exe").exists())
+        .expect("target dir: build archy and archy-ui first")
+        .to_path_buf();
     for name in ["archy.exe", "archy-ui.exe"] {
         let src = profile_dir.join(name);
         println!("cargo:rerun-if-changed={}", src.display());

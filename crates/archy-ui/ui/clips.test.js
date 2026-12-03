@@ -128,7 +128,7 @@ assert.strictEqual(C.hasAuto(au2, "speed"), false); assert.strictEqual(C.clipLen
 // splitting keeps each half's own copy of the chart
 const au3 = mk(1, 0, 10, 0); C.setPoint(au3, "zoom", 5, 2);
 const sp = [au3]; const [al, ar] = C.split(sp, 4, 9);
-ar.auto.zoom[1].v = 3.5; assert.strictEqual(al.auto.zoom[1].v, 2);
+const keep = al.auto.zoom[1].v; ar.auto.zoom[1].v = 3.5; assert.strictEqual(al.auto.zoom[1].v, keep);
 // export: a chart becomes steady pieces that cover the clip once, the gap only on the first
 const ra = rec(1, 0, 6, 1); C.setPoint(ra, "zoom", 3, 2);
 const pa = C.exportPlan([ra]);
@@ -160,4 +160,101 @@ assert.strictEqual(C.exportPlan([rec(1, 0, 4, 0)]).sections[0].fx, undefined);
 const pe = C.exportPlan([rec(1, 0, 4, 0), imp(2, 0, 2, 4)], (c) => (c.id === 2 ? [[0, 0, 0, 0, 1, 1, 0, 0, 1], [1, 1, 0, 0, 1, 1, 0, 0, 1]] : []));
 assert.strictEqual(pe.extras[0].fx.keys.length, 2);
 
+// zoom target: centre by default, a fixed target, then a path that moves it
+const ta = rec(1, 0, 8, 0); ta.zoom = 2;
+assert.deepStrictEqual(C.aimAt(ta, 4), { x: 0.5, y: 0.5 });
+C.setAim(ta, 0.9, 0.1, 4, false);
+assert.deepStrictEqual(C.aimAt(ta, 4), { x: 0.9, y: 0.1 });
+assert.deepStrictEqual(C.exportPlan([ta]).sections.map((q) => [q.zx, q.zy]), [[0.9, 0.1]]);
+C.setAim(ta, 2, -1, 4, false);                                       // clamped into the picture
+assert.deepStrictEqual(C.aimAt(ta, 4), { x: 1, y: 0 });
+C.setAim(ta, 0.1, 0.9, 6, true);                                     // first path point seeds start and end at the fixed target
+assert.deepStrictEqual(ta.auto.aim.map((q) => q.s), [0, 6, 8]);
+assert.deepStrictEqual(C.aimAt(ta, 0), { x: 1, y: 0 });
+assert.deepStrictEqual(C.aimAt(ta, 6), { x: 0.1, y: 0.9 });
+assert.ok(Math.abs(C.aimAt(ta, 3).x - 0.55) < 1e-9);                 // straight between points
+C.setAim(ta, 0.3, 0.3, 6.05, true);                                  // beside an old point: moves it, no new one
+assert.strictEqual(ta.auto.aim.length, 3);
+const tp = C.exportPlan([ta]);
+assert.ok(tp.sections.length > 1 && tp.sections.every((q) => q.zoom === 2 && q.zx >= 0 && q.zx <= 1));
+assert.ok(tp.sections[0].zx !== tp.sections[tp.sections.length - 1].zx || tp.sections[0].zy !== tp.sections[tp.sections.length - 1].zy);
+const tz = rec(1, 0, 8, 0); C.setAim(tz, 0.1, 0.1, 0, true); C.setAim(tz, 0.9, 0.9, 8, true);
+assert.strictEqual(C.exportPlan([tz]).sections.length, 1);           // no zoom: a moving target changes nothing
+const tm = rec(1, 0, 8, 0); C.setAim(tm, 0.1, 0.1, 0, true); C.setAim(tm, 0.5, 0.5, 4, true); C.setAim(tm, 0.9, 0.9, 8, true);
+assert.strictEqual(C.removeAim(tm, 0), false);                       // start and end stay
+assert.strictEqual(C.removeAim(tm, 2), false);
+assert.strictEqual(C.removeAim(tm, 1), true);
+assert.deepStrictEqual(tm.auto.aim.map((q) => q.s), [0, 8]);
+assert.strictEqual(C.removeAim(rec(1, 0, 8, 0), 1), false);          // no path at all
+C.clearAim(ta); assert.strictEqual(C.hasAuto(ta, "aim"), false);
+const ts = [rec(1, 0, 8, 0)]; C.setAim(ts[0], 0.2, 0.2, 2, true);
+const [, tr2] = C.split(ts, 4, 9); tr2.auto.aim[1].x = 0.7; assert.strictEqual(ts[0].auto.aim[1].x, 0.2);
+
+// picture look: neutral sends nothing; CSS text and the export carry what is changed
+const lk = rec(1, 0, 4, 0);
+assert.strictEqual(C.hasLook(lk), false); assert.strictEqual(C.lookCss(lk), "");
+assert.strictEqual(C.exportPlan([lk]).sections[0].look, undefined);
+lk.look = { sat: 0, hue: 30 };
+assert.strictEqual(C.hasLook(lk), true);
+assert.strictEqual(C.lookCss(lk), "saturate(0.00) hue-rotate(30deg)");
+assert.deepStrictEqual(C.exportPlan([lk]).sections[0].look, { bri: 1, con: 1, sat: 0, hue: 30 });
+lk.look = { bri: 1, con: 1, sat: 1, hue: 0 }; assert.strictEqual(C.hasLook(lk), false);
+
+// X and Y lines of the aim chart: one coordinate at a time, inner stops slide in time but never past a neighbour
+const xy = rec(1, 0, 10, 0);
+const ix = C.addAimPoint(xy, 5, { x: 0.9 });                            // only X set; Y stays where the path was (centre)
+assert.deepStrictEqual(C.aimAt(xy, 5), { x: 0.9, y: 0.5 });
+assert.strictEqual(ix, 1);
+C.moveAimPoint(xy, ix, { y: 0.2, s: 7 });
+assert.deepStrictEqual([xy.auto.aim[1].s, xy.auto.aim[1].x, xy.auto.aim[1].y], [7, 0.9, 0.2]);
+C.moveAimPoint(xy, ix, { s: 99 });                                      // stays before the end stop
+assert.ok(xy.auto.aim[1].s < 10);
+C.moveAimPoint(xy, 0, { s: 3, x: 0.1 });                                // the start keeps its time, takes a new X
+assert.deepStrictEqual([xy.auto.aim[0].s, xy.auto.aim[0].x], [0, 0.1]);
+C.moveAimPoint(xy, 1, { s: 7 });
+assert.strictEqual(C.addAimPoint(xy, 7.05, { y: 0.8 }), 1);            // beside an old stop: that one moves
+assert.strictEqual(xy.auto.aim.length, 3);
+
 console.log("clips ok");
+
+// splitting a clip with chart lines gives each half a clean line that ends at the cut
+{
+  const c0 = { id: 1, in: 0, out: 10, start: 0, speed: 1, zoom: 1, media: { isRec: true }, mediaLen: 10, auto: { speed: [], zoom: [{ s: 0, v: 1 }, { s: 4, v: 4 }, { s: 10, v: 2 }], aim: [{ s: 0, x: 0, y: 0 }, { s: 10, x: 1, y: 1 }] } };
+  const cs2 = [c0];
+  const [L, R] = C.split(cs2, 5, 2);
+  assert.ok(L.auto.zoom.every((p) => p.s >= 0 && p.s <= 5), "left stops stay inside the left half");
+  assert.ok(R.auto.zoom.every((p) => p.s >= 5 && p.s <= 10), "right stops stay inside the right half");
+  assert.ok(Math.abs(L.auto.zoom.at(-1).v - 3.5 / 6 * 0 - C.zoomAt({ auto: { zoom: [{ s: 0, v: 1 }, { s: 4, v: 4 }, { s: 10, v: 2 }] } }, 5)) < 1e-9, "the cut holds the old line's value");
+  assert.ok(Math.abs(R.auto.aim[0].x - 0.5) < 1e-9 && Math.abs(L.auto.aim.at(-1).x - 0.5) < 1e-9, "aim is continuous across the cut");
+  assert.strictEqual(L.auto.speed.length, 0, "an empty line stays empty");
+}
+console.log("split auto ok");
+
+// setZoomAt: one zoom stop per spot, changed in place, never duplicated
+{
+  const c = { in: 0, out: 10, zoom: 1, speed: 1, auto: { zoom: [], speed: [], aim: [] } };
+  assert.strictEqual(C.setZoomAt(c, 4, 2), 2, "first set adds a stop");
+  C.setZoomAt(c, 4.01, 3);
+  assert.strictEqual(c.auto.zoom.filter((p) => Math.abs(p.s - 4) < 0.1).length, 1, "same spot is changed, not doubled");
+  assert.strictEqual(C.zoomAt(c, 4), 3);
+  assert.strictEqual(C.setZoomAt(c, 4, 9), 4, "clamped to the max zoom");
+  C.setZoomAt(c, 8, 1);
+  assert.strictEqual(C.zoomAt(c, 8), 1);
+}
+console.log("stop zoom ok");
+
+// pathFromDots: the first dot drawn is the start, the last is the end
+{
+  const c = { in: 2, out: 10, zoom: 1, speed: 1, auto: { zoom: [{ s: 2, v: 1 }, { s: 10, v: 3 }], speed: [], aim: [] } };
+  assert.strictEqual(C.pathFromDots(c, [], 2), false, "no dots changes nothing");
+  assert.ok(C.pathFromDots(c, [{ x: 0.1, y: 0.2 }, { x: 0.5, y: 0.5 }, { x: 0.9, y: 0.8 }], 2.5));
+  assert.deepStrictEqual(c.auto.aim.map((p) => p.s), [2, 6, 10], "dots spread evenly from clip start to end");
+  assert.strictEqual(c.auto.aim[0].x, 0.1, "first dot is the start");
+  assert.strictEqual(c.auto.aim[2].x, 0.9, "last dot is the end");
+  assert.strictEqual(C.zoomAt(c, 6), 2.5, "chosen zoom applies everywhere");
+  C.pathFromDots(c, [{ x: 2, y: -1 }], 9);
+  assert.deepStrictEqual(c.aim, { x: 1, y: 0 }, "one dot is a fixed target, clamped");
+  assert.strictEqual(c.auto.aim.length, 0);
+  assert.strictEqual(C.zoomAt(c, 3), 4, "zoom clamped");
+}
+console.log("dots path ok");

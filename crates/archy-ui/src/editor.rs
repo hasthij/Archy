@@ -675,9 +675,54 @@ pub struct Section {
     /// How the picture is animated over this part (times start at 0 at the part's start).
     #[serde(default)]
     pub fx: crate::animfx::Fx,
+    /// Where the zoom aims, as fractions of the picture (0.5, 0.5 = the middle).
+    #[serde(default = "half")]
+    pub zx: f64,
+    #[serde(default = "half")]
+    pub zy: f64,
+    /// Brightness, contrast, saturation and hue of the picture (None: unchanged).
+    #[serde(default)]
+    pub look: Option<Look>,
 }
 
 fn unit_volume() -> f64 { 1.0 }
+fn half() -> f64 { 0.5 }
+fn one() -> f64 { 1.0 }
+
+/// Picture look in the same terms as CSS filters: 1 = unchanged, hue in degrees.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    #[serde(default = "one")]
+    pub bri: f64,
+    #[serde(default = "one")]
+    pub con: f64,
+    #[serde(default = "one")]
+    pub sat: f64,
+    #[serde(default)]
+    pub hue: f64,
+}
+
+impl Look {
+    /// FFmpeg filters for this look (empty when nothing changes), each meant to follow a `,`.
+    /// Brightness multiplies and contrast pivots on mid-grey, like the CSS `brightness()` / `contrast()` the preview uses.
+    fn filter(&self) -> String {
+        let (b, c, s, h) = (self.bri.clamp(0.0, 2.0), self.con.clamp(0.0, 2.0), self.sat.clamp(0.0, 3.0), self.hue.clamp(-180.0, 180.0));
+        let mut f = String::new();
+        if (b - 1.0).abs() > 1e-3 {
+            f.push_str(&format!(",format=gbrp,colorchannelmixer=rr={b:.3}:gg={b:.3}:bb={b:.3}"));
+        }
+        if (c - 1.0).abs() > 1e-3 || (s - 1.0).abs() > 1e-3 {
+            f.push_str(&format!(",format=yuv420p,eq=contrast={c:.3}:saturation={s:.3}"));
+        }
+        if h.abs() > 0.5 {
+            f.push_str(&format!(",hue=h={h:.1}"));
+        }
+        if !f.is_empty() {
+            f.push_str(",format=yuv420p");
+        }
+        f
+    }
+}
 
 /// `atempo` steps for `speed` (each step must be 0.5-2): 0.25 = two halvings.
 fn tempo_chain(speed: f64) -> String {
@@ -711,6 +756,9 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
             volume: c.volume.clamp(0.0, 2.0),
             gap: c.gap.clamp(0.0, 3600.0),
             fx: c.fx.clone(),
+            zx: c.zx.clamp(0.0, 1.0),
+            zy: c.zy.clamp(0.0, 1.0),
+            look: c.look,
         })
         .filter(|c| c.end - c.start > 0.05)
         .collect();
@@ -721,7 +769,8 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
         && (v[0].zoom - 1.0).abs() < 1e-6
         && (v[0].volume - 1.0).abs() < 1e-6
         && v[0].gap < 0.05
-        && v[0].fx.keys.is_empty();
+        && v[0].fx.keys.is_empty()
+        && v[0].look.is_none();
     if v.is_empty() || plain { None } else { Some(v) }
 }
 
@@ -758,12 +807,14 @@ fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u
             }
         }
         let zoom = if c.zoom > 1.001 {
-            format!(",crop=iw/{z:.3}:ih/{z:.3},scale={cw}:{ch}", z = c.zoom)
+            // Scaling about (zx, zy) keeps that point where it is: the window slides toward it as the zoom grows.
+            format!(",crop=iw/{z:.3}:ih/{z:.3}:(iw-ow)*{zx:.4}:(ih-oh)*{zy:.4},scale={cw}:{ch}", z = c.zoom, zx = c.zx, zy = c.zy)
         } else {
             String::new()
         };
+        let look = c.look.map(|l| l.filter()).unwrap_or_default();
         f.push(format!(
-            "[{}]trim=start={:.3}:end={:.3},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1{}[pv{i}]",
+            "[{}]trim=start={:.3}:end={:.3},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1{look}{}[pv{i}]",
             vin[i], c.start, c.end, c.speed, crate::animfx::fx_filter(&c.fx, cw, ch, fps)
         ));
         joined.push_str(&format!("[pv{i}]"));
@@ -1477,14 +1528,14 @@ mod tests {
     #[test]
     fn sections_split_slow_and_zoom() {
         let secs = [
-            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
-            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
         ];
         let (f, v, a) = super::section_filters(&secs, "v3", Some("aout"), 1920, 1080, 30);
         assert_eq!((v.as_str(), a.as_deref()), ("vsec", Some("asec")));
         assert_eq!(f[0], "[v3]split=2[sv0][sv1]");
         assert_eq!(f[1], "[aout]asplit=2[sa0][sa1]");
-        assert!(f[4].contains("trim=start=3.000:end=5.000,setpts=(PTS-STARTPTS)/0.5000,crop=iw/2.000:ih/2.000,scale=1920:1080"));
+        assert!(f[4].contains("trim=start=3.000:end=5.000,setpts=(PTS-STARTPTS)/0.5000,crop=iw/2.000:ih/2.000:(iw-ow)*0.5000:(ih-oh)*0.5000,scale=1920:1080"));
         assert!(f[5].contains("atempo=0.5000"));
         assert_eq!(f.last().unwrap(), "[pv0][pa0][pv1][pa1]concat=n=2:v=1:a=1[vsec][asec]");
         // A GIF has no sound.
@@ -1494,10 +1545,33 @@ mod tests {
     }
 
     #[test]
+    fn a_neutral_look_adds_no_filters_and_a_set_one_does() {
+        assert_eq!(super::Look { bri: 1.0, con: 1.0, sat: 1.0, hue: 0.0 }.filter(), "");
+        let f = super::Look { bri: 1.0, con: 1.0, sat: 1.5, hue: 0.0 }.filter();
+        assert_eq!(f, ",format=yuv420p,eq=contrast=1.000:saturation=1.500,format=yuv420p");
+        let f = super::Look { bri: 0.8, con: 1.0, sat: 1.0, hue: 30.0 }.filter();
+        assert!(f.contains("colorchannelmixer=rr=0.800:gg=0.800:bb=0.800"));
+        assert!(f.contains(",hue=h=30.0") && f.ends_with(",format=yuv420p"));
+        // Out-of-range values are clamped.
+        assert!(super::Look { bri: 9.0, con: 1.0, sat: 1.0, hue: 0.0 }.filter().contains("rr=2.000"));
+    }
+
+    #[test]
+    fn zoom_target_moves_the_crop_and_a_look_reaches_the_section() {
+        let secs = [
+            Section { start: 3.0, end: 5.0, speed: 1.0, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.0, zy: 1.0, look: Some(super::Look { bri: 1.0, con: 1.0, sat: 0.0, hue: 0.0 }) },
+        ];
+        let (f, _, _) = super::section_filters(&secs, "v3", None, 1920, 1080, 30);
+        let sec = f.iter().find(|l| l.contains("trim=start=3.000")).unwrap();
+        assert!(sec.contains("crop=iw/2.000:ih/2.000:(iw-ow)*0.0000:(ih-oh)*1.0000,scale=1920:1080"), "{sec}");
+        assert!(sec.contains("eq=contrast=1.000:saturation=0.000"), "{sec}");
+    }
+
+    #[test]
     fn a_gap_becomes_black_and_silence_before_its_section() {
         let secs = [
-            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default() },
-            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v3", Some("aout"), 1280, 720, 30);
         assert!(f.iter().any(|x| x.starts_with("color=c=black:s=1280x720:r=30:d=1.500") && x.ends_with("[gv0]")));
@@ -1512,9 +1586,9 @@ mod tests {
     fn sections_keep_the_given_order_and_allow_repeats() {
         // Rearranged parts: later footage first, and one part used twice.
         let secs = [
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
-            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1280, 720, 30);
         assert!(f.iter().any(|l| l.contains("trim=start=4.000:end=6.000")));
@@ -1676,8 +1750,8 @@ mod export_tests {
             media: Vec::new(),
             crop: None,
             sections: vec![
-                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None } },
-                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None } },
+                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None }, zx: 0.5, zy: 0.5, look: None },
+                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None }, zx: 0.5, zy: 0.5, look: None },
             ],
             extras: vec![Extra {
                 path: imp,
@@ -1795,8 +1869,8 @@ mod export_tests {
         // Split + slow motion + zoom: 1.5 s as is, then 2 s at half speed (4 s): 5.5 s.
         req.crop = None;
         req.sections = vec![
-            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default() },
-            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default() },
+            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
         ];
         let cut = export(&src, &req, &|_| {}).unwrap();
         let c = info(&cut).unwrap();

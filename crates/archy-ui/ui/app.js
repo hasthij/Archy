@@ -87,6 +87,8 @@ function show(name) {
   if (name === "home") loadClips().then(renderHome);
   if (name === "editor") renderEdRecent();
   if (name === "projects") loadProjects();
+  // The apps list is skipped while this page is hidden, so fetch it the moment the page opens.
+  if (name === "audio") loadApps();
 }
 
 // ---------- projects ----------
