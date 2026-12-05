@@ -15,22 +15,37 @@
   // before the first and after the last it stays flat. With no points the clip's plain speed / zoom apply.
   const autoPts = (c, k) => (c.auto && c.auto[k] && c.auto[k].length ? c.auto[k] : null);
   const hasAuto = (c, k) => !!autoPts(c, k);
-  function ramp(pts, s) {
+  // How fast a zoom move happens. c.zoomRamp = seconds one move takes (0 / unset = the whole gap between two points, the old behaviour);
+  // a move finishes exactly on its point and holds until the next move starts. c.zoomEase = start and end gently instead of in a straight line.
+  const RAMP_MIN = 0.1, RAMP_MAX = 5;
+  const rampOf = (c) => (c && c.zoomRamp > 0 ? c.zoomRamp : 0);
+  const smooth = (f) => f * f * (3 - 2 * f);
+  /// How far (0..1) a move from point `a` to point `b` has got at media time s.
+  function progress(c, a, b, s) {
+    const gap = b.s - a.s;
+    if (gap <= 0) return 1;
+    const r = hasRegions(c) ? 0 : rampOf(c), len = r > 0 && r < gap ? r : gap;
+    const f = clamp((s - (b.s - len)) / len, 0, 1);
+    return c && c.zoomEase ? smooth(f) : f;
+  }
+  /// `c` is given for the zoom line (its move speed applies); left out for speed, which is always a straight line.
+  function ramp(pts, s, c) {
     if (s <= pts[0].s) return pts[0].v;
     const last = pts[pts.length - 1];
     if (s >= last.s) return last.v;
     let i = 1;
     while (pts[i].s < s) i++;
     const a = pts[i - 1], b = pts[i];
-    return b.s === a.s ? b.v : a.v + ((s - a.s) / (b.s - a.s)) * (b.v - a.v);
+    return b.s === a.s ? b.v : a.v + progress(c, a, b, s) * (b.v - a.v);
   }
   const sortPts = (pts) => [...pts].sort((a, b) => a.s - b.s);
   const speedAt = (c, s) => { const p = autoPts(c, "speed"); return p ? clamp(ramp(p, s), RATE_MIN, RATE_MAX) : c.speed || 1; };
-  const zoomAt = (c, s) => { const p = autoPts(c, "zoom"); return p ? clamp(ramp(p, s), ZOOM_MIN, ZOOM_MAX) : c.zoom || 1; };
+  const zoomAt = (c, s) => { const p = autoPts(c, "zoom"); return p ? clamp(ramp(p, s, c), ZOOM_MIN, ZOOM_MAX) : c.zoom || 1; };
 
   // Zoom target: where the zoom aims, as fractions (0..1) of the picture. c.aim = {x, y} is the fixed target; c.auto.aim = [{s, x, y}]
   // is a path the target follows (straight between points, flat before the first and after the last). Centre when nothing is set.
   const CENTRE = { x: 0.5, y: 0.5 };
+  const DRAW_RAMP = 0.6;               // how long each move of a freshly drawn path takes (s)
   const AIM_JOIN = 0.15;              // a new point this close (media s) to an old one moves that one instead
   const aimBase = (c) => ({ x: clamp(c.aim?.x ?? 0.5, 0, 1), y: clamp(c.aim?.y ?? 0.5, 0, 1) });
   function aimAt(c, s) {
@@ -41,7 +56,7 @@
     if (s >= last.s) return { x: last.x, y: last.y };
     let i = 1;
     while (p[i].s < s) i++;
-    const a = p[i - 1], b = p[i], f = b.s === a.s ? 1 : (s - a.s) / (b.s - a.s);
+    const a = p[i - 1], b = p[i], f = progress(c, a, b, s);
     if (f >= 1) return { x: b.x, y: b.y };
     return { x: a.x + f * (b.x - a.x), y: a.y + f * (b.y - a.y) };
   }
@@ -62,12 +77,114 @@
     if (!dots.length) return false;
     const q = dots.map((d) => ({ x: clamp(d.x, 0, 1), y: clamp(d.y, 0, 1) }));
     c.zoom = clamp(zoom, ZOOM_MIN, ZOOM_MAX);
+    if (!(c.zoomRamp > 0)) { c.zoomRamp = DRAW_RAMP; c.zoomEase = true; }   // a fresh path moves quickly, not across the whole clip
     c.auto ??= { speed: [], zoom: [] };
     c.auto.zoom = [];
     if (q.length === 1) { c.aim = q[0]; c.auto.aim = []; return true; }
     c.auto.aim = q.map((d, i) => ({ s: c.in + (c.out - c.in) * i / (q.length - 1), ...d }));
     return true;
   }
+  /// Media times worth sampling to draw a chart line of the clip: an even spread plus the corners of every quick move, so a short move on a long clip still shows its shape.
+  function chartTimes(c, key, n = 96) {
+    const set = new Set();
+    for (let i = 0; i <= n; i++) set.add(c.in + ((c.out - c.in) * i) / n);
+    const r = hasRegions(c) ? 0 : rampOf(c);
+    if (key !== "speed") for (const p of autoPts(c, key) || []) { set.add(clamp(p.s, c.in, c.out)); if (r > 0) set.add(clamp(p.s - r, c.in, c.out)); }
+    return [...set].sort((x, y) => x - y);
+  }
+  /// Set how long a zoom move takes (seconds; 0 = the whole gap between points) and whether it eases.
+  function setZoomMove(c, seconds, ease) {
+    if (seconds != null) c.zoomRamp = seconds > 0 ? clamp(seconds, RAMP_MIN, RAMP_MAX) : 0;
+    if (ease != null) c.zoomEase = !!ease;
+  }
+  // Zoom regions: c.regions = [{ s, e, zoom, x, y }] (media seconds). Inside [s, e] the picture is fully zoomed on (x, y); the move in takes
+  // c.zoomRamp seconds before s and the move out the same after e. Regions are the source of truth: the zoom and aim lines are derived from them.
+  const REGION_MIN = 0.3, REGION_GAP = 0.02, MOVE_DEFAULT = 0.5;
+  const regionMove = (c) => (c.zoomRamp > 0 ? c.zoomRamp : MOVE_DEFAULT);
+  const hasRegions = (c) => !!(c && c.regions && c.regions.length);
+  const cloneRegions = (r) => (r ? r.map((x) => ({ ...x })) : undefined);
+  /// Rebuild c.auto.zoom and c.auto.aim from the regions. Close regions travel straight into each other; far apart ones zoom out between.
+  function applyRegions(c) {
+    c.auto ??= { speed: [], zoom: [] };
+    if (!hasRegions(c)) { c.auto.zoom = []; c.auto.aim = []; return; }
+    c.regions.sort((a, b) => a.s - b.s);
+    const rs = c.regions, r = regionMove(c), z = [], a = [];
+    const zp = (s, v) => z.push({ s, v: clamp(v, ZOOM_MIN, ZOOM_MAX) });
+    const ap = (s, x, y) => a.push({ s, x, y });
+    rs.forEach((g, i) => {
+      const prev = rs[i - 1], next = rs[i + 1];
+      const direct = prev && g.s - prev.e < 3 * r;           // too close to zoom out and in again: travel straight across
+      if (!prev) { const t0 = Math.max(c.in, g.s - r); zp(t0, 1); ap(t0, g.x, g.y); }
+      else if (!direct) { zp(g.s - r, 1); ap(g.s - r, g.x, g.y); }
+      zp(g.s, g.zoom); ap(g.s, g.x, g.y);
+      zp(g.e, g.zoom); ap(g.e, g.x, g.y);
+      if (!next) { const t1 = Math.min(c.out, g.e + r); if (t1 > g.e) { zp(t1, 1); ap(t1, g.x, g.y); } }
+      else if (next.s - g.e >= 3 * r) { zp(g.e + r, 1); ap(g.e + r, g.x, g.y); ap(g.e + r + REGION_GAP, next.x, next.y); }
+    });
+    const keep = (pts) => { const out = []; for (const p of sortPts(pts)) { const q = out[out.length - 1]; if (q && p.s - q.s < 1e-4) out[out.length - 1] = p; else out.push(p); } return out; };
+    c.auto.zoom = keep(z);
+    c.auto.aim = keep(a);
+  }
+  /// Turn dots drawn on the picture into zoom regions: one per dot, evenly spread, each a short stay (not the whole slot) the user can then trim.
+  function regionsFromDots(c, dots, zoom) {
+    if (!dots.length) return false;
+    const z = clamp(zoom, ZOOM_MIN, ZOOM_MAX), span = c.out - c.in, slot = span / dots.length;
+    const len = clamp(slot * 0.6, Math.min(REGION_MIN, slot), 3);
+    c.zoom = z;
+    c.zoomEase = true;
+    if (!(c.zoomRamp > 0)) c.zoomRamp = MOVE_DEFAULT;
+    c.regions = dots.map((d, i) => { const mid = c.in + slot * (i + 0.5); return { s: clamp(mid - len / 2, c.in, c.out - len), e: clamp(mid + len / 2, c.in + len, c.out), zoom: z, x: clamp(d.x, 0, 1), y: clamp(d.y, 0, 1) }; });
+    applyRegions(c);
+    return true;
+  }
+  /// Resize / move region `i`: `patch` may hold s, e, zoom, x, y. Times stay inside the clip, apart from the neighbours and at least REGION_MIN long.
+  function setRegion(c, i, patch) {
+    const g = c.regions && c.regions[i];
+    if (!g) return false;
+    const prev = c.regions[i - 1], next = c.regions[i + 1];
+    const lo = prev ? prev.e + REGION_GAP : c.in, hi = next ? next.s - REGION_GAP : c.out;
+    let s = patch.s ?? g.s, e = patch.e ?? g.e;
+    if (patch.s != null && patch.e != null) { const len = e - s; s = clamp(s, lo, hi - len); e = s + len; }
+    else if (patch.s != null) s = clamp(s, lo, g.e - REGION_MIN);
+    else if (patch.e != null) e = clamp(e, g.s + REGION_MIN, hi);
+    Object.assign(g, { s, e });
+    if (patch.zoom != null) g.zoom = clamp(patch.zoom, ZOOM_MIN, ZOOM_MAX);
+    if (patch.x != null) g.x = clamp(patch.x, 0, 1);
+    if (patch.y != null) g.y = clamp(patch.y, 0, 1);
+    applyRegions(c);
+    return true;
+  }
+  /// Add a region of `len` seconds starting at media time `s` where the line has room; returns its index or -1.
+  function addRegion(c, s, len = 2) {
+    c.regions ??= [];
+    const at = clamp(s, c.in, c.out - REGION_MIN), cur = aimAt(c, at), z = clamp(c.zoom > 1 ? c.zoom : 2, ZOOM_MIN, ZOOM_MAX);
+    const clash = c.regions.find((g) => at < g.e + REGION_GAP && at + REGION_MIN > g.s - REGION_GAP);
+    if (clash) return -1;
+    const next = c.regions.filter((g) => g.s > at).sort((x, y) => x.s - y.s)[0];
+    const end = Math.min(at + len, next ? next.s - REGION_GAP : c.out);
+    if (end - at < REGION_MIN - 1e-6) return -1;
+    const g = { s: at, e: end, zoom: z, x: cur.x, y: cur.y };
+    c.regions.push(g);
+    applyRegions(c);
+    if (!c.zoomRamp) c.zoomRamp = MOVE_DEFAULT;
+    return c.regions.indexOf(g);
+  }
+  function removeRegion(c, i) {
+    if (!c.regions || !c.regions[i]) return false;
+    c.regions.splice(i, 1);
+    applyRegions(c);
+    if (!c.regions.length) c.regions = undefined;
+    return true;
+  }
+  /// Cut regions to [from, to] for a split / trim: those outside go, a half-inside one is shortened.
+  function trimRegions(c, from, to) {
+    if (!hasRegions(c)) return;
+    c.regions = c.regions.filter((g) => g.e > from + 1e-6 && g.s < to - 1e-6).map((g) => ({ ...g, s: Math.max(g.s, from), e: Math.min(g.e, to) })).filter((g) => g.e - g.s >= 0.05);
+    if (!c.regions.length) c.regions = undefined;
+    applyRegions(c);
+  }
+  /// Switch regions off, keeping the zoom as a plain one (the lines are cleared).
+  function clearRegions(c) { c.regions = undefined; if (c.auto) { c.auto.zoom = []; c.auto.aim = []; } }
   const clearAim = (c) => { if (c.auto) c.auto.aim = []; };
   /// Drop one stop of the path; the first and last stay (a path needs a start and an end). Returns whether it was removed.
   function removeAim(c, i) {
@@ -199,6 +316,7 @@
   function trimAuto(c, from, to) {
     const a = c.auto;
     if (!a) return;
+    if (hasRegions(c)) { trimRegions(c, from, to); return; }
     const cut = (k, val) => {
       const pts = autoPts(c, k);
       if (!pts) return;
@@ -206,7 +324,7 @@
       a[k] = [{ s: from, ...lo }, ...inner, { s: to, ...hi }];
     };
     cut("speed", (s) => ({ v: ramp(autoPts(c, "speed"), s) }));
-    cut("zoom", (s) => ({ v: ramp(autoPts(c, "zoom"), s) }));
+    cut("zoom", (s) => ({ v: ramp(autoPts(c, "zoom"), s, c) }));
     cut("aim", (s) => aimAt(c, s));
   }
 
@@ -218,7 +336,7 @@
     const d = t - c.start;
     if (d <= MIN_SPLIT || clipLen(c) - d <= MIN_SPLIT) return null;
     const s = toSource(c, t);
-    const right = { ...c, id: newId, in: s, start: t, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, auto: cloneAuto(c.auto) };
+    const right = { ...c, id: newId, in: s, start: t, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, auto: cloneAuto(c.auto), regions: cloneRegions(c.regions) };
     if (c.name) right.name = c.name.replace(/ \(\d+\)$/, "") + " (2)";
     // The start animation stays on the left half, the end animation moves to the right half.
     if (c.an) { right.an = { ...c.an, in: "none" }; c.an = { ...c.an, out: "none" }; }
@@ -287,13 +405,17 @@
   /// A clip cut into pieces of steady speed and zoom for the export: [{ start, end, speed, zoom }] in media seconds.
   function autoPieces(c) {
     const cuts = new Set([c.in, c.out]);
-    for (const k of ["speed", "zoom", "aim"]) for (const p of autoPts(c, k) || []) if (p.s > c.in && p.s < c.out) cuts.add(p.s);
+    const r = hasRegions(c) ? 0 : rampOf(c), fine = r > 0 || hasRegions(c);
+    for (const k of ["speed", "zoom", "aim"]) for (const p of autoPts(c, k) || []) {
+      if (p.s > c.in && p.s < c.out) cuts.add(p.s);
+      if (r > 0 && k !== "speed" && p.s - r > c.in && p.s - r < c.out) cuts.add(p.s - r);   // where a quick move starts
+    }
     const edges = [...cuts].sort((a, b) => a - b), out = [];
     for (let i = 1; i < edges.length; i++) {
       const a = edges[i - 1], b = edges[i];
-      const moving = (k) => { const p = autoPts(c, k); return !!p && Math.abs(ramp(p, a) - ramp(p, b)) > 1e-6; };
+      const moving = (k) => { const p = autoPts(c, k); return !!p && Math.abs(ramp(p, a, k === "zoom" ? c : undefined) - ramp(p, b, k === "zoom" ? c : undefined)) > 1e-6; };
       const aimMoves = hasAuto(c, "aim") && (zoomAt(c, a) > 1 || zoomAt(c, b) > 1) && !aimAtIs(c, a, aimAt(c, b));
-      const n = moving("speed") || moving("zoom") || aimMoves ? clamp(Math.ceil((b - a) / 0.5), 2, 12) : 1;
+      const n = moving("speed") || moving("zoom") || aimMoves ? clamp(Math.ceil((b - a) / (fine ? 0.1 : 0.5)), 2, 12) : 1;
       for (let j = 0; j < n; j++) {
         const s0 = a + ((b - a) * j) / n, s1 = a + ((b - a) * (j + 1)) / n, mid = (s0 + s1) / 2;
         out.push({ start: s0, end: s1, speed: speedAt(c, mid), zoom: zoomAt(c, mid), ...aimXY(c, mid) });
@@ -346,6 +468,6 @@
     return { ok: true, start: Math.min(...recs.map((c) => c.in)), end: Math.max(...recs.map((c) => c.out)), sections, extras };
   }
 
-  const api = { trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, split, trimLeft, trimRight, setSpeed, gaps };
+  const api = { hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

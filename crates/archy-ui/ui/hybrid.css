@@ -716,6 +716,19 @@ html:root[data-theme="dark"][data-oled="1"] {
 .ed-auto-pt { fill: #fff; stroke: var(--accent, #4D8DFF); stroke-width: 2; cursor: grab; }
 .ed-auto-pt:hover { fill: var(--accent, #4D8DFF); }
 .ed-auto-note { position: absolute; right: 8px; bottom: 3px; font-size: 10px; color: var(--mu); pointer-events: none; background: rgba(0,0,0,.35); padding: 1px 6px; }
+/* Zoom regions: blocks you drag and trim like clips */
+.ed-reg-lane { position: relative; height: 96px; touch-action: none; }
+.ed-reg-lane .ed-auto-svg { position: absolute; inset: 0; cursor: default; pointer-events: none; }
+.ed-reg { position: absolute; top: 22px; height: 52px; box-sizing: border-box; background: color-mix(in srgb, var(--accent, #4D8DFF) 38%, #10151f); border: 1px solid var(--accent, #4D8DFF); color: #fff; font-size: 11px; cursor: grab; display: flex; flex-direction: column; justify-content: center; padding: 0 10px; overflow: hidden; user-select: none; }
+.ed-reg:hover { background: color-mix(in srgb, var(--accent, #4D8DFF) 52%, #10151f); }
+.ed-reg.on { outline: 2px solid #fff; outline-offset: -2px; }
+.ed-reg:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.ed-reg b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ed-reg small { color: rgba(255, 255, 255, .72); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ed-reg i { position: absolute; top: 0; bottom: 0; width: 9px; background: rgba(255, 255, 255, .22); cursor: ew-resize; }
+.ed-reg i:hover { background: rgba(255, 255, 255, .5); }
+.ed-reg i.l { left: 0; } .ed-reg i.r { right: 0; }
+.ed-reg-empty { position: absolute; left: 10px; top: 30px; font-size: 11px; color: var(--mu); pointer-events: none; }
 .ed-tlin .ed-auto .ed-lane-track.ed-auto-track { height: 96px; }
 .ed-tlin .ed-auto .ed-lane-name { align-self: stretch; padding-top: 6px; align-items: flex-start; }
 

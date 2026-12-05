@@ -2359,7 +2359,7 @@ function duplicateItems() {
 }
 
 // ---------- undo / redo, split, join, stick ----------
-const copyClip = (c) => ({ ...c, tr: c.tr ? { ...c.tr } : null, auto: Clips.cloneAuto(c.auto) });
+const copyClip = (c) => ({ ...c, tr: c.tr ? { ...c.tr } : null, auto: Clips.cloneAuto(c.auto), regions: Clips.cloneRegions(c.regions) });
 const state = () => ({ items: ed.items.map((i) => ({ ...i })), clips: ed.clips.map(copyClip), snapOff: ed.snapOff, nextClipId: ed.nextClipId });
 
 /// Call just before a change: remembers how things were.
@@ -2497,7 +2497,7 @@ function aimRow(c, shown = "aim") {
   const yOf = (v) => AUTO_PAD + (1 - clamp(v, 0, 1)) * (AUTO_H - 2 * AUTO_PAD);
   const vOf = (y) => Math.round(clamp(1 - (y - AUTO_PAD) / (AUTO_H - 2 * AUTO_PAD), 0, 1) * 100) / 100;
   const draw = () => {
-    const pts = c.auto?.aim || [], N = 96, x0 = at(c.in), x1 = at(c.out);
+    const pts = c.auto?.aim || [], x0 = at(c.in), x1 = at(c.out);
     const kids = [svgNode("rect", { class: "ed-auto-clip", x: x0, y: 0, width: Math.max(1, x1 - x0), height: AUTO_H })];
     for (const t of [0, 0.5, 1]) {
       kids.push(svgNode("line", { class: "ed-auto-grid", x1: x0, x2: x1, y1: yOf(t), y2: yOf(t) }));
@@ -2506,7 +2506,7 @@ function aimRow(c, shown = "aim") {
     }
     for (const ax of ["x", "y"]) {
       const line = [];
-      for (let i = 0; i <= N; i++) { const s = c.in + ((c.out - c.in) * i) / N; line.push(`${at(s).toFixed(1)},${yOf(Clips.aimAt(c, s)[ax]).toFixed(1)}`); }
+      for (const s of Clips.chartTimes(c, "aim")) line.push(`${at(s).toFixed(1)},${yOf(Clips.aimAt(c, s)[ax]).toFixed(1)}`);
       kids.push(svgNode("polyline", { class: `ed-auto-line ${ax}` + (pts.length ? "" : " plain"), points: line.join(" ") }));
     }
     pts.forEach((p, i) => {
@@ -2567,17 +2567,78 @@ function chartDotAt(e) {
   return dot ? dot.getAttribute("data-i") : null;
 }
 
+/// The Zoom row of a clip that has zoom regions: one block per stay, like clips. Drag a block to move it, drag its ends to make the stay
+/// shorter or longer (the zoom moves in just before it and out just after). The faint line behind shows the zoom that results.
+function regionsRow(c) {
+  const lane = el("div", { class: "ed-reg-lane", style: `width:${Math.max(1, Math.round(axisLen() * ed.pps))}px` });
+  const at = (s) => Clips.toTimeline(c, s) * ed.pps;
+  const svg = svgNode("svg", { class: "ed-auto-svg", width: Math.max(1, Math.round(axisLen() * ed.pps)), height: AUTO_H });
+  const blocks = c.regions.map((g, i) => {
+    const b = el("div", { class: "ed-reg", tabindex: "0", "data-i": String(i), title: "Drag to move · drag the ends to make it shorter or longer · double-click to remove" },
+      el("i", { class: "l", "data-edge": "l" }), el("b"), el("small"), el("i", { class: "r", "data-edge": "r" }));
+    return b;
+  });
+  const layout = () => {
+    const x0 = at(c.in), x1 = at(c.out), kids = [svgNode("rect", { class: "ed-auto-clip", x: x0, y: 0, width: Math.max(1, x1 - x0), height: AUTO_H })];
+    const line = [];
+    for (const s of Clips.chartTimes(c, "zoom")) line.push(`${at(s).toFixed(1)},${autoY("zoom", Clips.zoomAt(c, s)).toFixed(1)}`);
+    kids.push(svgNode("polyline", { class: "ed-auto-line", points: line.join(" ") }));
+    svg.replaceChildren(...kids);
+    blocks.forEach((b, i) => {
+      const g = c.regions[i], l = at(g.s), w = Math.max(10, at(g.e) - l);
+      b.style.left = `${l}px`; b.style.width = `${w}px`;
+      b.classList.toggle("on", i === Math.min(ed.regSel ?? 0, c.regions.length - 1));
+      b.querySelector("b").textContent = `Zoom ${Math.round(g.zoom * 100)}%`;
+      b.querySelector("small").textContent = `${fmt(g.s - c.in)} · stays ${(g.e - g.s).toFixed(1)}s`;
+    });
+  };
+  lane.append(svg, ...blocks);
+  const place = (e, base) => Clips.toSource(base, (e.clientX - lane.getBoundingClientRect().left) / ed.pps);
+  lane.addEventListener("pointerdown", (e) => {
+    const blk = e.target.closest?.(".ed-reg");
+    if (e.button !== 0 || !blk) return;
+    e.preventDefault(); e.stopPropagation();
+    const i = Number(blk.getAttribute("data-i")), edge = e.target.getAttribute?.("data-edge");
+    if (dotDoubleTap(`${c.id}:reg:${i}`)) return dropRegion(i);
+    snap();
+    const base = { ...c, auto: Clips.cloneAuto(c.auto) }, from = place(e, base), g = c.regions[i], orig = { s: g.s, e: g.e };
+    ed.regSel = i;
+    lane.setPointerCapture(e.pointerId);
+    let moved = false;
+    const move = (ev) => {
+      const dt = place(ev, base) - from;
+      if (!moved && Math.abs(dt) * ed.pps < 3) return;
+      moved = true;
+      Clips.setRegion(c, i, edge === "l" ? { s: orig.s + dt } : edge === "r" ? { e: orig.e + dt } : { s: orig.s + dt, e: orig.e + dt });
+      ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = "";
+      layout();
+    };
+    const up = () => {
+      lane.removeEventListener("pointermove", move); lane.removeEventListener("pointerup", up);
+      if (!moved) ed.undo.pop();                                 // a plain click only selects: no undo step
+      ed.aimSig = ""; clipsChanged();
+    };
+    lane.addEventListener("pointermove", move); lane.addEventListener("pointerup", up);
+  });
+  const dropRegion = (i) => { snap(); Clips.removeRegion(c, i); ed.regSel = 0; ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; clipsChanged(); };
+  layout();
+  const track = el("div", { class: "ed-lane-track ed-auto-track" }, lane,
+    el("div", { class: "ed-auto-note", text: "Drag a block to move it · drag its ends to shorten or lengthen the zoom · double-click to remove" }));
+  return el("div", { class: "ed-tl ed-auto" }, autoHead("zoom"), track);
+}
+
 /// The chart row for one clip: a line you click to add points to, drag to change, double-click to remove.
 function autoRow(c, forced) {
   const key = forced || (ed.autoKey === "speed" ? "speed" : "zoom"), shown = key;
+  if (key === "zoom" && Clips.hasRegions(c)) return regionsRow(c);
   if (key === "aim") return aimRow(c, shown);
   const ticks = key === "speed" ? [0.25, 0.5, 1, 2, 4] : [1, 2, 3, 4];
   const svg = svgNode("svg", { class: "ed-auto-svg", width: Math.max(1, Math.round(axisLen() * ed.pps)), height: AUTO_H });
   const at = (s) => Clips.toTimeline(c, s) * ed.pps;
   const valueAt = (s) => (key === "speed" ? Clips.speedAt(c, s) : Clips.zoomAt(c, s));
   const draw = () => {
-    const pts = c.auto?.[key] || [], line = [], N = 96;
-    for (let i = 0; i <= N; i++) { const s = c.in + ((c.out - c.in) * i) / N; line.push(`${at(s).toFixed(1)},${autoY(key, valueAt(s)).toFixed(1)}`); }
+    const pts = c.auto?.[key] || [], line = [];
+    for (const s of Clips.chartTimes(c, key)) line.push(`${at(s).toFixed(1)},${autoY(key, valueAt(s)).toFixed(1)}`);
     const x0 = at(c.in), x1 = at(c.out);
     const kids = [svgNode("rect", { class: "ed-auto-clip", x: x0, y: 0, width: Math.max(1, x1 - x0), height: AUTO_H })];
     for (const t of ticks) {
@@ -2699,7 +2760,7 @@ function renderLanes() {
   if (chartClip && chartClip.media.isRec) {
     // Two charts: Zoom (with the aim X·Y lines of a moving zoom right under it) and Speed.
     if (ed.autoKey === "speed") rows.push(autoRow(chartClip, "speed"));
-    else rows.push(autoRow(chartClip, "zoom"), ...(chartClip.auto?.aim?.length ? [autoRow(chartClip, "aim")] : []));
+    else rows.push(autoRow(chartClip, "zoom"), ...(!Clips.hasRegions(chartClip) && chartClip.auto?.aim?.length ? [autoRow(chartClip, "aim")] : []));
   }
   for (let n = 0; n < ed.lanes.audio; n++) lane("audio", n);
   // One playhead line across all the tracks.
@@ -3385,9 +3446,9 @@ function confirmDraw(c) {
   const a = ed.aiming;
   if (!a?.pts.length) { toast("Click the picture to place at least one dot first"); return; }
   snap();
-  Clips.pathFromDots(c, a.pts, a.zoom);
-  if (a.pts.length > 1) ed.autoKey = "zoom";
-  ed.stopSel = 0; ed.aiming = null; ed.aimSig = ""; ed.dirty = true; ed.lastT = -1; ed.fxKey = "";
+  Clips.regionsFromDots(c, a.pts, a.zoom);
+  ed.autoKey = "zoom";
+  ed.regSel = 0; ed.stopSel = 0; ed.aiming = null; ed.aimSig = ""; ed.dirty = true; ed.lastT = -1; ed.fxKey = "";
   syncAimOver(); renderProps(); renderLanes(); renderSections();
 }
 /// The panel while dots are being drawn: zoom amount, dot count, undo last dot, Confirm zoom regions.
@@ -3412,6 +3473,8 @@ function cancelAim() { if (!ed.aiming && !ed.aimAsk) return; ed.aiming = null; e
 
 /// The layer on the preview: while picking, a dimmed click-catcher; otherwise (crosshair switched on) a look-only crosshair
 /// that follows the zoom target at the playhead, with the path drawn when the zoom moves around.
+/// The spots of a moving zoom: its regions, or (older clips) the stops of the aim path.
+const aimStops = (c) => (Clips.hasRegions(c) ? c.regions.map((g) => ({ s: g.s, x: g.x, y: g.y })) : c.auto?.aim || []);
 function syncAimOver() {
   const over = ed.dom.aimOver, a = ed.aiming;
   const sel = ed.clipTab === "video" ? selectedClip() : null;
@@ -3419,14 +3482,14 @@ function syncAimOver() {
   const picking = ed.aiming, c = picking ? sel : ed.showAim ? sel : null;
   const at = c ? Clips.aimAt(c, Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)))) : null;
   const zk = c && !picking ? Clips.zoomAt(c, Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)))) : 1;
-  const sig = c ? [c.id, !!picking, picking?.mode, picking?.idx, JSON.stringify(picking?.pts), JSON.stringify(c.auto?.aim), c.aim?.x, c.aim?.y, at.x.toFixed(3), at.y.toFixed(3), zk.toFixed(3), (c.auto?.aim || []).filter((p) => p.s <= Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)))).length].join("|") : "";
+  const sig = c ? [c.id, !!picking, picking?.mode, picking?.idx, JSON.stringify(picking?.pts), JSON.stringify(aimStops(c)), c.aim?.x, c.aim?.y, at.x.toFixed(3), at.y.toFixed(3), zk.toFixed(3), aimStops(c).filter((p) => p.s <= Clips.toSource(c, Math.min(Math.max(ed.t, c.start), Clips.clipEnd(c)))).length].join("|") : "";
   if (c && sig === ed.aimSig) return;   // hidden (no clip / switched off) must always be applied
   ed.aimSig = sig;
   over.hidden = !c;
   over.classList.toggle("view", !!c && !picking);
   over.replaceChildren();
   if (!c) return;
-  const path = picking?.mode === "draw" ? picking.pts.map((p, i) => ({ s: i, ...p })) : c.auto?.aim || [];
+  const path = picking?.mode === "draw" ? picking.pts.map((p, i) => ({ s: i, ...p })) : aimStops(c);
   // While picking the picture is shown whole, so a spot sits where it is on the picture. In the zoomed view a spot sits where the zoom puts it.
   const scr = (p) => (picking || zk === 1 ? p : { x: 0.5 + zk * (p.x - 0.5) + (1 - zk) * (at.x - 0.5), y: 0.5 + zk * (p.y - 0.5) + (1 - zk) * (at.y - 0.5) });
   const pos = (p) => { const q = scr(p); return `left:${(q.x * 100).toFixed(1)}%;top:${(q.y * 100).toFixed(1)}%`; };
@@ -3449,7 +3512,7 @@ function syncAimOver() {
     go.addEventListener("click", (e) => { e.stopPropagation(); confirmDraw(c); });
     over.append(el("div", { class: "msg" }, el("b", { text: n ? `Click for dot ${n + 1}, or confirm` : "Click the picture to place the start" }), el("small", { text: "First dot = start · Esc to cancel" }), go));
   } else if (picking) {
-    const what = picking.mode === "add" ? "to add a stop at the playhead" : picking.mode === "pt" ? `for ${picking.idx === 0 ? "the start" : picking.idx === path.length - 1 ? "the end" : `stop ${picking.idx}`}` : "to aim the zoom";
+    const what = picking.mode === "add" ? "to add a stop at the playhead" : picking.mode === "pt" ? Clips.hasRegions(c) ? `for zoom region ${picking.idx + 1}` : `for ${picking.idx === 0 ? "the start" : picking.idx === path.length - 1 ? "the end" : `stop ${picking.idx}`}` : "to aim the zoom";
     over.append(el("div", { class: "msg" }, el("b", { text: `Click the picture ${what}` }), el("small", { text: "Showing the whole picture · Esc to cancel" })));
   }
 }
@@ -3463,11 +3526,12 @@ function aimOverClick(ev) {
   snap();
   if (a.mode === "spot") Clips.setAim(c, x, y, c.in, false);
   else if (a.mode === "add") Clips.setAim(c, x, y, Clips.toSource(c, ed.t), true);
+  else if (Clips.hasRegions(c) && c.regions[a.idx]) Clips.setRegion(c, a.idx, { x, y });
   else if (c.auto?.aim?.[a.idx]) Clips.moveAimPoint(c, a.idx, { x, y });
   ed.dirty = true; ed.lastT = -1; ed.fxKey = "";
   ed.aimSig = "";
   const [more, ...rest] = a.next || [];
-  if (more != null && c.auto?.aim?.[more]) { ed.aiming = { id: c.id, mode: "pt", idx: more, next: rest }; syncAimOver(); renderProps(); renderLanes(); return; }
+  if (more != null && aimStops(c)[more]) { ed.aiming = { id: c.id, mode: "pt", idx: more, next: rest }; syncAimOver(); renderProps(); renderLanes(); return; }
   ed.aiming = null; ed.dirty = true;
   syncAimOver(); renderProps(); renderLanes();
 }
@@ -3485,6 +3549,24 @@ function addStopHere(c, redo) {
   redo();
 }
 
+const MOVE_PICKS = [["Snappy", 0.2], ["Quick", 0.5], ["Smooth", 1], ["Slow", 2], ["Whole gap", 0]];
+const REGION_PICKS = MOVE_PICKS.filter(([, v]) => v > 0);
+/// How fast the zoom moves between stops: seconds per move, independent of how far apart the stops sit. Applies to the zoom amount and the aim.
+function zoomMoveSpeed(c, redo) {
+  const secs = Clips.rampOf(c), now = () => (Clips.rampOf(c) > 0 ? `${Clips.rampOf(c).toFixed(2)}s` : "whole gap");
+  const out = el("span", { class: "ed-vol", text: now() });
+  let snapped = false;
+  const apply = (v, ease) => { if (!snapped) { snap(); snapped = true; } Clips.setZoomMove(c, v, ease); if (Clips.hasRegions(c)) Clips.applyRegions(c); ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; };
+  const range = el("input", { type: "range", min: String(Clips.RAMP_MIN * 100), max: String(Clips.RAMP_MAX * 100), step: "5", value: String(Math.round((secs || Clips.RAMP_MAX) * 100)), "aria-label": "How long each zoom move takes" });
+  range.addEventListener("input", () => { apply(Number(range.value) / 100); out.textContent = now(); });
+  range.addEventListener("change", () => { snapped = false; redo(); });
+  const chips = (Clips.hasRegions(c) ? REGION_PICKS : MOVE_PICKS).map(([label, v]) => el("button", { class: "chip" + (Math.abs((secs || (Clips.hasRegions(c) ? 0.5 : 0)) - v) < 0.01 ? " on" : ""), text: label, title: v ? `Each zoom move takes ${v} s` : "Each move takes all the time between two stops (slowest)", onclick: () => { snapped = false; apply(v); snapped = false; redo(); } }));
+  return el("div", { class: "ed-aimwrap" },
+    el("div", { class: "ed-stopzoom" }, el("span", { text: Clips.hasRegions(c) ? "Move in/out" : "Zoom speed" }), range, out, el("div", { class: "chips ed-chips" }, chips)),
+    checkBox("Ease in and out (starts and stops gently)", !!c.zoomEase, (v) => { snap(); Clips.setZoomMove(c, null, v); if (Clips.hasRegions(c)) Clips.applyRegions(c); ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; redo(); }),
+    el("p", { class: "ed-note", text: Clips.hasRegions(c) ? "How long the zoom takes to move in before a region and out after it. Shorter = snappier. How long it stays is set by the block on the timeline." : "How long each zoom takes to get to the next stop, however far apart they are. A stop is where the zoom has arrived, so the move happens just before it and then holds. Shorter = snappier; Whole gap = slow glide the entire way." }));
+}
+
 /// How close the picture is at one stop: a slider and quick sizes, saved as a point on the Zoom line.
 function stopZoom(c, p, redo, i) {
   const now = () => Clips.zoomAt(c, p.s);
@@ -3498,7 +3580,58 @@ function stopZoom(c, p, redo, i) {
   return el("div", { class: "ed-stopzoom" }, el("span", { text: `Zoom at stop ${i + 1}` }), range, out, el("div", { class: "chips ed-chips" }, chips));
 }
 
+/// The panel for zoom regions: the list, the selected region's zoom and length, add / redraw / clear.
+function regionsPanel(c) {
+  const rs = c.regions, sel = Math.min(ed.regSel ?? 0, rs.length - 1), g = rs[sel];
+  const pct = (v) => `${Math.round(v * 100)}%`;
+  const redo = () => { ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; renderProps(); renderLanes(); };
+  const live = () => { ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; renderLanes(); };
+  const eye = el("button", { class: "btn ed-aimbtn", "aria-pressed": String(ed.showAim), title: "Show or hide the crosshair on the preview", onclick: () => { ed.showAim = !ed.showAim; ed.aimSig = ""; syncAimOver(); renderProps(); } },
+    edIcon(ed.showAim ? "eye" : "eyeoff"), ed.showAim ? "Crosshair shown" : "Crosshair hidden");
+  const list = el("div", { class: "ed-aimlist" }, rs.map((r, i) => {
+    const pick = () => { ed.regSel = i; seek(Clips.toTimeline(c, r.s)); renderProps(); renderLanes(); };
+    return el("div", { class: "ed-aimrow" + (i === sel ? " on" : ""), title: "Select this region", onclick: (ev) => { if (!ev.target.closest("button")) pick(); } },
+      el("button", { class: "ed-aimname", title: "Jump to this region", text: `${i + 1} · Zoom ${pct(r.zoom)}`, onclick: pick }),
+      el("small", { text: `${fmt(r.s - c.in)} · stays ${(r.e - r.s).toFixed(1)}s · X ${pct(r.x)} · Y ${pct(r.y)}` }),
+      el("button", { class: "btn", text: "Pick", title: "Pick this region's spot on the preview", onclick: () => { ed.regSel = i; startAim(c, "pt", i); } }),
+      el("button", { class: "btn danger", text: "×", title: "Remove this region", "aria-label": `Remove region ${i + 1}`, onclick: () => { snap(); Clips.removeRegion(c, i); ed.regSel = 0; redo(); } }));
+  }));
+  // How long the selected region stays, and how much it zooms.
+  const room = (rs[sel + 1] ? rs[sel + 1].s - 0.02 : c.out) - g.s;
+  let snapped = false;
+  const edit = (patch) => { if (!snapped) { snap(); snapped = true; } Clips.setRegion(c, sel, patch); live(); };
+  const done = () => { snapped = false; redo(); };
+  const stayOut = el("span", { class: "ed-vol", text: `${(g.e - g.s).toFixed(1)}s` });
+  const stay = el("input", { type: "range", min: String(Clips.REGION_MIN * 10), max: String(Math.max(Clips.REGION_MIN * 10 + 1, Math.floor(room * 10))), step: "1", value: String(Math.round((g.e - g.s) * 10)), "aria-label": "How long this zoom stays" });
+  stay.addEventListener("input", () => { edit({ e: g.s + Number(stay.value) / 10 }); stayOut.textContent = `${(g.e - g.s).toFixed(1)}s`; });
+  stay.addEventListener("change", done);
+  const zOut = el("span", { class: "ed-vol", text: pct(g.zoom) });
+  const zr = el("input", { type: "range", min: "100", max: String(Clips.ZOOM_MAX * 100), step: "5", value: String(Math.round(g.zoom * 100)), "aria-label": "Zoom of this region" });
+  zr.addEventListener("input", () => { edit({ zoom: Number(zr.value) / 100 }); zOut.textContent = pct(g.zoom); });
+  zr.addEventListener("change", done);
+  const zChips = [150, 200, 300].map((v) => el("button", { class: "chip", text: `${v}%`, onclick: () => { snapped = false; edit({ zoom: v / 100 }); done(); } }));
+  return el("div", { class: "ed-aimwrap" },
+    el("p", { class: "ed-note" }, el("b", { text: "Zoom regions" })),
+    el("p", { class: "ed-note", text: "Each block on the Zoom row is how long the zoom stays. Drag a block to move it, drag its ends to make it shorter or longer, like a clip. The zoom moves in just before it and out just after." }),
+    el("div", { class: "ed-row" }, eye),
+    list,
+    el("div", { class: "ed-stopzoom" }, el("span", { text: `Region ${sel + 1} stays` }), stay, stayOut),
+    el("div", { class: "ed-stopzoom" }, el("span", { text: `Region ${sel + 1} zoom` }), zr, zOut, el("div", { class: "chips ed-chips" }, zChips)),
+    zoomMoveSpeed(c, redo),
+    el("div", { class: "ed-row" },
+      el("button", { class: "btn", text: "+ Add region at playhead", title: "A new 2 s region where the playhead is, if there is room", onclick: () => {
+        if (ed.t < c.start || ed.t > Clips.clipEnd(c)) { toast("Move the playhead onto this clip first"); return; }
+        snap();
+        const i = Clips.addRegion(c, Clips.toSource(c, ed.t), 2);
+        if (i < 0) { ed.undo.pop(); toast("No room here. Move the playhead to a gap between regions"); return; }
+        ed.regSel = i; redo();
+      } }),
+      el("button", { class: "btn", text: "Redraw zoom regions", title: "Pick the zoom amount and click new dots in order, replacing these regions", onclick: () => startDraw(c) }),
+      el("button", { class: "btn danger", text: "Remove all", title: "Back to no zoom regions", onclick: () => { snap(); Clips.clearRegions(c); ed.regSel = 0; redo(); } })));
+}
+
 function zoomTargetPanel(c) {
+  if (ed.aiming?.mode !== "draw" && Clips.hasRegions(c)) return regionsPanel(c);
   const path = c.auto?.aim || [];
   const moving = path.length > 0;
   const base = Clips.aimAt(c, c.in);
@@ -3545,10 +3678,12 @@ function zoomTargetPanel(c) {
         return row;
       })),
       stopZoom(c, path[Math.min(ed.stopSel ?? 0, path.length - 1)], redo, Math.min(ed.stopSel ?? 0, path.length - 1)),
+      zoomMoveSpeed(c, redo),
       el("div", { class: "ed-row" },
         el("button", { class: "btn", text: "+ Add stop at playhead", title: "Adds a stop here as many times as you like, then Pick its spot or drag it on the chart", onclick: () => addStopHere(c, redo) }),
         el("button", { class: "btn", text: "Redraw zoom regions", title: "Pick the zoom amount and click new dots in order, replacing these stops", onclick: () => startDraw(c) })));
   }
+  if (!moving && Clips.hasAuto(c, "zoom")) kids.push(zoomMoveSpeed(c, redo));
   return el("div", { class: "ed-aimwrap" }, ...kids);
 }
 
@@ -3560,8 +3695,8 @@ function clipPanel(s) {
   })));
   const kids = [el("p", { class: "ed-note", text: `${s.name || "Clip"} · ${fmt(s.in)} – ${fmt(s.out)} · plays ${fmt(Clips.clipLen(s))}` })];
   if (ed.clipTab === "video") {
-    kids.push(chipGroup("Zoom", ZOOMS, s.zoom, (v) => { snap(); edit({ zoom: v }, true); }),
-      numSlider("Zoom", s.zoom * 100, 100, 300, 5, (v) => `${Math.round(v)}%`, (v) => { s.zoom = v / 100; ed.lastT = -1; ed.fxKey = ""; renderSections(); }),
+    kids.push(chipGroup("Zoom", ZOOMS, s.zoom, (v) => { snap(); if (Clips.hasRegions(s)) { s.regions.forEach((g) => { g.zoom = v; }); Clips.applyRegions(s); } edit({ zoom: v }, true); }),
+      numSlider("Zoom", s.zoom * 100, 100, 300, 5, (v) => `${Math.round(v)}%`, (v) => { s.zoom = v / 100; if (Clips.hasRegions(s)) { s.regions.forEach((g) => { g.zoom = s.zoom; }); Clips.applyRegions(s); } ed.lastT = -1; ed.fxKey = ""; renderSections(); }),
       zoomTargetPanel(s),
       chipGroup("Picture", [["fit", "Fit"], ["fill", "Fill"]], s.fit || "fit", (v) => { snap(); edit({ fit: v }, true); }),
       el("p", { class: "ed-note", text: "Fit keeps the whole picture; Fill crops the edges to cover the frame." }),

@@ -258,3 +258,89 @@ console.log("stop zoom ok");
   assert.strictEqual(C.zoomAt(c, 3), 4, "zoom clamped");
 }
 console.log("dots path ok");
+
+// zoom speed: a move takes `zoomRamp` seconds however far apart the stops are
+{
+  const mk = () => ({ in: 0, out: 60, zoom: 1, speed: 1, auto: { zoom: [{ s: 0, v: 1 }, { s: 30, v: 3 }, { s: 60, v: 3 }], speed: [], aim: [{ s: 0, x: 0.1, y: 0.1 }, { s: 30, x: 0.9, y: 0.9 }, { s: 60, x: 0.9, y: 0.9 }] } });
+  const slow = mk();
+  assert.ok(Math.abs(C.zoomAt(slow, 15) - 2) < 1e-9, "no speed set: straight across the whole gap");
+  const c = mk();
+  C.setZoomMove(c, 0.5, false);
+  assert.strictEqual(C.zoomAt(c, 20), 1, "holds before the move starts");
+  assert.ok(Math.abs(C.zoomAt(c, 29.75) - 2) < 1e-9, "halfway through the 0.5s move");
+  assert.strictEqual(C.zoomAt(c, 30), 3, "arrives exactly on the stop");
+  assert.strictEqual(C.zoomAt(c, 45), 3, "holds after");
+  assert.deepStrictEqual(C.aimAt(c, 10), { x: 0.1, y: 0.1 }, "aim holds too");
+  assert.ok(Math.abs(C.aimAt(c, 29.75).x - 0.5) < 1e-9, "aim moves in the same window");
+  C.setZoomMove(c, 0.5, true);
+  assert.ok(C.zoomAt(c, 29.6) < 1 + 2 * 0.2, "ease starts gently (smoothstep at 20% is 0.104)");
+  assert.ok(Math.abs(C.zoomAt(c, 29.75) - 2) < 1e-9, "ease keeps the midpoint");
+  C.setZoomMove(c, 99, null);
+  assert.strictEqual(c.zoomRamp, C.RAMP_MAX, "clamped to the longest move");
+  C.setZoomMove(c, 0, null);
+  assert.ok(Math.abs(C.zoomAt(c, 15) - 1.75) < 0.3 && C.zoomAt(c, 15) > 1.3, "0 = whole gap again (eased)");
+  const q = mk(); C.setZoomMove(q, 0.4, false);
+  const cuts = C.autoPieces(q).map((p) => +p.start.toFixed(2));
+  assert.ok(cuts.includes(29.6), "export has a piece boundary where the quick move starts");
+  const steps = C.autoPieces(q).filter((p) => p.start >= 29.6 && p.end <= 30.0001).length;
+  assert.ok(steps >= 4, "the quick move is cut fine enough to look smooth");
+  const times = C.chartTimes(q, "zoom");
+  assert.ok(times.includes(29.6) && times.includes(30), "chart samples the corners of a quick move");
+  const d = { in: 0, out: 60, zoom: 1, speed: 1, auto: { zoom: [], speed: [], aim: [] } };
+  C.pathFromDots(d, [{ x: 0.1, y: 0.1 }, { x: 0.9, y: 0.9 }], 2);
+  assert.ok(d.zoomRamp > 0 && d.zoomEase, "a freshly drawn path moves quickly and eased");
+  d.zoomRamp = 2; C.pathFromDots(d, [{ x: 0.1, y: 0.1 }, { x: 0.9, y: 0.9 }], 2);
+  assert.strictEqual(d.zoomRamp, 2, "redraw keeps the user's chosen speed");
+}
+console.log("zoom speed ok");
+
+// zoom regions: blocks on the timeline, each a stay at a zoom and spot that can be trimmed like a clip
+{
+  const c = { id: 1, in: 0, out: 60, start: 0, speed: 1, zoom: 1 };
+  assert.ok(C.regionsFromDots(c, [{ x: 0.2, y: 0.3 }, { x: 0.8, y: 0.7 }], 2));
+  assert.strictEqual(c.regions.length, 2);
+  const [g0, g1] = c.regions;
+  assert.ok(g0.e - g0.s >= 0.3 && g0.e - g0.s <= 3, "a fresh region is a short stay, not the whole slot");
+  assert.ok(g1.s > g0.e, "regions do not overlap");
+  // fully zoomed inside a region, back to 1x well outside
+  assert.strictEqual(C.zoomAt(c, (g0.s + g0.e) / 2), 2);
+  assert.strictEqual(C.zoomAt(c, (g0.e + g1.s) / 2), 1, "far-apart regions zoom out between");
+  assert.strictEqual(C.zoomAt(c, 0), 1);
+  const mid = (g1.s + g1.e) / 2;
+  assert.ok(Math.abs(C.aimAt(c, mid).x - 0.8) < 1e-9 && Math.abs(C.aimAt(c, mid).y - 0.7) < 1e-9);
+  // trim the right edge: the stay ends sooner, the line follows
+  const was = g0.e;
+  assert.ok(C.setRegion(c, 0, { e: g0.s + 0.5 }));
+  assert.ok(Math.abs(g0.e - (g0.s + 0.5)) < 1e-9 && g0.e < was);
+  assert.strictEqual(C.zoomAt(c, g0.s + 0.4), 2);
+  assert.ok(C.zoomAt(c, g0.e + 0.25) < 2 && C.zoomAt(c, g0.e + 0.25) > 1, "the move out takes the move time");
+  // cannot shrink below the minimum or cross a neighbour
+  C.setRegion(c, 0, { e: g0.s });
+  assert.ok(g0.e - g0.s >= C.REGION_MIN - 1e-9);
+  C.setRegion(c, 0, { e: 59 });
+  assert.ok(g0.e < g1.s);
+  // moving a whole region keeps its length
+  const len = g1.e - g1.s;
+  C.setRegion(c, 1, { s: g1.s + 1, e: g1.e + 1 });
+  assert.ok(Math.abs(g1.e - g1.s - len) < 1e-9);
+  // add at a free spot, refuse on top of another
+  assert.ok(C.addRegion(c, 5, 2) >= 0 || C.addRegion(c, 50, 2) >= 0);
+  assert.strictEqual(C.addRegion(c, (g1.s + g1.e) / 2, 2), -1);
+  // export follows: zoom 2 in the stay, steady piece there
+  const pieces = C.autoPieces(c);
+  const inStay = pieces.find((p) => p.start <= g1.s + 0.1 && p.end >= g1.s + 0.1 && p.zoom === 2);
+  assert.ok(inStay, "an exported piece sits inside the stay at full zoom");
+  // close regions travel straight, no dip to 1x
+  const d = { id: 2, in: 0, out: 20, start: 0, speed: 1, zoom: 1, zoomRamp: 0.5 };
+  d.regions = [{ s: 2, e: 4, zoom: 2, x: 0.1, y: 0.1 }, { s: 4.5, e: 6, zoom: 3, x: 0.9, y: 0.9 }];
+  C.applyRegions(d);
+  assert.ok(C.zoomAt(d, 4.25) >= 2, "close regions do not dip back to 1x");
+  // remove, split keeps both halves' regions
+  const sp = [{ id: 3, in: 0, out: 20, start: 0, speed: 1, zoom: 1, regions: [{ s: 2, e: 6, zoom: 2, x: 0.5, y: 0.5 }, { s: 12, e: 15, zoom: 2, x: 0.5, y: 0.5 }] }];
+  C.applyRegions(sp[0]);
+  const [L, R] = C.split(sp, 10, 9);
+  assert.strictEqual(L.regions.length, 1); assert.strictEqual(R.regions.length, 1);
+  assert.ok(R.regions[0].s >= 10);
+  assert.ok(C.removeRegion(R, 0)); assert.ok(!C.hasRegions(R)); assert.strictEqual(C.zoomAt(R, 13), 1);
+  console.log("zoom regions ok");
+}
