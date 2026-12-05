@@ -1671,7 +1671,52 @@ async function loadLog() {
   } catch (e) { box.textContent = "Couldn't read the log: " + e; }
 }
 
+// Parakeet model for the voice detector (the same download as the Captions page).
+const voiceModel = { installed: null, frac: null };
+
+async function loadVoiceModel() {
+  try { voiceModel.installed = !!(await invoke("captions_status")).parakeet110; } catch { voiceModel.installed = false; }
+  if (state.tab === "voice") renderVoice();
+}
+
+async function downloadVoiceModel() {
+  if (voiceModel.frac != null) return;
+  voiceModel.frac = 0;
+  renderVoice();
+  try {
+    const ch = new tauri.core.Channel();
+    ch.onmessage = (m) => { if (m.step === "progress") { voiceModel.frac = m.frac; renderVoice(); } };
+    await invoke("captions_download", { id: "parakeet110", progress: ch });
+    toast("Parakeet model ready");
+  } catch (e) { toast(String(e)); }
+  voiceModel.frac = null;
+  await loadVoiceModel();
+}
+
+function voiceEngineCard() {
+  const needsModel = settings.voice_engine !== "spotter";
+  const missing = voiceModel.installed === false;
+  const busy = voiceModel.frac != null;
+  const note = !needsModel ? null
+    : busy ? el("p", { class: "sub", text: `Downloading the Parakeet model… ${Math.round(voiceModel.frac * 100)}%` })
+    : missing ? el("div", {},
+        el("p", { class: "sub", text: "The Parakeet model (about 104 MB) isn't downloaded yet, so Archy is still using the Keyword spotter. Download it once, on this PC; nothing is sent anywhere." }),
+        el("button", { class: "btn", text: "Download the Parakeet model", onclick: downloadVoiceModel }))
+    : el("p", { class: "sub", text: "Parakeet model installed." });
+  const warn = needsModel ? el("p", { class: "sub", text: "Heads up: this uses a bit more CPU than the Keyword spotter, so it can cost a few FPS in a heavy game while you talk. Try it in your game and compare; the Archy log (archy.log) notes how much CPU the voice detector used each minute." }) : null;
+  return el("div", {},
+    settingCard({ key: "voice_engine", name: "Voice detector", rec: "spotter",
+      what: "What listens for your phrase. They all run on this PC only. Changing it restarts voice listening within a second.",
+      options: [
+        { value: "spotter", label: "Keyword spotter", best: "Lightest on FPS. Always listening for just your phrases, but it can miss you: it caught only a few of 15 tries in our test." },
+        { value: "parakeet", label: "Parakeet", best: "Catches far more (10 of 15 in our test, none by accident). It only works while you talk, then checks the words you said. It answers about half a second after you finish the phrase, and costs a bit more FPS." },
+        { value: "both", label: "Spotter + Parakeet", best: "Either one hearing you clips. Costs the most CPU of the three; in our test it caught no more than Parakeet alone." },
+      ] }),
+    note, warn);
+}
+
 function renderVoice() {
+  if (voiceModel.installed === null) loadVoiceModel();
   const rows = settings.voice_phrases.map((p, i) => {
     const input = el("input", { class: "input", value: p.text, "aria-label": `Phrase ${i + 1}` });
     input.addEventListener("change", () => {
@@ -1710,6 +1755,7 @@ function renderVoice() {
         { value: 50, label: "Balanced", best: "Most setups, if you haven't calibrated." },
         { value: 80, label: "Loose", best: "Quiet rooms or a soft voice, if Balanced misses you. May clip on similar-sounding words." },
       ] }),
+    voiceEngineCard(),
     fineTuneCard(),
     voiceTestCard());
 }

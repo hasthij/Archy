@@ -332,6 +332,110 @@ pub fn generate(dll_dir: &Path, m: &Models, samples: &[f32], threads: i32, progr
     Ok(lines)
 }
 
+/// One loaded speech recognizer (Whisper, Parakeet transducer or Parakeet CTC), kept open to transcribe
+/// many short pieces: what a "verify what was said" check or a benchmark needs, without reloading the model each time.
+pub struct Asr {
+    api: Api,
+    rec: H,
+    _keep: Vec<CString>,
+}
+
+impl Asr {
+    pub fn open(dll_dir: &Path, model_dir: &Path, threads: i32) -> Result<Self, String> {
+        let api = Api::load(dll_dir)?;
+        let tokens = pick(model_dir, "tokens", ".txt").ok_or("the model's tokens file is missing")?;
+        if let Some(pre) = pick(model_dir, "preprocess", ".onnx") {
+            return Self::open_moonshine(api, model_dir, &pre, &tokens, threads);
+        }
+        let ctc = if pick(model_dir, "encoder", ".onnx").is_none() { pick(model_dir, "model", ".onnx") } else { None };
+        let encoder = pick(model_dir, "encoder", ".onnx").or_else(|| ctc.clone()).ok_or("the model's encoder file is missing")?;
+        let decoder = pick(model_dir, "decoder", ".onnx").or_else(|| ctc.clone()).ok_or("the model's decoder file is missing")?;
+        let joiner = pick(model_dir, "joiner", ".onnx");
+        let mut keep = vec![cstr(&encoder), cstr(&decoder), cstr(&tokens)];
+        let join_idx = joiner.as_deref().map(|j| {
+            keep.push(cstr(j));
+            keep.len() - 1
+        });
+        for s in ["en", "transcribe", "cpu", "greedy_search", "nemo_transducer"] {
+            keep.push(CString::new(s).unwrap());
+        }
+        let n = keep.len();
+        let (lang, task, cpu, greedy, nemo) = (keep[n - 5].as_ptr(), keep[n - 4].as_ptr(), keep[n - 3].as_ptr(), keep[n - 2].as_ptr(), keep[n - 1].as_ptr());
+        let (enc, dec, tok) = (keep[0].as_ptr(), keep[1].as_ptr(), keep[2].as_ptr());
+        let mut cfg: RecognizerConfig = unsafe { std::mem::zeroed() };
+        cfg.feat = Feature { sample_rate: 16_000, feature_dim: 80 };
+        if ctc.is_some() {
+            cfg.model.nemo_ctc = OneModel { model: enc };
+        } else if let Some(j) = join_idx {
+            cfg.model.transducer = Transducer { encoder: enc, decoder: dec, joiner: keep[j].as_ptr() };
+            cfg.model.model_type = nemo;
+        } else {
+            cfg.model.whisper = Whisper { encoder: enc, decoder: dec, language: lang, task, tail_paddings: -1, token_ts: 0, segment_ts: 0 };
+        }
+        cfg.model.tokens = tok;
+        cfg.model.num_threads = threads;
+        cfg.model.provider = cpu;
+        cfg.decoding_method = greedy;
+        cfg.max_active_paths = 4;
+        let rec = unsafe { (api.create_rec)(&cfg) };
+        if rec.is_null() {
+            return Err("the speech model couldn't start (check the model files)".into());
+        }
+        Ok(Self { api, rec, _keep: keep })
+    }
+
+    /// Moonshine v1: preprocessor, encoder and the two decoders.
+    fn open_moonshine(api: Api, dir: &Path, pre: &Path, tokens: &Path, threads: i32) -> Result<Self, String> {
+        let part = |n: &str| {
+            [format!("{n}.int8.onnx"), format!("{n}.onnx")].iter().map(|f| dir.join(f)).find(|p| p.exists()).ok_or(format!("the model's {n} file is missing"))
+        };
+        let keep: Vec<CString> = [pre.to_path_buf(), part("encode")?, part("uncached_decode")?, part("cached_decode")?, tokens.to_path_buf()]
+            .iter()
+            .map(|p| cstr(p))
+            .chain(["cpu", "greedy_search"].map(|s| CString::new(s).unwrap()))
+            .collect();
+        let mut cfg: RecognizerConfig = unsafe { std::mem::zeroed() };
+        cfg.feat = Feature { sample_rate: 16_000, feature_dim: 80 };
+        cfg.model.moonshine = Moonshine { a: keep[0].as_ptr(), b: keep[1].as_ptr(), c: keep[2].as_ptr(), d: keep[3].as_ptr(), e: std::ptr::null() };
+        cfg.model.tokens = keep[4].as_ptr();
+        cfg.model.num_threads = threads;
+        cfg.model.provider = keep[5].as_ptr();
+        cfg.decoding_method = keep[6].as_ptr();
+        cfg.max_active_paths = 4;
+        let rec = unsafe { (api.create_rec)(&cfg) };
+        if rec.is_null() {
+            return Err("the speech model couldn't start (check the model files)".into());
+        }
+        Ok(Self { api, rec, _keep: keep })
+    }
+
+    /// What is said in 16 kHz mono `samples` (-1..1).
+    pub fn transcribe(&self, samples: &[f32]) -> String {
+        let stream = unsafe { (self.api.create_stream)(self.rec) };
+        unsafe {
+            (self.api.accept)(stream, 16_000, samples.as_ptr(), samples.len() as i32);
+            (self.api.decode)(self.rec, stream);
+        }
+        let mut text = String::new();
+        let res = unsafe { (self.api.result)(stream) };
+        if !res.is_null() {
+            let t = unsafe { (*res).text };
+            if !t.is_null() {
+                text = unsafe { CStr::from_ptr(t) }.to_string_lossy().trim().to_string();
+            }
+            unsafe { (self.api.destroy_result)(res) };
+        }
+        unsafe { (self.api.destroy_stream)(stream) };
+        text
+    }
+}
+
+impl Drop for Asr {
+    fn drop(&mut self) {
+        unsafe { (self.api.destroy_rec)(self.rec) };
+    }
+}
+
 fn unit(mut v: Vec<f32>) -> Vec<f32> {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
     v.iter_mut().for_each(|x| *x /= n);

@@ -5,7 +5,7 @@
 //! A heard phrase is posted to the tray window as a message.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
@@ -24,6 +24,61 @@ pub struct VoiceListener {
     child: Option<std::process::Child>,
 }
 
+/// Folder (under `%APPDATA%\Archy\captions`) of the Parakeet 110m model the
+/// Captions page downloads; the voice detector reuses it.
+const PARAKEET_DIR: &str = "sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8";
+/// After one detector hears the phrase, the other may hear the same words a
+/// moment later; that second hit is ignored for this long.
+const REFRACTORY_SECS: f64 = 2.5;
+/// How often the helper writes its own CPU use to the log.
+const CPU_LOG_SECS: u64 = 60;
+
+/// Which listener hears the phrase.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine {
+    /// The tiny keyword model: always on, very light.
+    Spotter,
+    /// A real speech model that runs only while you talk, then checks the words.
+    Parakeet,
+    /// Both: either one hearing the phrase clips.
+    Both,
+}
+
+impl Engine {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "parakeet" => Self::Parakeet,
+            "both" => Self::Both,
+            _ => Self::Spotter,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spotter => "spotter",
+            Self::Parakeet => "parakeet",
+            Self::Both => "both",
+        }
+    }
+
+    fn uses_spotter(self) -> bool {
+        self != Self::Parakeet
+    }
+
+    fn uses_parakeet(self) -> bool {
+        self != Self::Spotter
+    }
+}
+
+/// Where the Parakeet model lives, if it has been downloaded.
+fn parakeet_model() -> Option<std::path::PathBuf> {
+    let dir = archy_core::settings::app_dir().join("captions").join(PARAKEET_DIR);
+    let has_model = std::fs::read_dir(&dir)
+        .map(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "onnx")))
+        .unwrap_or(false);
+    has_model.then_some(dir)
+}
+
 /// What the helper listens for; a change restarts it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct VoiceConfig {
@@ -33,6 +88,9 @@ pub struct VoiceConfig {
     pub tuning: archy_voice::Tuning,
     /// Learned ways the user says phrase `i` (from calibration).
     pub learned: Vec<(usize, String)>,
+    pub engine: Engine,
+    /// Parakeet model folder; set whenever `engine` uses it.
+    pub model: Option<std::path::PathBuf>,
 }
 
 /// What to listen for, from the settings (`None` when there are no phrases).
@@ -52,7 +110,15 @@ pub fn config(s: &archy_core::settings::Settings) -> Option<VoiceConfig> {
         (0, Some(t)) => archy_voice::Tuning { score: t.score, paths: t.paths, threshold: t.threshold },
         (v, _) => archy_voice::Tuning::preset(v),
     };
+    // A Parakeet choice without the downloaded model quietly listens the old way.
+    let model = parakeet_model();
+    let engine = match Engine::parse(&s.voice_engine) {
+        e if e.uses_parakeet() && model.is_none() => Engine::Spotter,
+        e => e,
+    };
     Some(VoiceConfig {
+        engine,
+        model: if engine.uses_parakeet() { model } else { None },
         phrases,
         mic: s.mic_device.clone(),
         tuning: base.adjusted(s.voice_fine_tune),
@@ -92,6 +158,8 @@ impl VoiceListener {
                     .collect::<Vec<_>>()
                     .join("|"),
             )
+            .arg(config.engine.as_str())
+            .arg(config.model.as_deref().map(|m| m.as_os_str()).unwrap_or_default())
             .spawn()?;
         Ok(Self { child: Some(child) })
     }
@@ -126,7 +194,7 @@ fn post(window: isize, message: u32, wparam: usize, lparam: isize) {
 }
 
 /// Entry point of the helper process
-/// (`archy.exe --voice-host <hwnd> <msg> <score> <paths> <threshold> <mic|-> <a|b|c> [<i:tokens|...>]`).
+/// (`archy.exe --voice-host <hwnd> <msg> <score> <paths> <threshold> <mic|-> <a|b|c> [<i:tokens|...> [<engine> [<parakeet dir>]]]`).
 pub fn host_main(args: &[String], log: fn(&str)) {
     let (Some(window), Some(message), Some(score), Some(paths), Some(threshold), Some(mic), Some(phrases)) = (
         args.first().and_then(|a| a.parse::<isize>().ok()),
@@ -149,6 +217,8 @@ pub fn host_main(args: &[String], log: fn(&str)) {
                 .collect()
         })
         .unwrap_or_default();
+    let engine = Engine::parse(args.get(8).map(String::as_str).unwrap_or(""));
+    let model = args.get(9).filter(|m| !m.is_empty()).map(std::path::PathBuf::from);
     normal_priority();
     let phrases: Vec<String> = phrases.split('|').map(str::to_string).collect();
     let mic = (mic != "-").then_some(mic.as_str());
@@ -158,8 +228,16 @@ pub fn host_main(args: &[String], log: fn(&str)) {
         post(window, message, VOICE_ERROR, FAIL_FILES);
         return;
     };
-    let mut spotter = match archy_voice::Spotter::new(&dir, &phrases, &learned, tuning) {
-        Ok(s) => s,
+    let config = VoiceConfig {
+        phrases: phrases.clone(),
+        mic: String::new(),
+        tuning,
+        learned,
+        engine,
+        model,
+    };
+    let mut detector = match Detector::new(&dir, &config) {
+        Ok(d) => d,
         Err(e) => {
             log(&format!("voice: {e}"));
             post(window, message, VOICE_ERROR, FAIL_ENGINE);
@@ -178,18 +256,17 @@ pub fn host_main(args: &[String], log: fn(&str)) {
         }
     });
 
-    log(&format!("voice: listening for {phrases:?}"));
+    log(&format!("voice: listening for {phrases:?} with the {} detector", engine.as_str()));
     let mut samples: Vec<f32> = Vec::new();
-    let mut gate = SpeechGate::new(archy_voice::SAMPLE_RATE as usize, std::env::var_os("ARCHY_VOICE_NOGATE").is_none());
+    let mut cpu = CpuMeter::new();
     let result = archy_audio::listen_microphone(mic, archy_voice::SAMPLE_RATE, &stop, &mut |pcm| {
         samples.clear();
         samples.extend(pcm.iter().map(|&s| s as f32 / 32768.0));
-        // Speech recognition only runs around sound (it ran on every 10 ms of a
-        // silent mic, all game long).
-        for chunk in gate.feed(&samples) {
-            if let Some(i) = spotter.accept(&chunk) {
-                post(window, message, i, 0);
-            }
+        if let Some(i) = detector.accept(&samples) {
+            post(window, message, i, 0);
+        }
+        if let Some(percent) = cpu.report() {
+            log(&format!("voice: {} detector used {percent:.1}% of one CPU core over the last {CPU_LOG_SECS} s", engine.as_str()));
         }
     });
     if let Err(e) = result {
@@ -206,6 +283,158 @@ fn normal_priority() {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     }
+}
+
+/// The listeners behind one voice setting: the keyword spotter, a Parakeet
+/// speech model, or both. Both get the raw mic audio; the spotter only sees
+/// the parts around sound, Parakeet decodes on its own thread so the mic
+/// callback never waits on it.
+pub struct Detector {
+    spotter: Option<archy_voice::Spotter>,
+    gate: SpeechGate,
+    parakeet: Option<ParakeetWorker>,
+    started: std::time::Instant,
+    refractory: Refractory,
+}
+
+struct ParakeetWorker {
+    audio: mpsc::Sender<Vec<f32>>,
+    hits: mpsc::Receiver<usize>,
+}
+
+impl ParakeetWorker {
+    /// Loads the model on a new thread (the engine's handles stay on it) and
+    /// waits until it is ready or has failed.
+    fn start(dll_dir: &std::path::Path, model: &std::path::Path, phrases: &[String]) -> Result<Self, String> {
+        let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>();
+        let (hit_tx, hit_rx) = mpsc::channel::<usize>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (dll_dir, model, phrases) = (dll_dir.to_path_buf(), model.to_path_buf(), phrases.to_vec());
+        std::thread::spawn(move || {
+            let asr = match archy_voice::captions::Asr::open(&dll_dir, &model, 1) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(()));
+            let mut recognizer = archy_voice::trigger::Recognizer::new(asr, &phrases);
+            // Ends when the detector (and so the sender) is dropped.
+            for chunk in audio_rx {
+                if let Some(i) = recognizer.accept(&chunk) {
+                    if hit_tx.send(i).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        ready_rx.recv().map_err(|_| "the Parakeet model stopped while loading".to_string())??;
+        Ok(Self { audio: audio_tx, hits: hit_rx })
+    }
+}
+
+impl Detector {
+    pub fn new(dll_dir: &std::path::Path, config: &VoiceConfig) -> Result<Self, String> {
+        let spotter = if config.engine.uses_spotter() {
+            Some(archy_voice::Spotter::new(dll_dir, &config.phrases, &config.learned, config.tuning)?)
+        } else {
+            None
+        };
+        let parakeet = if config.engine.uses_parakeet() {
+            let model = config.model.as_deref().ok_or("the Parakeet model isn't downloaded")?;
+            Some(ParakeetWorker::start(dll_dir, model, &config.phrases)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            spotter,
+            gate: SpeechGate::new(archy_voice::SAMPLE_RATE as usize, std::env::var_os("ARCHY_VOICE_NOGATE").is_none()),
+            parakeet,
+            started: std::time::Instant::now(),
+            refractory: Refractory::default(),
+        })
+    }
+
+    /// Feeds mic audio (16 kHz mono); returns the phrase index when one is heard.
+    pub fn accept(&mut self, samples: &[f32]) -> Option<usize> {
+        let mut hit = None;
+        if let Some(spotter) = self.spotter.as_mut() {
+            // Speech recognition only runs around sound (it ran on every 10 ms of a
+            // silent mic, all game long).
+            for chunk in self.gate.feed(samples) {
+                if let Some(i) = spotter.accept(&chunk) {
+                    hit = Some(i);
+                }
+            }
+        }
+        if let Some(worker) = self.parakeet.as_ref() {
+            // If the worker is gone nothing more is heard from it; the spotter (if any) carries on.
+            let _ = worker.audio.send(samples.to_vec());
+            while let Ok(i) = worker.hits.try_recv() {
+                hit.get_or_insert(i);
+            }
+        }
+        // Only two detectors can hear the same words twice.
+        let hit = hit?;
+        let both = self.spotter.is_some() && self.parakeet.is_some();
+        (!both || self.refractory.pass(self.started.elapsed().as_secs_f64())).then_some(hit)
+    }
+}
+
+/// Lets the first hit through, then blocks any more for `REFRACTORY_SECS`.
+#[derive(Default)]
+struct Refractory {
+    until: f64,
+}
+
+impl Refractory {
+    fn pass(&mut self, now: f64) -> bool {
+        if now < self.until {
+            return false;
+        }
+        self.until = now + REFRACTORY_SECS;
+        true
+    }
+}
+
+/// Reads this process's CPU time (all threads) and reports the share of one
+/// core used since the last report, once per `CPU_LOG_SECS`.
+struct CpuMeter {
+    at: std::time::Instant,
+    cpu_100ns: u64,
+}
+
+impl CpuMeter {
+    fn new() -> Self {
+        Self { at: std::time::Instant::now(), cpu_100ns: process_cpu_100ns() }
+    }
+
+    fn report(&mut self) -> Option<f64> {
+        let wall = self.at.elapsed();
+        if wall.as_secs() < CPU_LOG_SECS {
+            return None;
+        }
+        let cpu = process_cpu_100ns();
+        let used = cpu.saturating_sub(self.cpu_100ns) as f64 / 1e7;
+        self.at = std::time::Instant::now();
+        self.cpu_100ns = cpu;
+        Some(used / wall.as_secs_f64() * 100.0)
+    }
+}
+
+/// Kernel plus user CPU time of this process, in 100 ns units.
+fn process_cpu_100ns() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut create, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let joined = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user).is_err() {
+            return 0;
+        }
+    }
+    joined(kernel) + joined(user)
 }
 
 /// Readable reason for a failure the helper reported.
@@ -244,7 +473,7 @@ fn voice_test(marker: &std::path::Path) -> Result<(), String> {
     use serde_json::json;
     let dir = archy_voice::find_dir().ok_or("the voice files are missing (reinstall Archy to get them)")?;
     normal_priority();
-    let spot = |c: &VoiceConfig| archy_voice::Spotter::new(&dir, &c.phrases, &c.learned, c.tuning);
+    let spot = |c: &VoiceConfig| Detector::new(&dir, c);
     let mut current = config(&Settings::load().0).ok_or("add a phrase first")?;
     let mut spotter = spot(&current)?;
     let mic = (!current.mic.is_empty()).then(|| current.mic.clone());
@@ -630,4 +859,42 @@ fn captions(args: &[String]) -> Result<(), String> {
         .collect();
     emit(serde_json::json!({ "step": "done", "lines": out }));
     Ok(())
+}
+
+#[cfg(test)]
+mod detector_tests {
+    use super::*;
+
+    #[test]
+    fn engine_round_trips_and_unknown_means_spotter() {
+        for e in [Engine::Spotter, Engine::Parakeet, Engine::Both] {
+            assert_eq!(Engine::parse(e.as_str()), e);
+        }
+        assert_eq!(Engine::parse("nonsense"), Engine::Spotter);
+        assert!(Engine::Both.uses_spotter() && Engine::Both.uses_parakeet());
+        assert!(!Engine::Parakeet.uses_spotter() && !Engine::Spotter.uses_parakeet());
+    }
+
+    #[test]
+    fn a_second_hit_right_after_the_first_is_ignored() {
+        let mut r = Refractory::default();
+        assert!(r.pass(10.0));
+        assert!(!r.pass(11.0), "the other detector hearing the same words");
+        assert!(r.pass(10.0 + REFRACTORY_SECS + 0.1), "a new phrase later counts");
+    }
+
+    #[test]
+    fn parakeet_choice_without_a_model_is_refused_by_the_detector() {
+        let config = VoiceConfig {
+            phrases: vec!["Archer clip that".into()],
+            mic: String::new(),
+            tuning: archy_voice::Tuning::preset(50),
+            learned: Vec::new(),
+            engine: Engine::Parakeet,
+            model: None,
+        };
+        // No voice files are needed to see the refusal: it comes before any engine loads.
+        let err = Detector::new(std::path::Path::new("."), &config).err().unwrap();
+        assert!(err.contains("isn't downloaded"));
+    }
 }

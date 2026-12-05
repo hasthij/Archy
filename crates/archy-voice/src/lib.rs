@@ -8,6 +8,7 @@
 
 mod bpe;
 pub mod captions;
+pub mod trigger;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};

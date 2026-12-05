@@ -164,6 +164,10 @@ pub struct Settings {
     /// Fine-tuning on top of `voice_sensitivity` (or the calibration):
     /// -50 stricter … +50 looser, 0 = as is. Set with the slider and the voice test.
     pub voice_fine_tune: i32,
+    /// Which listener hears the phrase: "spotter" (today's tiny keyword model),
+    /// "parakeet" (a bigger speech model that only runs while you talk) or
+    /// "both" (the two together). The last two need the Parakeet model downloaded.
+    pub voice_engine: String,
     /// The last voice test the user saved, to show how much to trust the setting.
     pub voice_test: Option<VoiceTestResult>,
     /// Window look (the recorder ignores these): "dark" | "light" | "system".
@@ -321,6 +325,7 @@ impl Default for Settings {
             voice_sound_volume: 100,
             voice_tuning: None,
             voice_fine_tune: 0,
+            voice_engine: "spotter".into(),
             voice_test: None,
             theme: "dark".into(),
             accent: "blue".into(),
@@ -466,6 +471,9 @@ impl Settings {
             }
         }
         self.voice_fine_tune = self.voice_fine_tune.clamp(-50, 50);
+        if !matches!(self.voice_engine.as_str(), "spotter" | "parakeet" | "both") {
+            self.voice_engine = "spotter".into();
+        }
         // Unknown look values (a hand edit, a newer Archy) fall back to the defaults.
         if self.audio_capture != "game_only" {
             self.audio_capture = "dynamic".into();
@@ -547,6 +555,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn voice_engine_defaults_to_spotter_and_bad_values_reset() {
+        assert_eq!(Settings::default().voice_engine, "spotter");
+        let old: Settings = serde_json::from_str("{\"fps\":60}").unwrap();
+        assert_eq!(old.voice_engine, "spotter");
+        for ok in ["spotter", "parakeet", "both"] {
+            assert_eq!(Settings { voice_engine: ok.into(), ..Default::default() }.clamped().voice_engine, ok);
+        }
+        assert_eq!(Settings { voice_engine: "bogus".into(), ..Default::default() }.clamped().voice_engine, "spotter");
+    }
 
     #[test]
     fn custom_sounds_on_by_default_and_bad_tone_names_reset() {
