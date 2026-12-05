@@ -857,7 +857,7 @@ function save(patch, message = "Saved. Applies within 2 seconds") {
       for (const k in pendingPatch) newer[k] = pendingPatch[k];
       settings = { ...resp, ...newer };
       applySettingsLook();
-      toast(message);
+      if (message) toast(message);
       renderAll();
       refreshStatus();
     } catch (e) { toast("Not saved: " + e); }
@@ -1712,7 +1712,65 @@ function voiceEngineCard() {
         { value: "parakeet", label: "Parakeet", best: "Catches far more (10 of 15 in our test, none by accident). It only works while you talk, then checks the words you said. It answers about half a second after you finish the phrase, and costs a bit more FPS." },
         { value: "both", label: "Spotter + Parakeet", best: "Either one hearing you clips. Costs the most CPU of the three; in our test it caught no more than Parakeet alone." },
       ] }),
-    note, warn);
+    note, warn,
+    el("div", { class: "card" }, el("button", { class: "btn", text: "How do I choose? Show the quick guide", onclick: () => whatsNewDialog() })));
+}
+
+// ---------- what's new guide (shown once after an update) ----------
+/// The "New in this version" guide: what the three voice detectors are, how to
+/// switch, and how to try them. `Show me` jumps to the card and highlights it.
+function whatsNewDialog() {
+  $("#upd-back")?.remove();
+  const close = () => { back.remove(); if (settings.whats_new_seen !== appVersion) save({ whats_new_seen: appVersion }, "Guide saved"); };
+  const step = (n, title, text) => el("li", { class: "wn-step" },
+    el("span", { class: "wn-n", text: String(n) }), el("div", {}, el("b", { text: title }), el("p", { class: "sub", text })));
+  const choice = (name, text) => el("li", {}, el("b", { text: name + ": " }), text);
+  const showMe = () => {
+    close();
+    show("audio");
+    // The pending save re-renders the page, so highlight after it settles.
+    setTimeout(() => {
+      const card = [...document.querySelectorAll("#voice-settings .setting")].find((c) => c.querySelector("h3")?.textContent === "Voice detector");
+      if (!card) return;
+      const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      card.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" });
+      card.classList.add("flash");
+      setTimeout(() => card.classList.remove("flash"), 3000);
+    }, 450);
+  };
+  const box = el("div", { class: "upd-box", role: "dialog", "aria-modal": "true", "aria-label": "What's new" },
+    el("div", { class: "upd-top" }, el("h3", { text: "New: choose how Archy hears \"clip that\"" }), el("span", { class: "sub", text: `Archy v${appVersion}` })),
+    el("div", { class: "upd-body" },
+      el("p", { class: "upd-big", text: "Voice clipping now has 3 detectors" }),
+      el("p", { class: "sub", text: "Archy can listen for your phrase in three ways. They all run on this PC only; nothing is sent anywhere." }),
+      el("ul", { class: "wn-choices" },
+        choice("Keyword spotter (what you had before)", "the lightest on FPS. It can miss you, though: in our test it caught only 2 of 15 tries."),
+        choice("Parakeet", "a real speech model that only works while you talk, then checks the words. It caught 10 of 15 in our test, none by accident. It clips about half a second after you finish the phrase and costs a bit more CPU, so possibly a few FPS in a heavy game."),
+        choice("Spotter + Parakeet", "either one hearing you clips. It costs the most; in our test it caught no more than Parakeet alone.")),
+      el("h4", { class: "wn-h", text: "How to change it" }),
+      el("ol", { class: "wn-steps" },
+        step(1, "Open Audio & voice", "Click it in the Settings menu on the left (or press Show me below)."),
+        step(2, "Find the “Voice detector” card", "It sits between your phrases and the fine-tune slider. Click the detector you want."),
+        step(3, "Download the Parakeet model (once)", "Parakeet and Spotter + Parakeet need a ~104 MB download. A button appears under the card. Until it finishes, Archy keeps using the Keyword spotter."),
+        step(4, "Try it", "Scroll to “Test your voice”, read the practice paragraph, and see what Archy catches. Then play a game and see how it feels."),
+        step(5, "Compare the cost", "Each minute, the Archy log (archy.log) notes how much CPU the voice detector used. Switch back any time; it applies within a second.")),
+      el("p", { class: "sub", text: "Not sure? Keep the Keyword spotter. If it misses you, try Parakeet. You can open this guide again from the Voice detector card." })),
+    el("div", { class: "upd-actions" },
+      el("button", { class: "btn", text: "Got it", onclick: close }),
+      el("button", { class: "btn primary", text: "Show me", onclick: showMe })));
+  const back = el("div", { class: "upd-back", id: "upd-back" }, box);
+  back.addEventListener("click", (e) => { if (e.target === back) close(); });
+  back.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  document.body.append(back);
+  box.querySelector(".primary").focus();
+}
+
+/// Once per version: existing users get the guide after updating; new users
+/// (still in the welcome tour) just have it marked as seen.
+function maybeWhatsNew() {
+  if (!appVersion || settings.whats_new_seen === appVersion) return;
+  if (!settings.onboarded || $("#welcome")) { save({ whats_new_seen: appVersion }, ""); return; }
+  whatsNewDialog();
 }
 
 function renderVoice() {
@@ -2358,6 +2416,7 @@ function hideSplash() {
   renderHome();
   hideSplash();
   window.maybeWelcome?.();
+  maybeWhatsNew();
   loadDevices();
   checkUpdate();
   setInterval(refreshStatus, 2000);

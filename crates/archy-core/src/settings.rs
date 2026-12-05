@@ -70,6 +70,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// A version the user chose to skip ("Skip this version").
     pub skipped_version: String,
+    /// The version whose "What's new" guide the user has seen.
+    pub whats_new_seen: String,
     /// Put each new clip on the clipboard, ready to paste into Discord.
     pub copy_after_save: bool,
     /// Keep Archy on efficiency cores at low priority so the game keeps the fast cores.
@@ -272,6 +274,7 @@ impl Default for Settings {
             encoder_gpu: String::new(),
             check_updates: true,
             skipped_version: String::new(),
+            whats_new_seen: String::new(),
             copy_after_save: true,
             efficiency_mode: true,
             audio_everything: true,
@@ -565,6 +568,13 @@ mod tests {
             assert_eq!(Settings { voice_engine: ok.into(), ..Default::default() }.clamped().voice_engine, ok);
         }
         assert_eq!(Settings { voice_engine: "bogus".into(), ..Default::default() }.clamped().voice_engine, "spotter");
+    }
+
+    #[test]
+    fn whats_new_seen_defaults_empty_and_survives_old_files() {
+        assert_eq!(Settings::default().whats_new_seen, "");
+        let old: Settings = serde_json::from_str("{\"fps\":60}").unwrap();
+        assert_eq!(old.whats_new_seen, "");
     }
 
     #[test]
