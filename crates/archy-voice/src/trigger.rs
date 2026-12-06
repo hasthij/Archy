@@ -1,7 +1,7 @@
 //! Smarter voice trigger: a speech recognizer (Parakeet) that only wakes up when you talk.
 //!
 //! The keyword spotter listens all the time for a fixed sound pattern. This one waits for an
-//! utterance to finish (or runs on a long one every 1.5 s), turns the last few seconds into text
+//! utterance to finish (or runs on a long one every 0.7 s), turns the last few seconds into text
 //! and checks the text against the user's phrases with a forgiving letter match, so "Archer clip
 //! that", "archie clip that" and "clip that" all count. In silence it does no work at all.
 //!
@@ -15,9 +15,9 @@ use crate::SAMPLE_RATE;
 /// Mic level (RMS over one chunk) that counts as sound.
 const SPEECH_RMS: f32 = 0.006;
 /// How long the sound must stay quiet before an utterance counts as finished.
-const END_SILENCE_S: f32 = 0.35;
+const END_SILENCE_S: f32 = 0.2;
 /// A long utterance is re-checked this often, so a phrase said mid-sentence is still caught.
-const MID_DECODE_S: f32 = 1.5;
+const MID_DECODE_S: f32 = 0.7;
 /// Audio kept from before the first loud chunk, so the start of the phrase is not cut off.
 const LEAD_IN_S: f32 = 0.25;
 /// The recognizer never looks further back than this (a phrase is a couple of seconds).
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn one_phrase_is_one_hit() {
-        // A long utterance is checked every 1.5 s and again when it ends; once the phrase has
+        // A long utterance is checked every 0.7 s and again when it ends; once the phrase has
         // been taken, the same words must not fire again.
         let mut r = Recognizer::new(scripted(&["archer clip that", "so then", "so then"]), &phrases());
         assert_eq!(speak(&mut r, 4.0, 1.0), vec![0]);
@@ -323,8 +323,20 @@ mod tests {
     #[test]
     fn a_long_utterance_is_checked_before_it_ends() {
         let mut r = Recognizer::new(fake("archer clip that"), &phrases());
-        // Still talking after 2 s: the 1.5 s check has already fired.
+        // Still talking after 2 s: the 0.7 s check has already fired.
         assert_eq!(speak(&mut r, 2.0, 0.0), vec![0]);
+    }
+
+    #[test]
+    fn a_phrase_inside_a_running_sentence_is_caught_within_a_second() {
+        let mut r = Recognizer::new(fake("so then archer clip that"), &phrases());
+        assert_eq!(speak(&mut r, 0.9, 0.0), vec![0]);
+    }
+
+    #[test]
+    fn a_short_pause_ends_the_utterance_quickly() {
+        let mut r = Recognizer::new(fake("archer clip that"), &phrases());
+        assert_eq!(speak(&mut r, 0.5, 0.3), vec![0]);
     }
 
     #[test]

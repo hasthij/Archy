@@ -297,8 +297,12 @@ pub struct Detector {
     refractory: Refractory,
 }
 
+/// Mic blocks the Parakeet thread may have waiting (about 30 s of audio). If it ever falls
+/// that far behind, newer blocks are dropped instead of the queue growing without limit.
+const WORKER_QUEUE_BLOCKS: usize = 3000;
+
 struct ParakeetWorker {
-    audio: mpsc::Sender<Vec<f32>>,
+    audio: mpsc::SyncSender<Vec<f32>>,
     hits: mpsc::Receiver<usize>,
 }
 
@@ -306,7 +310,7 @@ impl ParakeetWorker {
     /// Loads the model on a new thread (the engine's handles stay on it) and
     /// waits until it is ready or has failed.
     fn start(dll_dir: &std::path::Path, model: &std::path::Path, phrases: &[String]) -> Result<Self, String> {
-        let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>();
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(WORKER_QUEUE_BLOCKS);
         let (hit_tx, hit_rx) = mpsc::channel::<usize>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (dll_dir, model, phrases) = (dll_dir.to_path_buf(), model.to_path_buf(), phrases.to_vec());
@@ -370,7 +374,7 @@ impl Detector {
         }
         if let Some(worker) = self.parakeet.as_ref() {
             // If the worker is gone nothing more is heard from it; the spotter (if any) carries on.
-            let _ = worker.audio.send(samples.to_vec());
+            queue_audio(&worker.audio, samples);
             while let Ok(i) = worker.hits.try_recv() {
                 hit.get_or_insert(i);
             }
@@ -380,6 +384,12 @@ impl Detector {
         let both = self.spotter.is_some() && self.parakeet.is_some();
         (!both || self.refractory.pass(self.started.elapsed().as_secs_f64())).then_some(hit)
     }
+}
+
+/// Hands a mic block to the worker without ever waiting: when the queue is full (the worker is
+/// stuck or far behind) the block is dropped, so memory stays bounded and the mic callback never stalls.
+fn queue_audio(tx: &mpsc::SyncSender<Vec<f32>>, samples: &[f32]) -> bool {
+    tx.try_send(samples.to_vec()).is_ok()
 }
 
 /// Lets the first hit through, then blocks any more for `REFRACTORY_SECS`.
@@ -749,7 +759,16 @@ impl SpeechGate {
 
 #[cfg(test)]
 mod tests {
-    use super::SpeechGate;
+    use super::{queue_audio, SpeechGate};
+
+    #[test]
+    fn a_stuck_worker_never_blocks_the_mic_or_grows_the_queue() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(3);
+        let accepted = (0..10).filter(|_| queue_audio(&tx, &[0.0; 160])).count();
+        assert_eq!(accepted, 3);
+        assert_eq!(rx.try_iter().count(), 3);
+        assert!(queue_audio(&tx, &[0.0; 160]), "room again once the worker catches up");
+    }
 
     #[test]
     fn silence_is_skipped_and_speech_keeps_its_start() {
