@@ -279,7 +279,7 @@ async function openEditor(clip, opts = {}) {
       vol: 100, mute: false, tr: null,
     }],
     nextClipId: 2, selClip: null, total: info.duration, t: 0, playing: false,
-    pool: new Map(), gapAt: 0, snapOff: false, clipTab: "video", fxKey: "", volFor: null, axisMin: 0, pad: 0, pps: 20, axisKey: "",
+    pool: new Map(), gapAt: 0, snapOff: false, snapClips: true, snapHead: true, center: false, headGrab: false, clipTab: "video", fxKey: "", volFor: null, axisMin: 0, pad: 0, pps: 20, axisKey: "",
     audio: { ctx: null, buffers: null, gains: [], sources: [], t0: 0, at: 0 },
     cap: { voices: true, people: 0, label: true, model: "parakeet110", detect: true, more: false, status: null, run: null, dl: null, spk: [], srt: false },
     busy: false, dirty: true, sig: "", lastT: -1, lastLabel: "", driftAt: 0, dom: {},
@@ -462,6 +462,9 @@ const ED_ICONS = {
   cut: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  snapclip: '<rect x="2" y="8" width="8" height="8" rx="1"/><rect x="14" y="8" width="8" height="8" rx="1"/><path d="M12 5v14"/>',
+  center: '<path d="M12 3v18"/><path d="M4 8l-2 4 2 4M20 8l2 4-2 4"/><path d="M7 12h3M14 12h3"/>',
+  snaphead: '<path d="M12 7v14"/><path d="M7 3h10v4l-5 3-5-3z"/>',
   mag: '<path d="M6 3v9a6 6 0 0 0 12 0V3"/><path d="M6 8h4M14 8h4"/>',
   zin: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6M11 8v6"/>',
   zout: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6"/>',
@@ -531,9 +534,10 @@ function buildEditor() {
     ASPECTS.map(([v, label]) => el("option", { value: v, text: v === "original" ? "Crop: Original" : `Crop: ${label}` })));
   d.time = el("span", { class: "ed-time" });
   d.head = el("div", { class: "ed-head" });
+  d.snapMain = el("div", { class: "ed-snapline" });
   d.secLayer = el("div", { class: "ed-secs" });
   d.waveLayer = el("div", { class: "ed-waves" });
-  d.timeline = el("div", { class: "ed-timeline ed-main-track" }, d.secLayer, d.waveLayer, d.head);
+  d.timeline = el("div", { class: "ed-timeline ed-main-track" }, d.secLayer, d.waveLayer, d.head, d.snapMain);
   d.mainRow = el("div", { class: "ed-tl" }, el("span", { class: "ed-lane-name", text: "Main video" }), d.timeline);
   timelineDrag(d.timeline);
   dropTarget(d.timeline, (m, e) => {
@@ -630,8 +634,14 @@ function buildEditor() {
           iconBtn("cut", "Split", { title: "Split at the playhead (S)", onclick: () => (selectedItem() ? splitItem() : splitHere()) }),
           iconBtn("trash", "Delete", { title: "Delete the selected item or clip (Del)", onclick: () => { if (ed.selected != null) deleteSelected(); else if (ed.selClip != null) deleteClip(ed.selClip); else toast("Select a clip or item first"); } }),
           el("span", { class: "ed-tsep" }),
-          (d.magnet = iconBtn("mag", "Magnet", { title: "Magnet on: parts and items click to edges and the playhead. Off: move freely.", "aria-pressed": String(!ed.snapOff),
+          (d.magnet = iconBtn("mag", "Magnet", { title: "Magnet on: main-track clips close every gap and stay in order. Off: place clips anywhere. Hold Alt while dragging to flip it for that drag (M).", "aria-pressed": String(!ed.snapOff),
             onclick: () => { setMagnet(!ed.snapOff); toast(ed.snapOff ? "Magnet off: free placement" : "Magnet on: clips click into place"); } })),
+          (d.snapClipBtn = iconBtn("snapclip", "Clip snap", { title: "Clip snap on: clips and items land on 0.1 s steps and click to other clips' and items' edges, on any track. Off: they move smoothly. Hold Alt while dragging to flip it.",
+            onclick: () => { ed.snapClips = !ed.snapClips; snapLabels(); toast(ed.snapClips ? "Clip snap on: 0.1 s steps and edges" : "Clip snap off: clips move smoothly"); } })),
+          (d.snapHeadBtn = iconBtn("snaphead", "Playhead snap", { title: "Playhead snap on: dragging the playhead jumps in 0.1 s steps and clicks to clip and item edges. Off: it moves smoothly. Hold Alt while dragging to flip it.",
+            onclick: () => { ed.snapHead = !ed.snapHead; snapLabels(); toast(ed.snapHead ? "Playhead snap on: 0.1 s steps and edges" : "Playhead snap off: smooth scrubbing"); } })),
+          (d.centerBtn = iconBtn("center", "Center playhead", { title: "Center playhead off: the timeline stays put (it only follows when the playhead leaves the view during playback). On: the timeline slides so the playhead stays in the middle.",
+            onclick: () => { ed.center = !ed.center; snapLabels(); ed.lastT = -1; toast(ed.center ? "Center playhead on: the timeline moves with the playhead" : "Center playhead off"); } })),
           el("span", { class: "ed-tsep" }),
           (d.addClip = iconBtn("plus", "Add clip", { class: "btn ed-ibtn primary", title: "Add a video from your media to the end of the timeline", onclick: () => { d.showTab("left", "media"); toast("Pick a video in Media to add it as a clip"); } })),
           iconBtn("plus", "8s empty", { title: "Add 8 more empty seconds of room at the end of the timeline", onclick: () => { ed.pad += 8; applyAxis(); d.tls.scrollLeft = d.tls.scrollWidth; } }),
@@ -712,11 +722,17 @@ function buildEditor() {
   ed.resize.observe(d.canvas);
 
   d.tlw = new ResizeObserver(() => applyAxis()); d.tlw.observe(d.tls);
+  d.tls.addEventListener("wheel", (e) => {              // Ctrl + wheel zooms the timeline around the pointer, so what you aim at stays put
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    zoomAround(e.clientX, ed.pps * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+  }, { passive: false });
   applyAxis();
   ed.raf = requestAnimationFrame(tick);
   refreshSaveChip();
   ed.saveTimer = setInterval(refreshSaveChip, 2500);
   magnetLabel();
+  snapLabels();
   renderBay(); renderAudio(); renderLanes(); renderProps(); renderExport(); renderCrop(); renderSections(); applyCropView();
 }
 
@@ -1166,7 +1182,10 @@ function tick(ts) {
     d.head.style.left = p;
     if (d.laneHead) d.laneHead.style.left = p;
     if (d.rknob) d.rknob.style.left = p;
-    if (ed.playing) {                                    // the view follows the playhead during playback
+    if (ed.center && !ed.headGrab) {                     // Center playhead: the timeline slides, the playhead stays mid-view
+      const sc = d.tls;
+      sc.scrollLeft = Math.max(0, t * ed.pps - (sc.clientWidth - TL_LABEL) / 2);
+    } else if (ed.playing) {                             // the view follows the playhead during playback
       const x = t * ed.pps, sc = d.tls;
       if (x > sc.scrollLeft + sc.clientWidth - TL_LABEL - 24 || x < sc.scrollLeft) sc.scrollLeft = Math.max(0, x - 40);
     }
@@ -1313,6 +1332,33 @@ const PPS_MIN = 5, PPS_MAX = 120;
 const RULER_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
 function pct(s) { return s * ed.pps + "px"; }
 
+// ---------- magnet: edges click to other edges, the playhead and the ruler's time grid ----------
+const SNAP_PX = 8;                                       // how close (screen px) an edge has to get before it clicks
+const HEAD_SNAP_PX = 14;                                 // the playhead pulls to an edge from this far away
+const SNAP_STEP = 0.1;                                   // snapped times are multiples of this, seconds
+/// Magnet (main clips close their gaps) is on by default; holding Alt while dragging flips it for that drag.
+const magnetOn = (alt) => ed.snapOff === !!alt;
+/// Clip snap: items and clip edges land on 0.1 s steps or on each other's edges. Alt flips it for that drag.
+const clipSnapOn = (alt) => ed.snapClips === !alt;
+/// Playhead snap: scrubbing lands on 0.1 s steps or on an edge. Alt flips it for that drag.
+const headSnapOn = (alt) => ed.snapHead === !alt;
+/// Snap `t` (seconds) to the nearest edge within a few pixels, else to the nearest 0.1 s.
+const snapTime = (t, pins) => Clips.magnet(pins, [t], 0, HEAD_SNAP_PX / ed.pps, SNAP_STEP, SNAP_STEP / 2);
+/// Everything an edge can click to: 0, the end, the playhead, and every clip and item edge on any track except the ones being dragged.
+function snapPins(skipItems, skipClip, withHead = true) {
+  return [0, ed.total, ...(withHead ? [ed.t] : []),
+    ...ed.clips.filter((k) => k !== skipClip).flatMap((k) => [k.start, Clips.clipEnd(k)]),
+    ...ed.items.filter((x) => !skipItems.includes(x)).flatMap((x) => [x.start, x.end])];
+}
+/// The thin blue guide that shows the time an edge clicked to (null hides it).
+function showSnap(t) {
+  for (const g of [ed.dom.snapMain, ed.dom.snapLanes]) {
+    if (!g) continue;
+    g.classList.toggle("on", t != null);
+    if (t != null) g.style.left = pct(t);
+  }
+}
+
 /// Seconds the track spans: the content + a few empty seconds, never less than the visible width.
 function axisLen() {
   const view = ((ed.dom.tls?.clientWidth || 900) - TL_LABEL - 8) / ed.pps;
@@ -1335,6 +1381,28 @@ function applyAxis() {
   d.rknob.style.left = pct(ed.t);
   d.ruler.replaceChildren(...ticks, d.rknob);
   if (d.trimEnd) d.trimEnd.disabled = !(ed.pad > 0);
+}
+
+/// Zoom to `pps`, keeping the moment under screen x `clientX` where it is.
+function zoomAround(clientX, pps) {
+  const d = ed.dom, off = clientX - d.tls.getBoundingClientRect().left - TL_LABEL;
+  const at = (d.tls.scrollLeft + off) / ed.pps;
+  setZoom(pps);
+  d.tls.scrollLeft = Math.max(0, at * ed.pps - off);
+}
+
+/// Zoom out or in until the whole project fits the visible timeline.
+function zoomFit() {
+  const view = (ed.dom.tls.clientWidth - TL_LABEL - 24) / Math.max(1, ed.total);
+  setZoom(view);
+  ed.dom.tls.scrollLeft = 0;
+}
+
+/// Previous / next edge of anything on any track (clips, items, 0 and the end): the playhead lands exactly on it.
+function edgeJump(dir) {
+  const edges = [0, ed.total, ...ed.clips.flatMap((c) => [c.start, Clips.clipEnd(c)]), ...ed.items.flatMap((x) => [x.start, x.end])];
+  const pts = dir < 0 ? edges.filter((x) => x < ed.t - 0.01) : edges.filter((x) => x > ed.t + 0.01);
+  if (pts.length) seek(dir < 0 ? Math.max(...pts) : Math.min(...pts));
 }
 
 function setZoom(pps) {
@@ -1374,18 +1442,24 @@ function edgeScroller(follow) {
 
 /// Drag on the ruler/empty track/playhead line to move the playhead; `origin` is the element whose left edge is time 0.
 function timelineDrag(line, origin = line) {
-  const at = (cx) => clamp((cx - origin.getBoundingClientRect().left) / ed.pps, 0, axisLen());
+  const at = (cx, alt) => {
+    const t = clamp((cx - origin.getBoundingClientRect().left) / ed.pps, 0, axisLen());
+    if (!headSnapOn(alt)) { showSnap(null); return t; }
+    const m = snapTime(t, snapPins([], null, false));          // Playhead snap: 0.1 s steps or an edge, with a guide line
+    showSnap(m.at);
+    return clamp(t + m.d, 0, axisLen());
+  };
   let grab = false;
   const edge = edgeScroller((cx) => seek(at(cx)));
   line.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    grab = true;
+    grab = ed.headGrab = true;
     line.setPointerCapture(e.pointerId);
-    seek(at(e.clientX));
+    seek(at(e.clientX, e.altKey));
   });
-  line.addEventListener("pointermove", (e) => { if (grab) { seek(at(e.clientX)); edge.move(e.clientX); } });
-  const end = () => { grab = false; edge.stop(); };
+  line.addEventListener("pointermove", (e) => { if (grab) { seek(at(e.clientX, e.altKey)); edge.move(e.clientX); } });
+  const end = () => { grab = ed.headGrab = false; edge.stop(); showSnap(null); ed.lastT = -1; };
   line.addEventListener("pointerup", end);
   line.addEventListener("pointercancel", end);
 }
@@ -1437,7 +1511,7 @@ function clipsChanged() {
 }
 
 /// Magnet on: close the gaps in order. Off: keep the clip where it was dropped, nudged off any it overlaps.
-function settle(c) { if (ed.snapOff) Clips.fixOverlap(ed.clips, c?.id); else Clips.pack(ed.clips); }
+function settle(c, free = ed.snapOff) { if (free) Clips.fixOverlap(ed.clips, c?.id); else Clips.pack(ed.clips); }
 
 function selectClip(id, seekTo) {
   if (ed.aiming?.id !== id) ed.aiming = null;                 // picking a spot belongs to one clip: leave it behind with the selection
@@ -1469,13 +1543,13 @@ function deleteClip(id) {
   toast(`Removed ${c.name || "clip"}`);
 }
 
-/// Copy of a clip right after the original (same footage, same settings).
-function duplicateClip(id) {
-  const c = clipById(id);
+/// Copy of a clip right after the original (same footage, same settings), or at `at` seconds when given.
+function duplicateClip(id, at, source = clipById(id)) {
+  const c = source;
   if (!c) return;
   snap();
   const copy = { ...c, id: ed.nextClipId++, name: (c.name || "Clip").replace(/ \(\w+\)$/, "") + " (copy)", tr: null };
-  copy.start = Clips.clipEnd(c);
+  copy.start = at ?? Clips.clipEnd(c);
   ed.clips.push(copy);
   ed.selClip = copy.id;
   settle(copy);
@@ -1721,7 +1795,7 @@ function renderSecPanel() {
   d.secPanel.replaceChildren(...[
     el("div", { class: "ed-row" },
       el("button", { class: "btn primary", text: "Split at playhead", title: "Cut the clip under the playhead into two clips (S)", onclick: splitHere }),
-      el("label", { class: "ed-snap", title: "Magnet: clips click together. Off: place them anywhere." },
+      el("label", { class: "ed-snap", title: "Magnet: clips click together. Off: place them anywhere. Hold Alt while dragging to flip it." },
         el("input", { type: "checkbox", checked: !ed.snapOff, onchange: (e) => setMagnet(!e.target.checked) }), " Magnet")),
     el("p", { class: "ed-note", text: ed.clips.length > 1
       ? "Click a clip to select it, drag it to move it, drag its edges to trim. Press S to split at the playhead."
@@ -1731,6 +1805,16 @@ function renderSecPanel() {
     c ? el("b", { text: "Zoom of this clip" }) : null,
     c ? chipGroup(`Zoom (${c.name || "clip"})`, ZOOMS, c.zoom, (v) => { if (c.auto) c.auto.zoom = []; set({ zoom: v }); }) : null,
   ].filter(Boolean));
+}
+
+/// Clip snap and Playhead snap buttons: pressed look and "on / off" in the name.
+function snapLabels() {
+  for (const [b, name, on] of [[ed.dom.snapClipBtn, "Clip snap", ed.snapClips], [ed.dom.snapHeadBtn, "Playhead snap", ed.snapHead], [ed.dom.centerBtn, "Center playhead", ed.center]]) {
+    if (!b) continue;
+    b.setAttribute("aria-pressed", String(on));
+    b.classList.toggle("on", on);
+    const t = b.querySelector("span:not(.ed-ic)"); if (t) t.textContent = `${name} ${on ? "on" : "off"}`;
+  }
 }
 
 function magnetLabel() {
@@ -1744,6 +1828,7 @@ function setMagnet(off) {
   if (!off) snap();
   ed.snapOff = off;
   magnetLabel();
+  snapLabels();
   if (!off) { Clips.pack(ed.clips); clipsChanged(); } else { renderSecPanel(); renderProps(); }
 }
 
@@ -1757,7 +1842,7 @@ function clipDrag(e, c, mode) {
   const room = (endT) => { ed.axisMin = endT + 8; applyAxis(); };  // the track keeps growing ahead of a clip dragged to the right
   const x0 = e.clientX, sc0 = d.tls.scrollLeft, orig = { start: c.start, in: c.in, out: c.out };
   const shift = (cx) => cx - x0 + (d.tls.scrollLeft - sc0);   // pointer travel plus how far the view scrolled meanwhile
-  let lastX = x0;
+  let lastX = x0, lastAlt = e.altKey;
   const bar = e.currentTarget.closest(".ed-sec");
   const was = state();
   let moved = false;
@@ -1769,13 +1854,15 @@ function clipDrag(e, c, mode) {
       b.style.width = pct(Clips.clipLen(x));
     }
   };
-  const stick = (t) => {                                 // magnet on: edges stick to 0, the playhead and other clips' edges
-    if (ed.snapOff) return t;
-    const pins = [0, ed.t, ...ed.clips.filter((k) => k !== c).flatMap((k) => [k.start, Clips.clipEnd(k)])];
-    return pins.find((p) => Math.abs(p - t) < 8 * spp) ?? t;
+  const stick = (t) => {                                 // magnet on: edges stick to 0, the playhead, other edges and the time grid
+    if (!clipSnapOn(lastAlt)) { showSnap(null); return t; }
+    const m = Clips.magnet(snapPins([], c), [t], 0, SNAP_PX * spp, SNAP_STEP, SNAP_STEP / 2);
+    showSnap(m.at);
+    return m.d;
   };
   const onMove = (ev) => {
     lastX = ev.clientX;
+    lastAlt = ev.altKey ?? lastAlt;                      // the edge-scroll timer sends no key state: keep the last one
     const dx = shift(ev.clientX);
     if (!moved && Math.abs(dx) < 4) return;
     if (moved) edge.move(ev.clientX);
@@ -1784,7 +1871,14 @@ function clipDrag(e, c, mode) {
     if (mode === "move") {
       const want = Math.max(0, orig.start + dt);
       room(want + Clips.clipLen(c));
-      if (ed.snapOff) { c.start = want; place(null); return; }
+      if (!magnetOn(lastAlt)) {                          // free placement; Clip snap still clicks its edges to 0.1 s steps and other edges
+        const len = Clips.clipLen(c);
+        const m = clipSnapOn(lastAlt) ? Clips.magnet(snapPins([], c), [want, want + len], 0, SNAP_PX * spp, SNAP_STEP, SNAP_STEP / 2) : { d: 0, at: null };
+        showSnap(m.at);
+        c.start = Math.max(0, want + m.d);
+        place(null);
+        return;
+      }
       const sim = ed.clips.map((k) => ({ ...k }));
       Clips.reorder(sim, c.id, want);
       place(new Map(sim.map((k) => [k.id, k.start])));
@@ -1807,6 +1901,9 @@ function clipDrag(e, c, mode) {
     removeEventListener("pointerup", onUp);
     removeEventListener("pointercancel", onUp);
     document.querySelector(".ed-sec.drag")?.classList.remove("drag");
+    showSnap(null);
+    lastAlt = ev.altKey ?? lastAlt;
+    const free = !magnetOn(lastAlt);
     if (!moved) {                                        // a click: select, playhead to the click
       Object.assign(c, orig);
       const t = clamp((ev.clientX - rect.left) * spp, c.start, Clips.clipEnd(c) - 0.001);
@@ -1815,11 +1912,12 @@ function clipDrag(e, c, mode) {
     }
     if (mode === "move") {
       const want = Math.max(0, orig.start + shift(ev.clientX) * spp);
-      if (ed.snapOff) c.start = want; else Clips.reorder(ed.clips, c.id, want);
+      if (free) c.start = Math.max(0, want + (clipSnapOn(lastAlt) ? Clips.magnet(snapPins([], c), [want, want + Clips.clipLen(c)], 0, SNAP_PX * spp, SNAP_STEP, SNAP_STEP / 2).d : 0));
+      else Clips.reorder(ed.clips, c.id, want);
     }
     ed.axisMin = 0;
     ed.undo.push(was); if (ed.undo.length > 80) ed.undo.shift(); ed.redo = [];
-    settle(c);
+    settle(c, mode === "move" ? free : ed.snapOff);
     clipsChanged();
   };
   // On window, not on the bar: the bar can be redrawn mid-drag and would lose the pointer.
@@ -1994,7 +2092,7 @@ function renderTools() {
     el("div", { class: "ed-row" }, el("button", { class: "btn", text: ed.projectPath ? "Update project" : "Save project", onclick: saveProject })),
     el("p", { class: "ed-note", text: ed.projectPath ? `Project: ${ed.projectName}. Saving updates this same project, it never makes a copy.` : "Not saved yet. Saving creates the project once; after that it updates the same one." }),
     el("p", { class: "ed-note", text: `Length ${fmt(ed.total)} · ${ed.clips.length} clip${ed.clips.length === 1 ? "" : "s"} · ${ed.items.length} item${ed.items.length === 1 ? "" : "s"}.` }),
-    el("p", { class: "ed-note", text: "Keys: Space play · S split · M magnet · Del delete · arrows nudge a picked item · Ctrl+D copy · C zoom crosshair · Ctrl+Z undo · ? all shortcuts." }));
+    el("p", { class: "ed-note", text: "Keys: Space play · S split · M magnet (hold Alt while dragging to flip it) · Del delete · arrows nudge a picked item · Ctrl+D copy · C zoom crosshair · Ctrl+Z undo · ? all shortcuts." }));
 }
 
 // ---------- preview tiles (name + a small live picture of what it does) ----------
@@ -2330,6 +2428,43 @@ function nudgeSelected(dx, dy, big) {
   return true;
 }
 
+/// Ctrl+C / Ctrl+X: remembers the picked items, or the picked clip. Returns whether anything was picked.
+function copyPicked() {
+  const src = pickedItems().filter((i) => !i.cap);
+  if (src.length) { ed.board = { items: src.map((i) => ({ ...i })) }; toast(src.length > 1 ? `Copied ${src.length} items` : "Copied. Move the playhead and press Ctrl+V"); return true; }
+  const c = ed.selClip != null ? clipById(ed.selClip) : null;
+  if (c) { ed.board = { clip: { ...c } }; toast("Copied the clip. Move the playhead and press Ctrl+V"); return true; }
+  toast("Pick a clip or item first, then Ctrl+C");
+  return false;
+}
+
+/// Ctrl+V: the copied clip or items land at the playhead (items keep their spacing and prefer their own track).
+function pasteAtPlayhead() {
+  const b = ed.board;
+  if (!b) { toast("Nothing copied yet: pick a clip or item and press Ctrl+C"); return; }
+  if (b.clip) { duplicateClip(b.clip.id, ed.t, b.clip); return; }
+  if (full()) return;
+  const base = Math.min(...b.items.map((i) => i.start)), made = [];
+  snap();
+  for (const it of b.items) {
+    const len = it.end - it.start, at = ed.t + (it.start - base);
+    const lanes = it.kind === "audio" ? ed.lanes.audio : ed.lanes[it.kind] ?? 1;
+    const free = (lane) => at + len <= ed.total + 0.001 &&
+      !ed.items.some((x) => own(x, it.kind, lane) && x.start < at + len - 0.001 && x.end > at + 0.001);
+    const lane = [it.lane, ...Array.from({ length: lanes }, (_, n) => n)].find((n) => n < lanes && free(n));
+    if (lane == null) { toast("No room at the playhead for a copy. Move it, or free some space on the track"); continue; }
+    const copy = { ...it, id: nextId++, lane, start: at, end: at + len, stuck: false };
+    if (it.media) copy.el = mediaElement(it.media, it.kind === "audio" ? "audio" : "video");
+    ed.items.push(copy);
+    made.push(copy.id);
+  }
+  if (!made.length) { ed.undo.pop(); return; }
+  select(made[made.length - 1]);
+  if (made.length > 1) { ed.multi = new Set(made); ed.selected = null; }
+  renderLanes(); renderProps();
+  toast(made.length > 1 ? `Pasted ${made.length} items` : "Pasted at the playhead");
+}
+
 /// Puts a copy of each picked item right after it (or on the first track with room) and picks the copies.
 function duplicateItems() {
   const src = pickedItems().filter((i) => !i.cap);
@@ -2375,6 +2510,7 @@ function restore(s) {
   ed.snapOff = s.snapOff;
   ed.nextClipId = Math.max(ed.nextClipId, s.nextClipId);
   magnetLabel();
+  snapLabels();
   if (!ed.items.some((i) => i.id === ed.selected)) ed.selected = null;
   ed.multi.clear();
   clipsChanged();
@@ -2765,7 +2901,8 @@ function renderLanes() {
   for (let n = 0; n < ed.lanes.audio; n++) lane("audio", n);
   // One playhead line across all the tracks.
   d.laneHead = el("div", { class: "ed-head ed-lane-head" });
-  const headBox = el("div", { class: "ed-lane-headbox" }, d.laneHead);
+  d.snapLanes = el("div", { class: "ed-snapline" });
+  const headBox = el("div", { class: "ed-lane-headbox" }, d.laneHead, d.snapLanes);
   timelineDrag(d.laneHead, headBox);
   const lanesIn = el("div", { class: "ed-lanes-in" }, ...rows, headBox);
   marquee(lanesIn);
@@ -2848,7 +2985,8 @@ function barDrag(bar, it, track) {
     const group = mode !== "move" ? [it] : inMulti ? [...new Set(pickedItems().flatMap(chainOf))] : chainOf(it);
     const orig = group.map((x) => [x, x.start, x.end]);
     const others = ed.items.filter((x) => x.kind === it.kind && x.lane === it.lane && !group.includes(x));
-    const pins = [ed.t, ...others.flatMap((x) => [x.start, x.end])];
+    const pins = snapPins(group);                         // cross-track: any item or clip edge, the playhead, 0 and the end
+    const tol = SNAP_PX * secPerPx;
     const gs = Math.min(...orig.map((o) => o[1])), ge = Math.max(...orig.map((o) => o[2]));
     let snapped = false;
     // Dragging up or down onto another track of the same kind moves the whole group there.
@@ -2876,10 +3014,9 @@ function barDrag(bar, it, track) {
       const dt = (ev.clientX - x0) * secPerPx;
       if (mode === "move") {
         let d = clamp(dt, -gs, ed.total - ge);
-        const near = ed.snapOff ? 0 : 8 * secPerPx;
-        let best = near;
-        for (const p of pins) for (const edge of [gs + d, ge + d]) if (Math.abs(p - edge) < best) { best = Math.abs(p - edge); d = p - (edge - d); }
-        d = clamp(d, -gs, ed.total - ge);
+        const m = clipSnapOn(ev.altKey) ? Clips.magnet(pins, [gs, ge], d, tol, SNAP_STEP, SNAP_STEP / 2) : { d, at: null };
+        d = clamp(m.d, -gs, ed.total - ge);
+        showSnap(m.at);
         for (const [x, s, en] of orig) { x.start = s + d; x.end = en + d; }
         for (const x of group) {
           const b = ed.dom.lanes.querySelector(`[data-id="${x.id}"]`);
@@ -2889,11 +3026,15 @@ function barDrag(bar, it, track) {
       } else if (mode === "start") {
         // Media: moving the start trims the front, so it can't go before the file's start.
         const lo = it.media ? Math.max(0, s0 - o0) : 0;
-        it.start = clamp(s0 + dt, lo, it.end - 0.2);
+        const m = clipSnapOn(ev.altKey) ? Clips.magnet(pins, [s0 + dt], 0, tol, SNAP_STEP, SNAP_STEP / 2) : { d: s0 + dt, at: null };
+        showSnap(m.at);
+        it.start = clamp(m.d, lo, it.end - 0.2);
         if (it.media) it.offset = o0 + (it.start - s0);
       } else {
         const hi = it.kind === "audio" ? Math.min(ed.total, it.start + len - (it.offset || 0)) : ed.total;
-        it.end = clamp(e0 + dt, it.start + 0.2, hi);
+        const m = clipSnapOn(ev.altKey) ? Clips.magnet(pins, [e0 + dt], 0, tol, SNAP_STEP, SNAP_STEP / 2) : { d: e0 + dt, at: null };
+        showSnap(m.at);
+        it.end = clamp(m.d, it.start + 0.2, hi);
       }
       bar.style.left = pct(it.start);
       bar.style.width = pct(it.end - it.start);
@@ -2903,6 +3044,7 @@ function barDrag(bar, it, track) {
     const up = () => {
       bar.removeEventListener("pointermove", move);
       bar.removeEventListener("pointerup", up);
+      showSnap(null);
       dropEl?.classList.remove("ed-lane-drop");
       if (dropLane != null) {
         const taken = ed.items.some((x) => !group.includes(x) && own(x, it.kind, dropLane) && group.some((g) => x.start < g.end - 0.001 && x.end > g.start + 0.001));
@@ -4282,6 +4424,9 @@ document.addEventListener("keydown", (e) => {
   else if (mod && key === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if (mod && key === "y") { e.preventDefault(); redo(); }
   else if (mod && key === "a") { e.preventDefault(); ed.multi = new Set(ed.items.map((i) => i.id)); ed.selected = null; ed.selClip = null; renderLanes(); renderProps(); toast(`Picked all ${ed.multi.size} items`); }
+  else if (mod && key === "c") { e.preventDefault(); copyPicked(); }
+  else if (mod && key === "x") { e.preventDefault(); if (copyPicked()) (ed.selClip != null && ed.selected == null && !ed.multi.size ? deleteClip(ed.selClip) : deleteSelected()); }
+  else if (mod && key === "v") { e.preventDefault(); pasteAtPlayhead(); }
   else if (mod && key === "d") { e.preventDefault(); if (!duplicateItems() && ed.selClip != null) duplicateClip(ed.selClip); }
   else if (mod && key === "s") { e.preventDefault(); if (!ed.dom.save.disabled) ed.dom.save.click(); }
   else if (mod && key === "e") { e.preventDefault(); ed.dom.exportBtn.click(); }
@@ -4297,6 +4442,8 @@ document.addEventListener("keydown", (e) => {
     if (dx) seek(clamp(ed.t + dx * (e.shiftKey ? 1 : 0.1), 0, ed.total));
     else cutJump(dy);
   }
+  else if (e.key === "[" || e.key === "]") { e.preventDefault(); edgeJump(e.key === "[" ? -1 : 1); }
+  else if (e.key === "\\") { e.preventDefault(); zoomFit(); toast("Whole project fits the timeline"); }
   else if (e.key === "Home") { e.preventDefault(); seek(0); }
   else if (e.key === "End") { e.preventDefault(); seek(ed.total); }
   else if (e.key === "," || e.key === ".") { e.preventDefault(); seek(clamp(ed.t + (e.key === "," ? -1 : 1) / FRAME_FPS, 0, ed.total)); }
@@ -4311,10 +4458,10 @@ document.addEventListener("keydown", (e) => {
 const FRAME_FPS = 30;   // "," and "." step one frame at a typical 30 fps
 
 const KEYS = [
-  ["Playback", [["Space", "Play / pause"], ["← →", "Step 0.1 s (Shift: 1 s)"], [", .", "Back / forward one frame"], ["↑ ↓", "Jump to the previous / next cut"], ["Home End", "Go to start / end"]]],
-  ["Editing", [["S", "Split at the playhead"], ["Delete", "Remove the picked item or clip"], ["Ctrl D", "Copy the picked items"], ["Ctrl A", "Pick every item"], ["Esc", "Put everything down"], ["C", "Show / hide the zoom crosshair on the preview"], ["Ctrl Z / Ctrl Shift Z", "Undo / redo"], ["M", "Magnet on / off"]]],
+  ["Playback", [["Space", "Play / pause"], ["← →", "Step 0.1 s (Shift: 1 s)"], [", .", "Back / forward one frame"], ["↑ ↓", "Jump to the previous / next cut"], ["Home End", "Go to start / end"], ["[ ]", "Jump to the previous / next edge on any track"]]],
+  ["Editing", [["S", "Split at the playhead"], ["Delete", "Remove the picked item or clip"], ["Ctrl C / X / V", "Copy / cut / paste the picked clip or items at the playhead"], ["Ctrl D", "Duplicate right after the original"], ["Ctrl A", "Pick every item"], ["Esc", "Put everything down"], ["C", "Show / hide the zoom crosshair on the preview"], ["Ctrl Z / Ctrl Shift Z", "Undo / redo"], ["M", "Magnet on / off"]]],
   ["On the picture", [["← → ↑ ↓", "Nudge the picked item 1 px (Shift: 1%)"], ["Drag", "Move it · drag the corner to resize"]]],
-  ["Timeline", [["Drag on empty space", "Pick every item the box touches"], ["Shift / Ctrl click", "Add or remove one from the picked set"], ["+ −", "Zoom the timeline"]]],
+  ["Timeline", [["Drag on empty space", "Pick every item the box touches"], ["Shift / Ctrl click", "Add or remove one from the picked set"], ["+ −", "Zoom the timeline"], ["Ctrl + wheel", "Zoom around the pointer"], ["\\", "Fit the whole project in view"], ["Alt + drag", "Flip Clip snap, Playhead snap or Magnet for that one drag"]]],
   ["Project", [["Ctrl S", "Save the project"], ["Ctrl E", "Open the export menu"], ["F", "Full screen"], ["?", "This list"]]],
 ];
 

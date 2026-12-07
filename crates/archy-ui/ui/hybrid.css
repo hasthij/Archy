@@ -603,13 +603,18 @@ html:root[data-theme="dark"][data-oled="1"] {
 .ed-sec { position: absolute; user-select: none; touch-action: none; }
 .ed-sec.drag { opacity: .85; z-index: 3; box-shadow: 0 6px 18px rgb(0 0 0 / .5); cursor: grabbing; }
 .ed-sec.ed-extra { background: color-mix(in srgb, #9aa4b2 22%, transparent); border-color: color-mix(in srgb, #9aa4b2 55%, transparent); }
-/* Edge handles: wide hit area (reaches 6px past the bar so the cut between two clips is grabbable), always a visible grip. */
-.ed-trimh { position: absolute; top: -2px; bottom: -2px; width: 22px; max-width: 40%; cursor: ew-resize; z-index: 2; background: hsl(var(--h,215) 70% 58% / .85); display: flex; align-items: center; justify-content: center; }
-.ed-trimh.l { left: -6px; border-radius: 0; }
-.ed-trimh.r { right: -6px; border-radius: 0; }
-.ed-trimh::after { content: ""; width: 4px; height: 22px; border-radius: 3px; background: rgb(255 255 255 / .55); transition: background .12s, height .12s; }
-.ed-trimh:hover::after, .ed-sec.on .ed-trimh::after { background: #fff; height: 30px; }
-.ed-trimh:hover, .ed-sec.on .ed-trimh { background: hsl(var(--h,215) 80% 66%); }
+/* Edge handles: wide hit area (reaches 6px past the bar so the cut between two clips is grabbable); drawn as a square bracket [ ] on a slim bar. */
+.ed-trimh { position: absolute; top: -2px; bottom: -2px; width: 22px; max-width: 40%; cursor: ew-resize; z-index: 2; }
+.ed-trimh.l { left: -6px; }
+.ed-trimh.r { right: -6px; }
+.ed-trimh::before { content: ""; position: absolute; top: 0; bottom: 0; width: 12px; background: hsl(var(--h,215) 70% 58% / .9); transition: background .12s; }
+.ed-trimh.l::before { left: 0; border-radius: 4px 0 0 4px; }
+.ed-trimh.r::before { right: 0; border-radius: 0 4px 4px 0; }
+.ed-trimh::after { content: ""; position: absolute; top: 50%; width: 5px; height: 20px; margin-top: -10px; box-sizing: border-box; border: 2.5px solid rgb(255 255 255 / .7); border-radius: 2px; transition: border-color .12s, height .12s, margin-top .12s; }
+.ed-trimh.l::after { left: 3px; border-right: 0; }
+.ed-trimh.r::after { right: 3px; border-left: 0; }
+.ed-trimh:hover::after, .ed-sec.on .ed-trimh::after { border-color: #fff; height: 28px; margin-top: -14px; }
+.ed-trimh:hover::before, .ed-sec.on .ed-trimh::before { background: hsl(var(--h,215) 80% 66%); }
 .ed-main-track .ed-sec { overflow: visible; }
 .ed-empty { padding: 14px; text-align: center; }
 .ed-thumb-add { left: 4px; right: auto; }
@@ -620,8 +625,8 @@ html:root[data-theme="dark"][data-oled="1"] {
 .ed-tlin { --tw: 900px; width: calc(158px + var(--tw)); min-width: 100%; display: flex; flex-direction: column; gap: 6px; position: relative; }
 .ed-tlin .ed-tl { grid-template-columns: 150px var(--tw); }
 .ed-tlin .ed-tl > :first-child { position: sticky; left: 0; z-index: 6; background: var(--p1); align-self: stretch; }
-.ed-ruler { position: relative; height: 22px; cursor: pointer; touch-action: none; border-bottom: 1px solid var(--ln2); }
-.ed-tick { position: absolute; top: 0; bottom: 0; padding-left: 4px; border-left: 1px solid var(--ln2); font: 10px/22px var(--mono); color: var(--mu); pointer-events: none; }
+.ed-ruler { user-select: none; -webkit-user-select: none; position: relative; height: 22px; cursor: pointer; touch-action: none; border-bottom: 1px solid var(--ln2); }
+.ed-tick { user-select: none; -webkit-user-select: none; position: absolute; top: 0; bottom: 0; padding-left: 4px; border-left: 1px solid var(--ln2); font: 10px/22px var(--mono); color: var(--mu); pointer-events: none; }
 .ed-ruler-row { position: sticky; top: 0; z-index: 7; background: var(--p1); }
 
 /* ---------- Lab port (design-lab/editor-capcut-lab.html): padded rounded cards, 6px splitters ---------- */
@@ -757,6 +762,10 @@ html:root[data-theme="dark"][data-oled="1"] {
 .ed-stage.idle:fullscreen { cursor: none; }
 .ed-fshint { font-size: 12px; color: #fff; background: rgba(0,0,0,.55); padding: 4px 8px; border-radius: 6px; }
 .ed-fsbar .btn { background: rgba(0,0,0,.7); color: #fff; border: 1px solid rgba(255,255,255,.35); }
+
+/* Magnet guide: a thin accent line at the time an edge just clicked to */
+.ed-snapline { position: absolute; top: -6px; bottom: -6px; width: 1px; margin-left: -.5px; background: var(--accent); box-shadow: 0 0 6px var(--accent); pointer-events: none; z-index: 5; display: none; }
+.ed-snapline.on { display: block; }
 
 /* Playhead: grab the line (wide invisible hit area) or the knob on the ruler */
 .ed-lane-head { pointer-events: auto; cursor: ew-resize; z-index: 6; }

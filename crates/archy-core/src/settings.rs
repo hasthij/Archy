@@ -72,6 +72,8 @@ pub struct Settings {
     pub skipped_version: String,
     /// The version whose "What's new" guide the user has seen.
     pub whats_new_seen: String,
+    /// How many times the guide has popped up on its own (it stops after 2, whatever the version).
+    pub whats_new_shown: u32,
     /// Put each new clip on the clipboard, ready to paste into Discord.
     pub copy_after_save: bool,
     /// Keep Archy on efficiency cores at low priority so the game keeps the fast cores.
@@ -275,6 +277,7 @@ impl Default for Settings {
             check_updates: true,
             skipped_version: String::new(),
             whats_new_seen: String::new(),
+            whats_new_shown: 0,
             copy_after_save: true,
             efficiency_mode: true,
             audio_everything: true,
@@ -575,6 +578,7 @@ mod tests {
         assert_eq!(Settings::default().whats_new_seen, "");
         let old: Settings = serde_json::from_str("{\"fps\":60}").unwrap();
         assert_eq!(old.whats_new_seen, "");
+        assert_eq!(old.whats_new_shown, 0);
     }
 
     #[test]

@@ -83,6 +83,19 @@ assert.deepStrictEqual(C.byStart(m).map((c) => c.start), [0, 4, 8]);
 C.reorder(m, 3, 100);
 assert.deepStrictEqual(C.byStart(m).map((c) => c.id), [1, 2, 3]);
 
+// magnet: pins beat the time grid, the nearest edge wins, nothing close leaves the shift alone
+const near = (r, d, at) => { assert.ok(Math.abs(r.d - d) < 1e-9, `shift ${r.d} != ${d}`); assert.strictEqual(r.at, at); };
+near(C.magnet([5, 9], [4.9], 0, 0.3, 1), 0.1, 5);          // a pin 0.1 s away
+near(C.magnet([], [7.2], 0, 0.3, 1), -0.2, 7);              // no pins: whole-second grid
+near(C.magnet([7.3], [7.1], 0, 0.3, 1), 0.2, 7.3);          // a pin wins over the nearer grid tick
+near(C.magnet([], [7.5], 0, 0.3, 1), 0, null);              // too far from everything
+near(C.magnet([10], [2, 6.8], 3, 0.3, 0), 3.2, 10);         // the end edge (6.8+3) lands on 10, the group shifts with it
+near(C.magnet([], [3.04], 0, 0.3, 0.1, 0.05), -0.04, 3);       // quantiser: lands on the nearest 0.1 s
+near(C.magnet([], [3.06], 0, 0.3, 0.1, 0.05), 0.04, 3.1);
+near(C.magnet([3.5], [3.04], 0, 0.3, 0.1, 0.05), -0.04, 3);     // far from the pin: still quantised
+near(C.magnet([3.12], [3.04], 0, 0.3, 0.1, 0.05), 0.08, 3.12);  // an edge pin beats the 0.1 s grid
+near(C.magnet([], [3], 0.2, 0.3, 0), 0.2, null);            // no grid step: free
+near(C.magnet([4, 6], [5.1], 0, 2, 0), 0.9, 6);             // equal-ish: nearest pin wins (6 is 0.9, 4 is 1.1)
 // speed changes timeline length, not media range
 const s = mk(1, 0, 8, 0); C.setSpeed(s, 2);
 assert.strictEqual(C.clipLen(s), 4);

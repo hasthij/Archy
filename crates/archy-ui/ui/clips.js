@@ -298,6 +298,18 @@
     return clips;
   }
 
+  /// Magnet: shift `d` so one of the dragged `edges` (each moved by `d`) lands on a pin within `tol` seconds.
+  /// Pins (other edges, playhead, 0) win; with none close, an edge lands on the nearest multiple of `step` (the ruler's time grid).
+  /// `gridTol` is how close the grid pulls (half a step makes it a plain quantiser).
+  /// Returns the new shift and the time snapped to (`at`, null when nothing was close).
+  function magnet(pins, edges, d, tol, step, gridTol = tol) {
+    let best = null;
+    const tryAt = (t, p, within = tol) => { const gap = Math.abs(p - t); if (gap < within && (!best || gap < best.gap)) best = { gap, shift: p - t, at: p }; };
+    for (const e of edges) for (const p of pins) tryAt(e + d, p);
+    if (!best && step > 0) for (const e of edges) tryAt(e + d, Math.round((e + d) / step) * step, gridTol);
+    return best ? { d: d + best.shift, at: best.at } : { d, at: null };
+  }
+
   /// Magnet on, dragging clip `id` to timeline position `dragStart`: it is inserted by midpoint, then all repack.
   function reorder(clips, id, dragStart) {
     const c = clips.find((x) => x.id === id);
@@ -468,6 +480,6 @@
     return { ok: true, start: Math.min(...recs.map((c) => c.in)), end: Math.max(...recs.map((c) => c.out)), sections, extras };
   }
 
-  const api = { hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, split, trimLeft, trimRight, setSpeed, gaps };
+  const api = { hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -1721,7 +1721,7 @@ function voiceEngineCard() {
 /// switch, and how to try them. `Show me` jumps to the card and highlights it.
 function whatsNewDialog() {
   $("#upd-back")?.remove();
-  const close = () => { back.remove(); if (settings.whats_new_seen !== appVersion) save({ whats_new_seen: appVersion }, "Guide saved"); };
+  const close = () => { back.remove(); };
   const step = (n, title, text) => el("li", { class: "wn-step" },
     el("span", { class: "wn-n", text: String(n) }), el("div", {}, el("b", { text: title }), el("p", { class: "sub", text })));
   const choice = (name, text) => el("li", {}, el("b", { text: name + ": " }), text);
@@ -1765,11 +1765,16 @@ function whatsNewDialog() {
   box.querySelector(".primary").focus();
 }
 
-/// Once per version: existing users get the guide after updating; new users
-/// (still in the welcome tour) just have it marked as seen.
+/// The guide pops up on its own at most twice in total, whatever the version. Someone who already
+/// saw it before (a version is recorded) has used one of the two; new users (still in the welcome
+/// tour) never get it.
+const WHATS_NEW_MAX = 2;
 function maybeWhatsNew() {
-  if (!appVersion || settings.whats_new_seen === appVersion) return;
-  if (!settings.onboarded || $("#welcome")) { save({ whats_new_seen: appVersion }, ""); return; }
+  if (!appVersion) return;
+  const shown = Math.max(settings.whats_new_shown || 0, settings.whats_new_seen ? 1 : 0);
+  if (shown >= WHATS_NEW_MAX) return;
+  if (!settings.onboarded || $("#welcome")) { save({ whats_new_shown: WHATS_NEW_MAX, whats_new_seen: appVersion }, ""); return; }
+  save({ whats_new_shown: shown + 1, whats_new_seen: appVersion }, "");
   whatsNewDialog();
 }
 
