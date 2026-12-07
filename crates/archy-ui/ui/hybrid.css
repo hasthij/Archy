@@ -481,6 +481,7 @@ html:root[data-theme="dark"][data-oled="1"] {
 .cap-opt .ed-progress i { display: block; height: 100%; width: 0; background: var(--acc); transition: width .3s; }
 .cap-spk { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--ln2); background: var(--p1); }
 .cap-spk .ed-lane-title { width: 100%; }
+.cap-name { width: 100%; font-weight: 600; }
 .ed-lane-clear { width: 20px; height: 20px; margin-left: 4px; padding: 0; display: inline-grid; place-items: center; border: 0; border-radius: var(--radius, 0); background: none; color: var(--mu); cursor: pointer; vertical-align: middle; }
 .ed-lane-clear svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.8; }
 .ed-lane-clear:hover { background: #e5484d33; color: #ff6b6b; }

@@ -1184,7 +1184,7 @@ fn captions_cancel() {
 }
 
 /// Writes captions for part of a clip (`archy.exe --captions`, low priority, its own process).
-/// Refused while a game is being recorded so a recording is never slowed.
+/// While a game is being recorded it answers "recording" unless `force` is set, so a recording is only slowed when the user agrees.
 #[tauri::command]
 async fn captions_generate(
     clip: String,
@@ -1195,9 +1195,11 @@ async fn captions_generate(
     speakers: bool,
     people: Option<u32>,
     progress: tauri::ipc::Channel<serde_json::Value>,
+    force: Option<bool>,
 ) -> Result<(), String> {
-    if get_status().state == "recording" {
-        return Err("Captions can't run while a game is being recorded. Try again once the game is closed.".into());
+    // "recording" is a code the editor answers with a confirm box; with `force` the job runs anyway (still low priority).
+    if get_status().state == "recording" && !force.unwrap_or(false) {
+        return Err("recording".into());
     }
     let whisper = captions::whisper_dir(&model).ok_or("that caption model isn't downloaded yet")?;
     let (seg, emb) = if speakers { captions::speaker_models().map(|(a, b)| (a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned())).unwrap_or(("-".into(), "-".into())) } else { ("-".into(), "-".into()) };

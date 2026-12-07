@@ -52,7 +52,7 @@ function textFont(it, H) { return `${it.italic ? "italic " : ""}${it.bold === fa
 /// Size of an item in clip pixels.
 /// What is drawn for a text item: captions can carry the speaker's name.
 function shownText(it) {
-  let s = it.text;
+  let s = it.upper ? it.text.toUpperCase() : it.text;
   if (it.cap && ed?.cap.label) { const n = ed.cap.spk[it.speaker]?.name || `User ${it.speaker + 1}`; s = `${n}: ${it.text}`; }
   return it._frac != null && it._frac < 1 ? s.slice(0, Math.ceil(s.length * it._frac)) : s;
 }
@@ -85,7 +85,13 @@ const AN_IN = [["none", "None"], ["fade", "Fade"], ["slideL", "Slide from left"]
   ["swing", "Swing"], ["bounce", "Bounce"], ["glitch", "Glitch"], ["whip", "Whip"], ["stretch", "Stretch"], ["skew", "Skew"], ["roll", "Roll"], ["flash", "Flash"], ["tilt", "Tilt"], ["jello", "Jelly"],
   ["swirl", "Swirl"], ["whirl", "Whirl zoom"], ["slam", "Slam"], ["punch", "Punch"], ["rubber", "Rubber"], ["shake", "Shake"], ["twist", "Twist"], ["slideBlur", "Slide blur"],
   ["dolly", "Dolly"], ["shutter", "Shutter"], ["cinematic", "Cinematic"], ["fall", "Fall"], ["beat", "Heartbeat"], ["strobe", "Strobe"], ["ghost", "Ghost"], ["stomp", "Stomp"],
-  ["pendulum", "Pendulum"], ["wobble", "Wobble"]];
+  ["pendulum", "Pendulum"], ["wobble", "Wobble"],
+  ["zoomBlur", "Zoom blur"], ["land", "Land"], ["spring", "Spring"], ["unfold", "Unfold"], ["curtain", "Curtain"], ["diagL", "Diagonal in"], ["diagR", "Diagonal back"],
+  ["cornerSpin", "Corner spin"], ["flipBack", "Flip back"], ["tornado", "Tornado"], ["springL", "Spring slide"], ["springU", "Spring rise"], ["vhs", "VHS"],
+  ["flicker", "Neon flicker"], ["mosaic", "Mosaic"], ["dizzy", "Dizzy"], ["lightspeed", "Light speed"], ["drift", "Drift"], ["squash", "Squash"],
+  ["tada", "Tada"], ["rotateIn", "Rotate in"], ["grow", "Grow"], ["shrink", "Shrink"], ["heatwave", "Heat wave"], ["glow", "Glow"], ["ripple", "Ripple"],
+  ["slinky", "Slinky"], ["snap", "Snap"], ["fan", "Fan"], ["cannon", "Cannon"], ["scatter", "Scatter"], ["hinge", "Hinge"], ["vortex", "Vortex"],
+  ["peek", "Peek"], ["gravity", "Gravity"], ["bloom", "Bloom"], ["static", "Static"], ["zigzag", "Zigzag"], ["trampoline", "Trampoline"]];
 const AN_EASE = [["smooth", "Smooth"], ["inout", "In-out"], ["linear", "Linear"], ["back", "Overshoot"], ["elastic", "Elastic"], ["bounce", "Bounce"]];
 const AN_DEFAULT = { in: "none", out: "none", inDur: 0.6, outDur: 0.6, inDelay: 0, outDelay: 0, ease: "smooth", dist: 30, loop: "none", speed: 1, strength: 50 };
 /// An item's animation with defaults filled in. Older projects stored one `delay` (the start delay).
@@ -149,6 +155,45 @@ function animState(o, lt, len, W) {
     else if (kind === "pendulum") { s.rt += r * 0.9 * Math.cos(r * 6); s.op *= Math.min(1, e * 4); }
     else if (kind === "wobble") { s.rt += r * 0.3 * Math.sin(r * 20); s.sx *= 1 + r * 0.15 * Math.sin(r * 20); s.op *= Math.min(1, e * 4); }
     else if (kind === "jello") { s.sx *= 1 + r * 0.5 * Math.sin(r * 14); s.sy *= 1 - r * 0.4 * Math.sin(r * 14); s.op *= Math.min(1, e * 3); }
+    else if (kind === "zoomBlur") { s.sc *= 1 + 0.5 * r; s.bl = 18 * r; s.op *= Math.min(1, e * 2); }
+    else if (kind === "land") { s.ty -= (1 - EASE.bounce(e)) * D * 0.9; s.op *= Math.min(1, e * 5); }
+    else if (kind === "spring") { s.sc *= Math.max(0.01, EASE.elastic(e)); s.op *= Math.min(1, e * 4); }
+    else if (kind === "unfold") { s.sy *= Math.max(0.02, e); s.sx *= 0.6 + 0.4 * e; s.op *= Math.min(1, e * 2); }
+    else if (kind === "curtain") { s.sx *= Math.max(0.02, e); s.op *= Math.min(1, e * 3); }
+    else if (kind === "diagL") { s.tx -= r * D; s.ty += r * D * 0.56; s.op *= Math.min(1, e * 3); }
+    else if (kind === "diagR") { s.tx += r * D; s.ty -= r * D * 0.56; s.op *= Math.min(1, e * 3); }
+    else if (kind === "cornerSpin") { s.rt += r * Math.PI * 0.5; s.tx -= r * D * 0.5; s.ty += r * D * 0.3; s.op *= e; }
+    else if (kind === "flipBack") { s.sx *= Math.max(0.001, Math.abs(Math.cos(r * Math.PI))); s.op *= Math.min(1, e * 3); }
+    else if (kind === "tornado") { s.rt += r * Math.PI * 4; s.sc *= Math.max(0.01, e); s.bl = 6 * r; s.op *= Math.min(1, e * 2); }
+    else if (kind === "springL") { s.tx -= r * D * Math.cos(r * 10); s.op *= Math.min(1, e * 6); }
+    else if (kind === "springU") { s.ty += r * D * 0.56 * Math.cos(r * 10); s.op *= Math.min(1, e * 6); }
+    else if (kind === "vhs") { const n = noise(Math.floor(lt * 24) + 7); s.tx += (n - 0.5) * D * 0.3 * r; s.br = 1 + r * 0.5 * n; s.sy *= 1 + r * (n - 0.5) * 0.3; s.op *= 1 - r * 0.4 * (1 - n); }
+    else if (kind === "flicker") { if (r > 0.04) s.op *= noise(Math.floor(lt * 20) + 3) > 0.4 ? 1 : 0.15; s.br = 1 + r * 0.8; }
+    else if (kind === "mosaic") { s.bl = 10 * r; s.br = 1 + 0.3 * r; s.sc *= 1 + 0.05 * r; s.op *= 0.3 + 0.7 * e; }
+    else if (kind === "dizzy") { s.rt += Math.sin(r * 18) * r * 0.5; s.sc *= 0.8 + 0.2 * e; s.op *= Math.min(1, e * 3); }
+    else if (kind === "lightspeed") { s.tx -= r * D * 4; s.sx *= 1 + r * 3; s.bl = 24 * r; s.op *= Math.min(1, e * 3); }
+    else if (kind === "drift") { s.tx += r * D * 0.25; s.ty -= r * D * 0.1; s.bl = 4 * r; s.op *= e; }
+    else if (kind === "squash") { s.sy *= 1 - 0.6 * r * Math.abs(Math.sin(r * 8)); s.sx *= 1 + 0.3 * r * Math.abs(Math.sin(r * 8)); s.op *= Math.min(1, e * 4); }
+    else if (kind === "tada") { s.sc *= 0.9 + 0.1 * e; s.rt += Math.sin(r * 24) * 0.15 * r; s.op *= Math.min(1, e * 4); }
+    else if (kind === "rotateIn") { s.rt -= r * Math.PI / 2; s.op *= e; }
+    else if (kind === "grow") { s.sc *= Math.max(0.01, e); }
+    else if (kind === "shrink") { s.sc *= 1 + 3 * r; s.op *= Math.min(1, e * 3); }
+    else if (kind === "heatwave") { s.rt += Math.sin(r * 30) * 0.03 * r; s.sx *= 1 + Math.sin(r * 30) * 0.05 * r; s.bl = 5 * r; s.op *= e; }
+    else if (kind === "glow") { s.br = 1 + r * 2; s.bl = 10 * r; s.op *= e; }
+    else if (kind === "ripple") { s.sc *= 1 + 0.1 * r * Math.sin(r * 25); s.op *= e; }
+    else if (kind === "slinky") { s.ty -= D * 0.5 * r; s.sy *= 1 + 0.4 * r * Math.sin(r * 14); s.op *= Math.min(1, e * 4); }
+    else if (kind === "snap") { s.sc *= 1 + 0.3 * r; s.rt += 0.15 * r; s.op *= Math.min(1, e * 6); }
+    else if (kind === "fan") { s.rt -= r * 1.2; s.tx -= r * D * 0.3; s.ty += r * D * 0.3; s.sc *= 0.5 + 0.5 * e; s.op *= Math.min(1, e * 3); }
+    else if (kind === "cannon") { s.tx -= r * D * 2; s.ty += r * D * 1.2; s.sc *= 0.4 + 0.6 * e; s.rt -= r * 3; s.op *= Math.min(1, e * 4); }
+    else if (kind === "scatter") { const n = noise(Math.floor(lt * 30) + 11); s.tx += (n - 0.5) * D * 1.4 * r; s.ty += (noise(n * 31) - 0.5) * D * 0.8 * r; s.rt += (n - 0.5) * 2 * r; s.op *= e; }
+    else if (kind === "hinge") { s.rt += r * 0.9 * Math.cos(r * 5); s.ty += r * D * 0.4; s.op *= Math.min(1, e * 3); }
+    else if (kind === "vortex") { const a = r * Math.PI * 3; s.tx += Math.cos(a) * r * D * 0.6; s.ty += Math.sin(a) * r * D * 0.4; s.rt += a; s.sc *= Math.max(0.01, e); s.op *= Math.min(1, e * 3); }
+    else if (kind === "peek") { s.ty += r * D * 0.56; s.sy *= 1 - 0.1 * r; s.op *= Math.min(1, e * 6); }
+    else if (kind === "gravity") { s.ty -= r * r * D * 1.6; s.op *= Math.min(1, e * 5); }
+    else if (kind === "bloom") { s.sc *= Math.max(0.01, EASE.back(e)); s.rt -= r * 0.5; s.br = 1 + r * 0.8; s.op *= Math.min(1, e * 3); }
+    else if (kind === "static") { const n = noise(Math.floor(lt * 30) + 5); s.op *= r > 0.04 && n < r ? 0.1 : 1; s.br = 1 + r * 0.6 * n; s.tx += (n - 0.5) * D * 0.05 * r; }
+    else if (kind === "zigzag") { s.tx -= r * D * 0.8; s.ty += Math.sin(r * 14) * r * D * 0.2; s.op *= Math.min(1, e * 4); }
+    else if (kind === "trampoline") { s.ty -= Math.abs(Math.sin(r * 10)) * r * D * 0.5; s.sy *= 1 + 0.1 * r * Math.sin(r * 10); s.op *= Math.min(1, e * 6); }
   };
   // Start animation: waits `inDelay`, then plays for `inDur`. End animation: finishes `outDelay`
   // before the item goes away, and lasts `outDur`.
@@ -751,6 +796,18 @@ const CAP_SPEED = { tiny: 0.3, base: 0.7, small: 2, parakeet: 0.4, parakeet110: 
 const CAP_COLORS = ["#FFFFFF", "#FFE14D", "#4DD8FF", "#FF8A5C", "#7CFF8F", "#C78CFF"];
 const mmss = (s) => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
+/// One-click caption looks: what each changes on a speaker (anything not listed goes back to plain).
+const CAP_PLAIN = { bold: true, italic: false, shadow: false, outline: true, outlineColor: "#000000", outlineW: 0.14, bg: "", spacing: 0, upper: false, align: "center" };
+const CAP_LOOKS = [
+  ["Classic", {}],
+  ["Bold pop", { upper: true, outlineW: 0.2, shadow: true, spacing: 0.02 }],
+  ["Boxed", { outline: false, bg: "#000000B3" }],
+  ["Clean", { bold: false, outline: false, shadow: true }],
+  ["Neon", { upper: true, outlineColor: "#7A3CFF", outlineW: 0.22, shadow: true, spacing: 0.04 }],
+  ["Comic", { upper: true, italic: true, outlineW: 0.26, outlineColor: "#000000" }],
+  ["Subtitle", { bold: false, outline: false, bg: "#000000CC", spacing: 0.01 }],
+  ["Retro", { upper: true, outline: false, shadow: true, bg: "#FFE14DE6", color: "#1A1A1A", spacing: 0.06 }],
+];
 function capSpeaker(n) {
   const c = ed.cap;
   while (c.spk.length <= n) {
@@ -762,11 +819,26 @@ function capSpeaker(n) {
 function styleCaption(it) {
   const sp = capSpeaker(it.speaker);
   // Lines that overlap in time (people talking over each other) stack upward instead of printing on top of each other.
-  Object.assign(it, { font: sp.font, size: sp.size, color: sp.color, outline: true });
+  Object.assign(it, {
+    font: sp.font, size: sp.size, color: sp.color, outline: sp.outline !== false,
+    bold: sp.bold !== false, italic: !!sp.italic, shadow: !!sp.shadow, upper: !!sp.upper,
+    outlineColor: sp.outlineColor || undefined, outlineW: sp.outlineW ?? undefined, bg: sp.bg || null, spacing: sp.spacing || 0, align: sp.align || "center",
+  });
   // A caption dragged by hand stays where it was put until its speaker's position is changed.
   if (!it.moved) Object.assign(it, { y: clamp(sp.y - (it.rank || 0) * sp.size * 1.3, 0.04, 0.96), x: sp.x ?? 0.5 });
 }
 const capItems = () => ed.items.filter((i) => i.cap);
+/// Chips that redraw the Captions panel (chipGroup redraws the Properties panel).
+function chipGroup2(label, options, current, pick) {
+  return el("div", { class: "chips ed-chips", role: "group", "aria-label": label },
+    options.map(([value, text]) => el("button", { class: "chip", "aria-pressed": String(value === current), onclick: () => pick(value) }, text)));
+}
+/// Gives speaker `n` a one-click look (colour changes only when the look names one).
+function applyCapLook(n, look) {
+  const sp = capSpeaker(n);
+  Object.assign(sp, CAP_PLAIN, look);
+  applySpeaker(n);
+}
 function applySpeaker(n, resetPos) { for (const it of capItems()) if (it.speaker === n) { if (resetPos) it.moved = false; styleCaption(it); } ed.dirty = true; }
 
 function addCaption() {
@@ -832,6 +904,7 @@ async function generateCaptions(scope) {
   renderCaptions();
   const timer = setInterval(updateCapBars, 500);
   c.err = null;
+  c.force = false;
   const tr = mine.info.tracks, mic = tr.indexOf("Microphone"), dis = tr.indexOf("Discord"), all = mine.ev >= 0 ? mine.ev : 0;
   const detect = c.detect && !!c.status.speakers;
   // With separate tracks the answer to "who is talking" is partly known: your mic is you, Discord is everyone else.
@@ -846,14 +919,26 @@ async function generateCaptions(scope) {
     const from = rc.in, span = rc.out - rc.in, share = (rc.out - rc.in) / len, base = done;
     const runJob = async (job, k, n) => {
       let lines = null, err = null;
-      const ch = new tauri.core.Channel();
-      ch.onmessage = (m) => {
-        if (m.step === "progress") { c.run.frac = base + share * (k + m.frac) / n; c.run.stage = m.stage || c.run.stage; updateCapBars(); }
-        else if (m.step === "done") lines = m.lines;
-        else if (m.step === "error") err = m.message;
+      // A fresh channel per call: the first call is refused while a game records, which closes its channel for good.
+      const call = () => {
+        const ch = new tauri.core.Channel();
+        ch.onmessage = (m) => {
+          if (m.step === "progress") { c.run.frac = base + share * (k + m.frac) / n; c.run.stage = m.stage || c.run.stage; updateCapBars(); }
+          else if (m.step === "done") lines = m.lines;
+          else if (m.step === "error") err = m.message;
+        };
+        return invoke("captions_generate", { clip: rc.media.path, track: job.track, start: from, len: span, model: c.model, speakers: job.speakers, people: job.people, progress: ch, force: !!c.force });
       };
       try {
-        await invoke("captions_generate", { clip: rc.media.path, track: job.track, start: from, len: span, model: c.model, speakers: job.speakers, people: job.people, progress: ch });
+        try { await call(); }
+        catch (e) {
+          if (String(e) !== "recording" || c.force) throw e;
+          // A game is being recorded: captions run at the lowest priority but can still cost some FPS, so ask first.
+          const ok = await new Promise((res) => askConfirm("A game is being recorded", "Captions run at the lowest priority but can still lower your FPS while you play. Run them now anyway?", "Run anyway", () => res(true), () => res(false)));
+          if (!ok) throw "stopped";
+          c.force = true;
+          await call();
+        }
       } catch (e) { err = String(e); }
       return { lines, err };
     };
@@ -922,6 +1007,11 @@ function renderCaptions() {
   else if (!st.engine) kids.push(el("p", { class: "ed-note", text: "The speech engine files are missing. Update or reinstall Archy to get them." }));
   else {
     const have = !!st[c.model] && (!c.detect || st.speakers);
+    // Always shown (before and after generating): captions with or without "User 1:" in front.
+    kids.push(el("label", { class: "ed-check" },
+      (() => { const b = el("input", { type: "checkbox" }); b.checked = !!c.label; b.addEventListener("change", () => { c.label = b.checked; ed.dirty = true; renderLanes(); renderProps(); renderCaptions(); }); return b; })(),
+      "Show speaker names (User 1, User 2…) on the video and in the subtitle file"),
+      el("p", { class: "ed-note", text: c.label ? "Each caption starts with the speaker's name, like \"User 1: hello\". Rename a speaker after generating to change it. Turn this off to show only the words." : "Only the words show, no names. Turn this on to put each speaker's name before their captions." }));
     if (c.dl || c.run) {
       d.capBar = el("i");
       d.capNote = el("span", { class: "sm" });
@@ -964,9 +1054,23 @@ function renderCaptions() {
       kids.push(el("div", { class: "t2", text: `${capItems().length} captions · ${used.length} ${used.length === 1 ? "speaker" : "speakers"}` }));
       for (const n of used) {
         const sp = capSpeaker(n);
-        const name = el("input", { class: "ed-lane-title", value: sp.name, "aria-label": "Speaker name", maxlength: "20" });
-        name.addEventListener("change", () => { sp.name = name.value.trim() || `User ${n + 1}`; ed.dirty = true; });
+        const name = el("input", { class: "input cap-name", value: sp.name, "aria-label": "Speaker name", placeholder: `User ${n + 1}`, maxlength: "24", title: "Type a new name for this speaker" });
+        // Renames as you type (timeline, on-video label, subtitle file); an empty box falls back to "User N" when you leave it.
+        name.addEventListener("input", () => { sp.name = name.value.trim() || `User ${n + 1}`; ed.dirty = true; renderLanes(); });
+        name.addEventListener("change", () => { name.value = sp.name; renderCaptions(); renderProps(); });
+        const flag = (label, key, dflt) => el("label", { class: "ed-check" },
+          (() => { const b = el("input", { type: "checkbox" }); b.checked = dflt ? sp[key] !== false : !!sp[key]; b.addEventListener("change", () => { sp[key] = b.checked; applySpeaker(n); renderCaptions(); }); return b; })(), label);
+        const tint = (label, key, none, fallback) => {
+          const cur = sp[key] || "";
+          const pk = el("input", { type: "color", class: "ed-colorpick", "aria-label": `${sp.name}: ${label}`, value: /^#[0-9a-f]{6}/i.test(cur) ? cur.slice(0, 7) : fallback });
+          pk.addEventListener("input", () => { sp[key] = pk.value; applySpeaker(n); }); pk.addEventListener("change", () => renderCaptions());
+          return el("div", { class: "ed-colorrow" }, el("span", { class: "ed-note", text: label }), el("div", { class: "ed-row" },
+            ...(none ? [el("button", { class: "ed-swatch none", title: "None", "aria-label": `${label}: none`, "aria-pressed": String(!cur), onclick: () => { sp[key] = ""; applySpeaker(n); renderCaptions(); } })] : []),
+            ["#000000", "#FFFFFF", "#000000B3", "#FFE14D", "#7A3CFF", "#E5484D"].map((col) => el("button", { class: "ed-swatch", style: `background:${col}`, "aria-label": `${label} ${col}`, "aria-pressed": String(cur === col),
+              onclick: () => { sp[key] = col; applySpeaker(n); renderCaptions(); } })), pk));
+        };
         kids.push(el("div", { class: "cap-spk" },
+          el("label", { class: "ed-note", text: "Name (click to rename)" }),
           name,
           used.length > 1 ? (() => {
             const sel = el("select", { class: "ed-select", "aria-label": `Merge ${sp.name} into another speaker` }, el("option", { value: "", text: "Same person as…" }),
@@ -987,6 +1091,17 @@ function renderCaptions() {
               pk.addEventListener("input", () => { sp.color = pk.value; applySpeaker(n); }); pk.addEventListener("change", () => renderCaptions()); return pk; })())),
           chipGroup("Font", FONTS.map(([f, label]) => [f, label, `font-family:"${f}"`]), sp.font, (v) => { sp.font = v; applySpeaker(n); }),
           sizeSlider("Size", sp.size * 100, 2, 20, (v) => { sp.size = v / 100; applySpeaker(n); }),
+          el("div", { class: "t2", text: "Look" }),
+          el("div", { class: "chips ed-chips", role: "group", "aria-label": "Caption look" },
+            CAP_LOOKS.map(([label, look]) => el("button", { class: "chip", title: `Give ${sp.name}'s captions the ${label} look`,
+              onclick: () => { snap(); applyCapLook(n, look); renderCaptions(); renderLanes(); } }, label))),
+          el("div", { class: "ed-row" }, flag("Bold", "bold", true), flag("Italic", "italic"), flag("Shadow", "shadow"), flag("ALL CAPS", "upper")),
+          flag("Outline", "outline", true),
+          ...(sp.outline !== false ? [tint("Outline colour", "outlineColor", false, "#000000"),
+            numSlider("Outline width", (sp.outlineW ?? 0.14) * 100, 2, 30, 1, (v) => `${Math.round(v)}%`, (v) => { sp.outlineW = v / 100; applySpeaker(n); })] : []),
+          tint("Background box", "bg", true, "#000000"),
+          numSlider("Letter spacing", (sp.spacing || 0) * 100, 0, 40, 1, (v) => `${Math.round(v)}%`, (v) => { sp.spacing = v / 100; applySpeaker(n); }),
+          chipGroup2("Align", [["left", "Left"], ["center", "Centre"], ["right", "Right"]], sp.align || "center", (v) => { sp.align = v; applySpeaker(n); renderCaptions(); }),
           el("div", { class: "chips ed-chips", role: "group", "aria-label": "Position" },
             [["Top", 0.12], ["Middle", 0.5], ["Bottom", 0.88]].map(([label, y]) => el("button", { class: "chip", "aria-pressed": String(Math.abs(sp.y - y) < 0.02),
               onclick: () => { sp.y = y; applySpeaker(n, true); renderCaptions(); } }, label))),
@@ -1021,10 +1136,7 @@ function renderCaptions() {
       });
       kids.push(el("div", { class: "t2", text: "Caption lines" }), el("div", { class: "cap-list" }, ...rows),
         el("button", { class: "btn", text: "Add a line at the playhead", onclick: addCaption }));
-      kids.push(el("label", { class: "ed-check" },
-        (() => { const b = el("input", { type: "checkbox" }); b.checked = c.label; b.addEventListener("change", () => { c.label = b.checked; ed.dirty = true; }); return b; })(),
-        "Show who is speaking on the video (the name above)"),
-        el("p", { class: "ed-note", text: "To put a caption anywhere, drag it on the video. The sliders move all of one speaker's captions at once." }));
+      kids.push(el("p", { class: "ed-note", text: "To put a caption anywhere, drag it on the video. The sliders move all of one speaker's captions at once." }));
       kids.push(el("p", { class: "ed-note", text: "Click a caption on the Captions track to fix its words, change its font or colour, split it (S), or delete it." }),
         el("button", { class: "btn danger", text: "Delete all captions", onclick: () => {
           snap(); ed.items = ed.items.filter((i) => !i.cap); ed.selected = null; ed.dirty = true;
@@ -1045,7 +1157,7 @@ const srtTime = (t) => {
 async function saveSrt(mine, saveTo) {
   const caps = mine.items.filter((i) => i.cap && i.text.trim() && i.end > 0 && i.start < mine.total).sort((a, b) => a.start - b.start);
   if (!caps.length) return;
-  const many = new Set(caps.map((i) => i.speaker)).size > 1;
+  const many = !!mine.cap.label;
   const text = caps.map((i, k) => `${k + 1}\n${srtTime(Math.max(i.start, 0))} --> ${srtTime(Math.min(i.end, mine.total))}\n${many ? `${mine.cap.spk[i.speaker]?.name || `User ${i.speaker + 1}`}: ` : ""}${i.text.trim()}\n`).join("\n");
   try { await invoke("save_srt", { path: saveTo.replace(/\.[^.\\/]+$/, "") + ".srt", text }); toast("Subtitle file saved next to the video"); }
   catch (e) { toast(String(e)); }
@@ -1582,6 +1694,60 @@ function transitionFx(t, c) {
 
 /// The picture's look at eased progress `e` (0 = start of the cut, 0.5 = middle, 1 = end) of a transition kind.
 /// Shared by the preview, the transition tiles and (as numbers) the saved video.
+/// The newer transitions as one description: x / y shift (share of width / height), scale, turn (radians), flips about
+/// the Y (`fy`) or X (`fx`) axis, blur (px), brightness, opacity, box cut [left, top, right, bottom]. Preview and saved video both read it.
+function TR_EXTRA(T, e, t, m, mid, side, n) {
+  const sn = Math.sin, cs = Math.cos, PI = Math.PI, q = Math.floor(t * 12) % 2;
+  switch (T) {
+    case "slideBlurL": return { tx: side * mid * 0.6, bl: mid * 18 };
+    case "slideBlurU": return { ty: side * mid * 0.6, bl: mid * 18 };
+    case "zoomBlur": return { sc: 1 + 0.8 * mid, bl: mid * 20, op: 0.3 + 0.7 * m };
+    case "zoomSpin": return { rt: side * mid * PI, sc: 1 + 1.5 * mid, op: m };
+    case "zoomThrough": return { sc: 1 + 3 * mid, bl: mid * 14, op: m };
+    case "flipY": return { fx: side * mid * PI / 2, op: 0.2 + 0.8 * m };
+    case "cubeL": return { fy: side * mid * PI / 2, tx: side * mid * 0.5, op: 0.3 + 0.7 * m };
+    case "cubeU": return { fx: side * mid * PI / 2, ty: side * mid * 0.5, op: 0.3 + 0.7 * m };
+    case "rollL": return { tx: side * mid, rt: side * mid * 2 * PI };
+    case "fall": return { ty: side * mid, rt: side * mid * 0.45 };
+    case "tilt": return { rt: side * mid * 0.7, tx: side * mid * 0.6, op: 0.3 + 0.7 * m };
+    case "wobble": return { rt: sn(e * 24) * mid * 0.15, sc: 1 + mid * 0.1, op: 0.4 + 0.6 * m };
+    case "jelly": return { sx: 1 + mid * 0.3 * sn(e * 30), sy: 1 - mid * 0.3 * sn(e * 30), op: 0.5 + 0.5 * m };
+    case "squeezeY": return { sy: Math.max(0.02, m), op: 0.4 + 0.6 * m };
+    case "bounce": return { ty: -Math.abs(sn(e * PI * 3)) * mid * 0.3, sc: 1 + mid * 0.1 };
+    case "strobe": return { op: mid > 0.12 ? (q ? 1 : 0.1) : 1 };
+    case "burn": return { br: 1 + mid * 5, bl: mid * 6, op: 0.4 + 0.6 * m };
+    case "bloom": return { br: 1 + mid * 2.5, bl: mid * 12, op: 0.4 + 0.6 * m };
+    case "vhs": return { tx: (n - 0.5) * mid * 0.2, br: 1 + mid * 0.6 * n, op: n > 0.15 ? 1 : 0.5 };
+    case "static": return { tx: (n - 0.5) * mid * 0.05, br: 1 + mid * 1.2 * n, op: n < mid * 0.8 ? 0.15 : 1 };
+    case "pop": return { sc: 0.5 + 0.5 * m, op: m };
+    case "pulse": return { sc: 1 + mid * 0.25 * sn(e * PI), br: 1 + mid * 0.6 };
+    case "lens": return { sc: 1 + mid * 0.5, bl: mid * 10, br: 1 + mid * 0.4 };
+    case "dipBlur": return { bl: mid * 24, op: m };
+    case "drift": return { tx: side * mid * 0.12, ty: -side * mid * 0.05, bl: mid * 6, op: 0.3 + 0.7 * m };
+    case "slinky": return { ty: side * mid * 0.5, sy: 1 + mid * 0.4 * sn(e * 24), op: 0.3 + 0.7 * m };
+    case "zigzag": return { tx: side * mid * 0.6, ty: sn(e * 20) * mid * 0.2, op: 0.3 + 0.7 * m };
+    case "box": return { cut: [mid / 2, mid / 2, mid / 2, mid / 2] };
+    case "barn": return { cut: [mid / 2, 0, mid / 2, 0] };
+    case "letterbox": return { cut: [0, mid / 2, 0, mid / 2] };
+    case "cornerTL": return { cut: e < 0.5 ? [mid, mid, 0, 0] : [0, 0, mid, mid] };
+    case "cornerTR": return { cut: e < 0.5 ? [0, mid, mid, 0] : [mid, 0, 0, mid] };
+    default: return null;
+  }
+}
+const TR_EXTRA_LIST = [["slideBlurL", "Slide blur"], ["slideBlurU", "Rise blur"], ["zoomBlur", "Zoom blur"], ["zoomSpin", "Zoom spin"], ["zoomThrough", "Zoom through"],
+  ["flipY", "Flip down"], ["cubeL", "Cube"], ["cubeU", "Cube up"], ["rollL", "Roll"], ["fall", "Fall"], ["tilt", "Tilt away"], ["wobble", "Wobble"], ["jelly", "Jelly"],
+  ["squeezeY", "Squash"], ["bounce", "Bounce"], ["strobe", "Strobe"], ["burn", "Burn"], ["bloom", "Bloom"], ["vhs", "VHS"], ["static", "Static"], ["pop", "Pop"],
+  ["pulse", "Pulse"], ["lens", "Lens"], ["dipBlur", "Dip blur"], ["drift", "Drift"], ["slinky", "Slinky"], ["zigzag", "Zigzag"], ["box", "Box"], ["barn", "Barn doors"],
+  ["letterbox", "Letterbox"], ["cornerTL", "Corner"], ["cornerTR", "Corner back"]];
+TR.push(...TR_EXTRA_LIST);
+/// Preview CSS for a `TR_EXTRA` description.
+function trCss(g) {
+  const tf = ` translate(${((g.tx || 0) * 100).toFixed(2)}%, ${((g.ty || 0) * 100).toFixed(2)}%)` + (g.fy ? ` perspective(900px) rotateY(${g.fy}rad)` : "") + (g.fx ? ` perspective(900px) rotateX(${g.fx}rad)` : "")
+    + (g.rt ? ` rotate(${g.rt}rad)` : "") + ` scale(${(g.sc ?? 1) * (g.sx ?? 1)}, ${(g.sc ?? 1) * (g.sy ?? 1)})`;
+  const fl = `${g.bl > 0.2 ? `blur(${g.bl}px) ` : ""}${g.br != null && g.br !== 1 ? `brightness(${g.br})` : ""}`.trim();
+  const cp = g.cut ? `inset(${g.cut[1] * 100}% ${g.cut[2] * 100}% ${g.cut[3] * 100}% ${g.cut[0] * 100}%)` : "";
+  return { tf, fl, cp, op: g.op != null ? String(g.op) : "" };
+}
 function trLook(T, e, t) {
   const none = { tf: "", op: "", cp: "", fl: "" };
   const m = Math.abs(2 * e - 1), mid = 1 - m, side = e < 0.5 ? -1 : 1; // m: 1 = clear picture, 0 = middle of the cut
@@ -1614,6 +1780,8 @@ function trLook(T, e, t) {
   if (T === "swirl") return out({ tf: ` rotate(${side * mid * 360}deg) scale(${1 - 0.7 * mid})`, op: String(m) });
   if (T === "pixel") return out({ fl: `blur(${mid * 6}px) contrast(${1 + mid * 2}) saturate(${1 + mid * 2})`, op: String(0.4 + 0.6 * m) });
   if (T === "film") return out({ fl: `sepia(${mid}) brightness(${1 + mid * 3}) contrast(${1 + mid})`, op: String(0.5 + 0.5 * m) });
+  const g = TR_EXTRA(T, e, t, m, mid, side, n);
+  if (g) return out(trCss(g));
   return none;
 }
 
@@ -1694,6 +1862,15 @@ function transitionState(c, lt) {
     case "swirl": s.rt = side * mid * 360 * deg; s.sc = 1 - 0.7 * mid; s.op = m; break;
     case "pixel": s.op = 0.4 + 0.6 * m; s.bl = mid * 6; break;
     case "film": s.br = 1 + mid * 3; s.op = 0.5 + 0.5 * m; break;
+    default: {
+      const x = TR_EXTRA(tr.type, e, t, m, mid, side, n);
+      if (!x) break;
+      // Same move as the preview, as plain numbers (x shift as a share of the width, y shift of the height).
+      s.op = x.op ?? 1; s.tx = x.tx || 0; s.ty = (x.ty || 0) * hw; s.sc = x.sc ?? 1;
+      s.sx = (x.sx ?? 1) * Math.abs(Math.cos(x.fy || 0)); s.sy = (x.sy ?? 1) * Math.abs(Math.cos(x.fx || 0));
+      s.rt = x.rt || 0; s.bl = x.bl || 0; s.br = x.br ?? 1;
+      if (x.cut) s.cut = x.cut;
+    }
   }
   return s;
 }
@@ -2097,7 +2274,7 @@ function renderTools() {
 
 // ---------- preview tiles (name + a small live picture of what it does) ----------
 /// Moves that change where the picture is rest on their settled frame, so a play never jumps out and back.
-const POSITIONAL = /^(slide|drop|rise|whip|roll|skew|swing|fall|dolly|stomp|twist|swirl|pendulum|shake|wobble|rubber|slam|punch)/;
+const POSITIONAL = /^(slide|drop|rise|whip|roll|skew|swing|fall|dolly|stomp|twist|swirl|pendulum|shake|wobble|rubber|slam|punch|land|spring|diag|cornerSpin|drift|lightspeed|cannon|scatter|hinge|vortex|peek|gravity|zigzag|trampoline|slinky|fan|vhs|dizzy|rotateIn)/;
 const TILE_STILL = 0.34;       // the frame a tile rests on: far enough in to show the look
 const TILE_MS = 1300;          // one play, from the corner button or a pick
 const reducedMotion = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -4000,7 +4177,15 @@ function renderProps() {
     input.value = it.text;
     input.addEventListener("input", () => { it.text = input.value; ed.dirty = true; });
     input.addEventListener("change", renderLanes);
+    const spkName = it.cap ? (() => {
+      const sp = capSpeaker(it.speaker), n = it.speaker;
+      const nm = el("input", { class: "input cap-name", value: sp.name, "aria-label": "Rename this speaker", maxlength: "24", placeholder: `User ${n + 1}` });
+      nm.addEventListener("input", () => { sp.name = nm.value.trim() || `User ${n + 1}`; ed.dirty = true; renderLanes(); });
+      nm.addEventListener("change", () => { nm.value = sp.name; renderCaptions(); renderProps(); });
+      return el("div", { class: "ed-colorrow" }, el("span", { class: "ed-note", text: "Speaker name (renames all their captions)" }), nm);
+    })() : null;
     kids.push(input,
+      ...(spkName ? [spkName] : []),
       ...(it.cap ? [chipGroup("Who says this", [...ed.cap.spk.map((sp, i) => [i, sp.name, ""]), [ed.cap.spk.length, "New person", ""]], it.speaker, (v) => {
         snap(); it.speaker = v; it.moved = false; styleCaption(it); ed.dirty = true; renderLanes(); renderCaptions(); renderProps();
       })] : []),
@@ -4010,7 +4195,8 @@ function renderProps() {
       el("div", { class: "ed-row" },
         checkBox("Bold", it.bold !== false, (v) => { it.bold = v; }),
         checkBox("Italic", !!it.italic, (v) => { it.italic = v; }),
-        checkBox("Shadow", !!it.shadow, (v) => { it.shadow = v; })),
+        checkBox("Shadow", !!it.shadow, (v) => { it.shadow = v; }),
+        checkBox("ALL CAPS", !!it.upper, (v) => { it.upper = v; })),
       chipGroup("Align", [["left", "Left", ""], ["center", "Centre", ""], ["right", "Right", ""]], it.align || "center", (v) => { it.align = v; }),
       el("div", { class: "ed-row" }, checkBox("Outline", !!it.outline, (v) => { it.outline = v; renderProps(); })),
       ...(it.outline ? [

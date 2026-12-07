@@ -50,15 +50,16 @@ function toast(msg) {
 const SETTINGS_PAGES = ["recording", "games", "audio", "hotkeys", "sounds", "storage", "explorer", "appearance", "general"];
 
 /// In-app confirm window (replaces the browser's native confirm box).
-function askConfirm(title, text, okLabel, onOk) {
+function askConfirm(title, text, okLabel, onOk, onCancel) {
   const prev = document.activeElement;
-  const close = () => { wrap.remove(); document.removeEventListener("keydown", key, true); prev?.focus?.(); };
-  const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
-  const ok = el("button", { class: "btn pri primary", onclick: () => { close(); onOk(); } }, el("span", { text: okLabel }));
-  const wrap = el("div", { class: "modal confirm", role: "dialog", "aria-modal": "true", "aria-label": title, onclick: (e) => { if (e.target === wrap) close(); } },
+  let done = false;
+  const close = (ok) => { if (done) return; done = true; wrap.remove(); document.removeEventListener("keydown", key, true); prev?.focus?.(); if (!ok) onCancel?.(); };
+  const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(false); } };
+  const ok = el("button", { class: "btn pri primary", onclick: () => { close(true); onOk(); } }, el("span", { text: okLabel }));
+  const wrap = el("div", { class: "modal confirm", role: "dialog", "aria-modal": "true", "aria-label": title, onclick: (e) => { if (e.target === wrap) close(false); } },
     el("div", { class: "cbox" },
       el("h2", { text: title }), el("p", { text }),
-      el("div", { class: "cact" }, el("button", { class: "btn", onclick: close }, el("span", { text: "Stay" })), ok)));
+      el("div", { class: "cact" }, el("button", { class: "btn", onclick: () => close(false) }, el("span", { text: onCancel ? "Not now" : "Stay" })), ok)));
   document.addEventListener("keydown", key, true);
   document.body.append(wrap);
   ok.focus();
