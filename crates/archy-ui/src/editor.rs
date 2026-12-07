@@ -15,6 +15,9 @@ use std::sync::Mutex;
 
 /// An export is running (the window refuses to close meanwhile).
 pub static BUSY: AtomicBool = AtomicBool::new(false);
+/// The editor holds changes that are not saved yet (the page keeps this current).
+/// Closing the window then asks the page to save first.
+pub static DIRTY: AtomicBool = AtomicBool::new(false);
 /// Set by "Cancel export"; the running export stops and leaves nothing behind.
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
@@ -337,7 +340,7 @@ fn stamp() -> u128 {
 }
 
 /// Only files Archy put in the media folder are ever used.
-fn in_media_dir(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn in_media_dir(path: &str) -> Result<PathBuf, String> {
     let p = PathBuf::from(path);
     let root = media_dir().canonicalize().map_err(|e| e.to_string())?;
     match p.canonicalize() {
@@ -349,6 +352,21 @@ fn in_media_dir(path: &str) -> Result<PathBuf, String> {
 /// Stores a video, GIF or sound the user added and says what it is. Nothing is
 /// refused for length here: long files are trimmed with `finish_media`.
 pub fn stage_media(name: &str, bytes: &[u8]) -> Result<StagedMedia, String> {
+    let path = staging_path(name)?;
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    probe_or_remove(&path, name)
+}
+
+/// Like `stage_media`, for a file already on disk (the Editing Assets library): it is copied, never moved.
+pub fn stage_media_from(source: &Path) -> Result<StagedMedia, String> {
+    let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let path = staging_path(&name)?;
+    std::fs::copy(source, &path).map_err(|e| format!("Couldn't open {name}: {}", crate::projects::io_text(&e)))?;
+    probe_or_remove(&path, &name)
+}
+
+/// A fresh file in the editor's media folder, keeping `name`'s extension.
+fn staging_path(name: &str) -> Result<PathBuf, String> {
     let dir = media_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let ext: String = Path::new(name)
@@ -356,9 +374,11 @@ pub fn stage_media(name: &str, bytes: &[u8]) -> Result<StagedMedia, String> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or_else(|| "bin".into());
-    let path = dir.join(format!("{}.{ext}", stamp()));
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    match probe_staged(&path) {
+    Ok(dir.join(format!("{}.{ext}", stamp())))
+}
+
+fn probe_or_remove(path: &Path, name: &str) -> Result<StagedMedia, String> {
+    match probe_staged(path) {
         Ok(m) if m.duration > 0.0 => Ok(m),
         _ => {
             let _ = std::fs::remove_file(&path);
@@ -635,7 +655,9 @@ impl GraphArg {
         if graph.len() <= MAX_INLINE_GRAPH {
             return Ok(Self { inline: Some(graph.to_string()), file: None });
         }
-        let path = std::env::temp_dir().join(format!("archy-graph-{}-{}.txt", std::process::id(), graph.len()));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("archy-graph-{}-{n}-{}.txt", std::process::id(), graph.len()));
         std::fs::write(&path, graph).map_err(|e| format!("Could not write the export plan: {e}"))?;
         Ok(Self { inline: None, file: Some(path) })
     }
@@ -683,7 +705,13 @@ pub struct Section {
     /// Brightness, contrast, saturation and hue of the picture (None: unchanged).
     #[serde(default)]
     pub look: Option<Look>,
+    /// A freeze frame: the picture at `start` held for `end - start` seconds, in silence.
+    #[serde(default)]
+    pub freeze: bool,
 }
+
+/// Longest freeze frame, seconds.
+const MAX_FREEZE: f64 = 60.0;
 
 fn unit_volume() -> f64 { 1.0 }
 fn half() -> f64 { 0.5 }
@@ -748,10 +776,14 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
     let v: Vec<Section> = req
         .sections
         .iter()
-        .map(|c| Section {
-            start: (c.start - req.start).clamp(0.0, length),
-            end: (c.end - req.start).clamp(0.0, length),
-            speed: c.speed.clamp(0.25, 4.0),
+        .map(|c| {
+            let start = (c.start - req.start).clamp(0.0, length);
+            // A freeze frame keeps its own length; it is not cut off at the end of the clip.
+            let end = if c.freeze { start + (c.end - c.start).clamp(0.0, MAX_FREEZE) } else { (c.end - req.start).clamp(0.0, length) };
+            Section {
+            start,
+            end,
+            speed: if c.freeze { 1.0 } else { c.speed.clamp(0.25, 4.0) },
             zoom: c.zoom.clamp(1.0, 4.0),
             volume: c.volume.clamp(0.0, 2.0),
             gap: c.gap.clamp(0.0, 3600.0),
@@ -759,6 +791,8 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
             zx: c.zx.clamp(0.0, 1.0),
             zy: c.zy.clamp(0.0, 1.0),
             look: c.look,
+            freeze: c.freeze,
+            }
         })
         .filter(|c| c.end - c.start > 0.05)
         .collect();
@@ -770,7 +804,8 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
         && (v[0].volume - 1.0).abs() < 1e-6
         && v[0].gap < 0.05
         && v[0].fx.keys.is_empty()
-        && v[0].look.is_none();
+        && v[0].look.is_none()
+        && !v[0].freeze;
     if v.is_empty() || plain { None } else { Some(v) }
 }
 
@@ -794,7 +829,7 @@ fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u
         }
     });
     let mut joined = String::new();
-    let any_gap = sections.iter().any(|c| c.gap >= 0.05);
+    let any_gap = sections.iter().any(|c| c.gap >= 0.05 || c.freeze);
     let segs = n + sections.iter().filter(|c| c.gap >= 0.05).count();
     for (i, c) in sections.iter().enumerate() {
         if c.gap >= 0.05 {
@@ -813,12 +848,28 @@ fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u
             String::new()
         };
         let look = c.look.map(|l| l.filter()).unwrap_or_default();
-        f.push(format!(
-            "[{}]trim=start={:.3}:end={:.3},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1{look}{}[pv{i}]",
-            vin[i], c.start, c.end, c.speed, crate::animfx::fx_filter(&c.fx, cw, ch, fps)
-        ));
+        if c.freeze {
+            // One frame, held: take a sliver at the frame time and clone its last frame out to the wanted length.
+            let dur = c.end - c.start;
+            f.push(format!(
+                "[{}]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={dur:.3},trim=duration={dur:.3},setpts=PTS-STARTPTS{zoom},setsar=1{look}{}[pv{i}]",
+                vin[i], c.start, c.start + 0.1, crate::animfx::fx_filter(&c.fx, cw, ch, fps)
+            ));
+        } else {
+            f.push(format!(
+                "[{}]trim=start={:.3}:end={:.3},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1{look}{}[pv{i}]",
+                vin[i], c.start, c.end, c.speed, crate::animfx::fx_filter(&c.fx, cw, ch, fps)
+            ));
+        }
         joined.push_str(&format!("[pv{i}]"));
-        if let Some(ain) = &ain {
+        if c.freeze {
+            if ain.is_some() {
+                // A freeze is silent: the source audio branch for this part goes nowhere.
+                if let Some(ain) = &ain { f.push(format!("[{}]anullsink", ain[i])); }
+                f.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={:.3},asetpts=PTS-STARTPTS[pa{i}]", c.end - c.start));
+                joined.push_str(&format!("[pa{i}]"));
+            }
+        } else if let Some(ain) = &ain {
             let tempo = tempo_chain(c.speed);
             let tempo = if tempo.is_empty() { String::new() } else { format!(",{tempo}") };
             let tempo = if (c.volume - 1.0).abs() > 1e-6 { format!("{tempo},volume={:.3}", c.volume) } else { tempo };
@@ -872,7 +923,146 @@ fn encoder_args(name: &str) -> &'static [&'static str] {
         "h264_nvenc" => &["-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
         "h264_amf" => &["-quality", "quality", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22"],
         "h264_qsv" => &["-preset", "medium", "-global_quality", "21"],
+        SAFE_ENCODER => &["-preset", "ultrafast", "-crf", "23", "-threads", "2"],
         _ => &["-preset", "veryfast", "-crf", "20"],
+    }
+}
+
+/// The ffmpeg encoder behind one of the names in the retry chain (the last
+/// resort is plain x264 with gentler settings).
+fn codec_of(name: &str) -> &str {
+    if name == SAFE_ENCODER { "libx264" } else { name }
+}
+
+/// Last attempt for an export that kept coming out damaged: software x264, fewer threads, simplest preset.
+const SAFE_ENCODER: &str = "x264-safe";
+
+/// True when both paths point at the same file (either may not exist yet).
+fn same_file(a: &Path, b: &Path) -> bool {
+    let resolve = |p: &Path| -> PathBuf {
+        let name = p.file_name().map(|n| n.to_os_string());
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        match (dir.canonicalize(), name) {
+            (Ok(d), Some(n)) => d.join(n),
+            _ => p.to_path_buf(),
+        }
+    };
+    resolve(a).to_string_lossy().to_lowercase() == resolve(b).to_string_lossy().to_lowercase()
+}
+
+/// What FFmpeg said went wrong, in words a player understands.
+fn friendly_error(err: &str) -> String {
+    let low = err.to_lowercase();
+    if low.contains("no space left") || low.contains("disk full") {
+        "The disk is full. Free some space and export again.".into()
+    } else if low.contains("permission denied") || low.contains("being used by another process") {
+        "Couldn't write the file; it may be open in another program, or the folder is protected.".into()
+    } else {
+        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error");
+        format!("FFmpeg said: {}", last.trim())
+    }
+}
+
+/// An error about the edit itself (not the encoder): trying another encoder cannot help.
+fn is_graph_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    ["error initializing complex filters", "error parsing filterchain", "error parsing a filter", "no such filter", "matches no streams", "invalid stream specifier", "cannot find a matching stream", "no space left", "permission denied", "being used by another process"]
+        .iter()
+        .any(|m| low.contains(m))
+}
+
+/// The result of checking a finished export.
+#[derive(Debug, PartialEq)]
+enum Check {
+    Good,
+    Damaged(String),
+    Cancelled,
+}
+
+/// What an export check needs from ffprobe: the length and how many sound tracks.
+struct Probe {
+    duration: f64,
+    tracks: usize,
+}
+
+fn info_any(path: &Path) -> Result<Probe, String> {
+    let out = tool("ffprobe.exe")?
+        .args(["-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("couldn't run ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("unreadable").trim().to_string());
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let tracks = v["streams"].as_array().map(|a| a.iter().filter(|s| s["codec_type"] == "audio").count()).unwrap_or(0);
+    let duration = v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
+    Ok(Probe { duration, tracks })
+}
+
+/// Opens the finished file the way a player would: the header must read, the
+/// length must be about right, and (for video) every frame must decode.
+/// A check that can't finish in time counts as good (a slow disk is not damage).
+fn verify_output(path: &Path, expect: f64, audio: bool, kind: &str) -> Check {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size < 1024 {
+        return Check::Damaged("the file came out empty".into());
+    }
+    let probe = match info_any(path) {
+        Ok(p) => p,
+        Err(e) => return Check::Damaged(format!("the file can't be opened ({e})")),
+    };
+    if kind != "gif" && probe.duration < (expect * 0.9 - 0.5).max(0.05) {
+        return Check::Damaged(format!("it is {:.1}s long instead of {:.1}s", probe.duration, expect));
+    }
+    if kind == "mp4" && audio && probe.tracks == 0 {
+        return Check::Damaged("the sound is missing".into());
+    }
+    if kind == "gif" {
+        return Check::Good;
+    }
+    decode_check(path, expect)
+}
+
+/// Decodes the whole file to nothing; the first error means damage.
+fn decode_check(path: &Path, expect: f64) -> Check {
+    let Ok(mut cmd) = tool("ffmpeg.exe") else { return Check::Good };
+    cmd.args(["-v", "error", "-xerror", "-nostdin", "-i"]).arg(path).args(["-f", "null", "-"]);
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else { return Check::Good };
+    tie_to_archy(&child);
+    let stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr {
+            let _ = e.take(65_536).read_to_string(&mut s);
+        }
+        s
+    });
+    let limit = std::time::Duration::from_secs_f64((expect * 2.0).clamp(90.0, 1800.0));
+    let started = std::time::Instant::now();
+    let status = loop {
+        if CANCEL.swap(false, Ordering::AcqRel) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Check::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if started.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Check::Good;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => return Check::Good,
+        }
+    };
+    let err = reader.join().unwrap_or_default();
+    if status.success() {
+        Check::Good
+    } else {
+        Check::Damaged(err.lines().next().unwrap_or("it doesn't play through").trim().to_string())
     }
 }
 
@@ -884,7 +1074,13 @@ fn clip_size(src: &Path) -> Result<(u32, u32), String> {
 
 /// Exports the edit; returns the new file's path. `progress` gets 0..1 as it goes
 /// (the window shows it as `export-progress` events).
+#[cfg(test)]
 pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result<PathBuf, String> {
+    export_with_notice(src, req, progress, &|_| {})
+}
+
+/// `export`, also telling `notice` what is happening when a file has to be redone.
+pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64), notice: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let gif = req.format == "gif";
     let mp3 = req.format == "mp3";
     let ext = if gif { "gif" } else if mp3 { "mp3" } else { "mp4" };
@@ -906,6 +1102,11 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
         free_name(src.parent().unwrap_or(Path::new(".")), &stem, if gif { "GIF" } else { "edit" }, ext)
     };
 
+    if same_file(&out, src) {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err("That would replace the original clip. Pick a different name.".into());
+    }
+
     // ---- the filter graph ----
     // Inputs after the clip itself: each with the options that go before its -i.
     let mut inputs: Vec<(Vec<String>, PathBuf)> = Vec::new();
@@ -917,11 +1118,12 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
     let media_root = media_dir().canonicalize().ok();
     // One mixed audio track (what every player plays). Track 1 already holds
     // everything you heard, so the others are added on top only when turned up.
+    let track_count = info(src)?.tracks.len();
     let active: Vec<(usize, i32)> = req
         .volumes
         .iter()
         .enumerate()
-        .filter(|(_, v)| **v != 0)
+        .filter(|(i, v)| **v != 0 && *i < track_count)
         .map(|(i, v)| (i, (*v).clamp(-200, 200)))
         .collect();
     let mut audio_out: Option<String> = None;
@@ -1095,7 +1297,7 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
     } else {
         // The one that worked last time first, then the rest in order.
         let known = *ENCODER.lock().unwrap_or_else(|e| e.into_inner());
-        known.into_iter().chain(ENCODERS.iter().copied().filter(|e| Some(*e) != known)).collect()
+        known.into_iter().chain(ENCODERS.iter().copied().filter(|e| Some(*e) != known)).chain([SAFE_ENCODER]).collect()
     };
     // Written under a temporary name and renamed when complete, so a cancelled
     // or failed export never leaves a broken file (or ruins one being replaced).
@@ -1104,7 +1306,9 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
     CANCEL.store(false, Ordering::Release);
     let _busy = BusyGuard;
     let mut last_error = String::new();
+    let mut damaged: Vec<String> = Vec::new();
     let graph_arg = GraphArg::new(&graph.join(";"))?;
+    let kind = if gif { "gif" } else if mp3 { "mp3" } else { "mp4" };
     for enc in encoders {
         let mut cmd = tool("ffmpeg.exe")?;
         cmd.args(["-y", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1"]);
@@ -1123,7 +1327,7 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
         } else if gif {
             cmd.args(["-loop", "0"]);
         } else {
-            cmd.args(["-c:v", enc]).args(encoder_args(enc));
+            cmd.args(["-c:v", codec_of(enc)]).args(encoder_args(enc));
             if audio_on {
                 cmd.args(["-map", &format!("[{audio_out}]"), "-c:a", "aac", "-b:a", "160k"]);
             }
@@ -1165,18 +1369,45 @@ pub fn export(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64)) -> Result
             let _ = std::fs::remove_dir_all(&work);
             return Err("cancelled".into());
         }
-        if ok && std::fs::rename(&partial, &out).is_ok() {
-            if !gif && !mp3 {
+        if ok {
+            // Open the result like a player would before calling it done.
+            match verify_output(&partial, out_length, audio_on, kind) {
+                Check::Cancelled => {
+                    let _ = std::fs::remove_file(&partial);
+                    let _ = std::fs::remove_dir_all(&work);
+                    return Err("cancelled".into());
+                }
+                Check::Damaged(why) => {
+                    let _ = std::fs::remove_file(&partial);
+                    notice(&format!("The export came out damaged ({why}). Trying again a different way."));
+                    damaged.push(why);
+                    continue;
+                }
+                Check::Good => {}
+            }
+            if let Err(e) = std::fs::rename(&partial, &out) {
+                let _ = std::fs::remove_file(&partial);
+                let _ = std::fs::remove_dir_all(&work);
+                return Err(format!("Couldn't save the export to {}: {}", out.display(), crate::projects::io_text(&e)));
+            }
+            if !gif && !mp3 && enc != SAFE_ENCODER {
                 *ENCODER.lock().unwrap_or_else(|e| e.into_inner()) = Some(enc);
             }
             let _ = std::fs::remove_dir_all(&work);
             return Ok(out);
         }
         let _ = std::fs::remove_file(&partial);
-        last_error = err.lines().last().unwrap_or("unknown error").to_string();
+        last_error = friendly_error(&err);
+        if is_graph_error(&err) {
+            // The edit itself is the problem; another encoder would fail the same way.
+            break;
+        }
     }
     let _ = std::fs::remove_dir_all(&work);
-    Err(format!("export failed: {last_error}"))
+    if !damaged.is_empty() {
+        return Err(format!("The export kept coming out damaged ({}). Your edit is safe; try exporting a shorter part, or use Repair on the original clip.", damaged[0]));
+    }
+    Err(format!("Export failed. {last_error}"))
 }
 
 /// Smallest target the compressor accepts (below this the picture falls apart).
@@ -1326,6 +1557,8 @@ pub struct Repaired {
 /// `<name> (repaired).mp4` beside the original, or `(repaired 2)` and so on: never an existing file.
 fn repair_target(src: &Path) -> PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+    // A half-written "<name>.partial.mp4" becomes "<name> (repaired).mp4".
+    let stem = stem.strip_suffix(".partial").map(str::to_string).unwrap_or(stem);
     let dir = src.parent().map(Path::to_path_buf).unwrap_or_default();
     (1u32..)
         .map(|n| dir.join(if n == 1 { format!("{stem} (repaired).mp4") } else { format!("{stem} (repaired {n}).mp4") }))
@@ -1333,20 +1566,93 @@ fn repair_target(src: &Path) -> PathBuf {
         .expect("an unused name exists")
 }
 
+/// One repair attempt may not run longer than this: a stuck ffmpeg must not hang the repair forever.
+const REPAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
 fn run_repair(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), String> {
-    let r = tool("ffmpeg.exe")?
-        .args(["-y", "-v", "error", "-err_detect", "ignore_err"])
-        .args(args)
-        .output()
-        .map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
-    // A damaged tail makes ffmpeg exit non-zero even when it wrote everything it could read: the caller checks the file.
-    if r.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&r.stderr).trim().to_string()) }
+    run_repair_within(args, REPAIR_TIMEOUT)
 }
 
-/// The repaired file plays and has a picture.
+fn run_repair_within(args: impl IntoIterator<Item = std::ffi::OsString>, limit: std::time::Duration) -> Result<(), String> {
+    let mut child = tool("ffmpeg.exe")?
+        .args(["-y", "-v", "error", "-err_detect", "ignore_err"])
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+    let mut pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(p) = pipe.as_mut() {
+            let _ = std::io::Read::read_to_string(p, &mut text);
+        }
+        text
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if started.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("ffmpeg took too long and was stopped".to_string());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("couldn't wait for ffmpeg: {e}"));
+            }
+        }
+    };
+    let stderr = reader.join().unwrap_or_default();
+    // A damaged tail makes ffmpeg exit non-zero even when it wrote everything it could read: the caller checks the file.
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(_) => Err(stderr.trim().to_string()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The repaired file plays, has a picture, and its first seconds decode.
 fn usable(path: &Path) -> Option<ClipInfo> {
     std::fs::metadata(path).ok().filter(|m| m.len() > 0)?;
-    info(path).ok().filter(|i| i.duration > 0.0 && i.width > 0)
+    let i = info(path).ok().filter(|i| i.duration > 0.0 && i.width > 0)?;
+    let head = tool("ffmpeg.exe").ok().and_then(|mut c| {
+        c.args(["-v", "error", "-t", "3", "-i"]).arg(path).args(["-f", "null", "-"]).stdin(Stdio::null()).output().ok()
+    });
+    // If ffmpeg itself can't run here the earlier probe is all the proof there is.
+    head.is_none_or(|o| o.status.success()).then_some(i)
+}
+
+/// Half-written clips (`*.partial.mp4`) a crash left behind in `folder`: they are hidden from the library
+/// and have no index, so the clip looked wiped. Each one old enough to not be in use is rebuilt into
+/// "<name> (repaired).mp4" and only then removed. Returns the recovered clips.
+pub fn recover_orphans(folder: &Path, min_age: std::time::Duration) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let p = e.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !name.ends_with(".partial.mp4") || name.ends_with(".import.partial.mp4") {   // an unfinished drag-and-drop import is not a crashed recording
+            continue;
+        }
+        let idle = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a >= min_age));
+        if !idle {
+            continue;
+        }
+        // A finished clip of the same name exists: the partial is only a leftover.
+        let finished = p.with_file_name(format!("{}.mp4", p.file_name().unwrap().to_string_lossy().trim_end_matches(".partial.mp4").trim_end_matches(".PARTIAL.mp4")));
+        if finished.is_file() {
+            let _ = std::fs::remove_file(&p);
+            continue;
+        }
+        if let Ok(r) = repair(&p) {
+            let _ = std::fs::remove_file(&p);
+            found.push(PathBuf::from(r.path));
+        }
+    }
+    found
 }
 
 /// How many audio streams ffprobe can find in `path`.
@@ -1498,6 +1804,81 @@ mod tests {
     }
 
     #[test]
+    fn a_half_written_partial_clip_is_recovered_as_a_normal_clip() {
+        let dir = scratch("orphan");
+        let src = dir.join("Roblox 12-00.partial.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=6", "-f", "lavfi", "-i", "sine=d=6", "-c:v", "libx264", "-g", "30",
+            "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov"], &src);
+        let bytes = std::fs::read(&src).unwrap();
+        std::fs::write(&src, &bytes[..bytes.len() * 7 / 10]).unwrap();
+        // Too fresh: a save may still be writing it.
+        assert!(super::recover_orphans(&dir, std::time::Duration::from_secs(3600)).is_empty());
+        assert!(src.exists());
+        let got = super::recover_orphans(&dir, std::time::Duration::ZERO);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].ends_with("Roblox 12-00 (repaired).mp4"), "{got:?}");
+        assert!(super::info(&got[0]).unwrap().duration > 1.0);
+        assert!(!src.exists(), "the partial goes only after the copy works");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_partial_beside_its_finished_clip_is_just_removed_and_garbage_is_kept() {
+        let dir = scratch("leftover");
+        std::fs::write(dir.join("a.mp4"), b"x").unwrap();
+        std::fs::write(dir.join("a.partial.mp4"), b"y").unwrap();
+        std::fs::write(dir.join("b.partial.mp4"), vec![7u8; 4096]).unwrap();
+        assert!(super::recover_orphans(&dir, std::time::Duration::ZERO).is_empty());
+        assert!(!dir.join("a.partial.mp4").exists());
+        assert!(dir.join("b.partial.mp4").exists(), "an unrecoverable file is never deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stuck_ffmpeg_is_stopped_at_the_time_limit() {
+        let r = super::run_repair_within(["-f", "lavfi", "-i", "testsrc=s=64x64:r=30", "-f", "null", "-"].map(Into::into), std::time::Duration::from_millis(500));
+        assert!(r.unwrap_err().contains("too long"));
+    }
+
+    #[test]
+    fn export_helpers_classify_errors_and_paths() {
+        use std::path::Path;
+        assert_eq!(super::codec_of(super::SAFE_ENCODER), "libx264");
+        assert_eq!(super::codec_of("h264_nvenc"), "h264_nvenc");
+        assert!(super::friendly_error("x\nNo space left on device").contains("disk is full"));
+        assert!(super::friendly_error("Permission denied").contains("open in another program"));
+        assert_eq!(super::friendly_error("a\nlast line\n\n"), "FFmpeg said: last line");
+        assert!(super::is_graph_error("Error initializing complex filters"));
+        assert!(super::is_graph_error("Permission denied"));
+        assert!(!super::is_graph_error("Error while opening encoder"));
+        let d = scratch("same");
+        let f = d.join("A.mp4");
+        assert!(super::same_file(&f, &d.join("a.MP4")), "Windows names ignore case");
+        assert!(!super::same_file(&f, &d.join("b.mp4")));
+        assert!(super::same_file(Path::new("x.mp4"), Path::new("./x.mp4")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verify_output_flags_empty_short_and_garbage_files() {
+        let d = scratch("verify");
+        let tiny = d.join("t.mp4");
+        std::fs::write(&tiny, b"abc").unwrap();
+        assert!(matches!(super::verify_output(&tiny, 5.0, true, "mp4"), super::Check::Damaged(m) if m.contains("empty")));
+        let junk = d.join("j.mp4");
+        std::fs::write(&junk, vec![9u8; 4096]).unwrap();
+        assert!(matches!(super::verify_output(&junk, 5.0, true, "mp4"), super::Check::Damaged(_)));
+        let good = d.join("g.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc=s=160x90:r=30:d=3", "-f", "lavfi", "-i", "sine=d=3", "-c:v", "libx264", "-c:a", "aac"], &good);
+        assert_eq!(super::verify_output(&good, 3.0, true, "mp4"), super::Check::Good);
+        assert!(matches!(super::verify_output(&good, 30.0, true, "mp4"), super::Check::Damaged(m) if m.contains("long")));
+        let silent = d.join("s.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc=s=160x90:r=30:d=3", "-c:v", "libx264"], &silent);
+        assert!(matches!(super::verify_output(&silent, 3.0, true, "mp4"), super::Check::Damaged(m) if m.contains("sound")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn repair_of_garbage_fails_cleanly_and_leaves_no_copy() {
         let dir = scratch("junk");
         let src = dir.join("junk.mp4");
@@ -1528,8 +1909,8 @@ mod tests {
     #[test]
     fn sections_split_slow_and_zoom() {
         let secs = [
-            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
-            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
         ];
         let (f, v, a) = super::section_filters(&secs, "v3", Some("aout"), 1920, 1080, 30);
         assert_eq!((v.as_str(), a.as_deref()), ("vsec", Some("asec")));
@@ -1542,6 +1923,32 @@ mod tests {
         let (f, _, a) = super::section_filters(&secs[..1], "v0", None, 640, 360, 30);
         assert!(a.is_none());
         assert_eq!(f.last().unwrap(), "[pv0]concat=n=1:v=1:a=0[vsec]");
+    }
+
+    #[test]
+    fn a_freeze_frame_holds_one_picture_in_silence() {
+        let secs = [
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 2.0, end: 7.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, look: None },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+        ];
+        let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1920, 1080, 30);
+        let hold = f.iter().find(|l| l.contains("tpad=stop_mode=clone")).expect("freeze filter");
+        assert!(hold.contains("trim=start=2.000:end=2.100") && hold.contains("stop_duration=5.000") && hold.contains("trim=duration=5.000"));
+        assert!(f.iter().any(|l| l.ends_with("[pa1]") && l.starts_with("anullsrc") && l.contains("atrim=duration=5.000")));
+        assert!(f.iter().any(|l| l == "[sa1]anullsink"));
+        assert_eq!(f.last().unwrap(), "[pv0][pa0][pv1][pa1][pv2][pa2]concat=n=3:v=1:a=1[vsec][asec]");
+    }
+
+    #[test]
+    fn a_freeze_frame_keeps_its_length_past_the_end_of_the_clip() {
+        let req = ExportRequest {
+            sections: vec![Section { start: 9.0, end: 14.0, speed: 3.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, look: None }],
+            path: String::new(), start: 0.0, end: 10.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
+            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, extras: Vec::new(),
+        };
+        let v = super::kept_sections(&req, 10.0).expect("a freeze is never plain");
+        assert!((v[0].end - v[0].start - 5.0).abs() < 1e-9 && (v[0].speed - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1559,7 +1966,7 @@ mod tests {
     #[test]
     fn zoom_target_moves_the_crop_and_a_look_reaches_the_section() {
         let secs = [
-            Section { start: 3.0, end: 5.0, speed: 1.0, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.0, zy: 1.0, look: Some(super::Look { bri: 1.0, con: 1.0, sat: 0.0, hue: 0.0 }) },
+            Section { start: 3.0, end: 5.0, speed: 1.0, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.0, zy: 1.0, freeze: false, look: Some(super::Look { bri: 1.0, con: 1.0, sat: 0.0, hue: 0.0 }) },
         ];
         let (f, _, _) = super::section_filters(&secs, "v3", None, 1920, 1080, 30);
         let sec = f.iter().find(|l| l.contains("trim=start=3.000")).unwrap();
@@ -1570,8 +1977,8 @@ mod tests {
     #[test]
     fn a_gap_becomes_black_and_silence_before_its_section() {
         let secs = [
-            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
-            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v3", Some("aout"), 1280, 720, 30);
         assert!(f.iter().any(|x| x.starts_with("color=c=black:s=1280x720:r=30:d=1.500") && x.ends_with("[gv0]")));
@@ -1586,9 +1993,9 @@ mod tests {
     fn sections_keep_the_given_order_and_allow_repeats() {
         // Rearranged parts: later footage first, and one part used twice.
         let secs = [
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
-            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1280, 720, 30);
         assert!(f.iter().any(|l| l.contains("trim=start=4.000:end=6.000")));
@@ -1750,8 +2157,8 @@ mod export_tests {
             media: Vec::new(),
             crop: None,
             sections: vec![
-                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None }, zx: 0.5, zy: 0.5, look: None },
-                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None }, zx: 0.5, zy: 0.5, look: None },
+                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, look: None },
+                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, look: None },
             ],
             extras: vec![Extra {
                 path: imp,
@@ -1869,8 +2276,8 @@ mod export_tests {
         // Split + slow motion + zoom: 1.5 s as is, then 2 s at half speed (4 s): 5.5 s.
         req.crop = None;
         req.sections = vec![
-            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
-            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, look: None },
+            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
         ];
         let cut = export(&src, &req, &|_| {}).unwrap();
         let c = info(&cut).unwrap();

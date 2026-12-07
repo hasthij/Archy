@@ -357,3 +357,45 @@ console.log("zoom speed ok");
   assert.ok(C.removeRegion(R, 0)); assert.ok(!C.hasRegions(R)); assert.strictEqual(C.zoomAt(R, 13), 1);
   console.log("zoom regions ok");
 }
+
+// freeze frame: split + 5 s hold, later clips pushed, plan section carries the held frame
+{
+  const rec = { isRec: true };
+  const mkr = (id, a, b, start) => ({ ...mk(id, a, b, start), media: rec, mediaLen: 60, zoom: 1 });
+  const cs = [mkr(1, 0, 10, 0), mkr(2, 0, 4, 10)];
+  const f = C.freezeAt(cs, 4, 10);
+  assert.ok(f && f.freeze && f.fz === 4 && f.start === 4 && C.clipLen(f) === 5);
+  const right = cs.find((c) => c.id === 11), tail = cs.find((c) => c.id === 2);
+  assert.strictEqual(right.start, 9); assert.strictEqual(right.in, 4); assert.strictEqual(tail.start, 15);
+  assert.strictEqual(C.srcTime(f, 6), 4);
+  // stretch is capped, shrink keeps at least MIN_CLIP
+  C.trimRight(f, 500); assert.strictEqual(f.out, C.MAX_FREEZE);
+  C.trimRight(f, 0); assert.strictEqual(f.out, C.MIN_CLIP);
+  f.out = 5;
+  const plan = C.exportPlan(cs);
+  const sec = plan.sections.find((s) => s.freeze);
+  assert.deepStrictEqual([sec.start, sec.end, sec.speed, sec.volume], [4, 9, 1, 0]);
+  // a freeze never starts at a frame it can't hold: only recording clips, never a freeze
+  assert.strictEqual(C.freezeAt(cs, 6, 20), null);
+  assert.strictEqual(C.freezeAt([{ ...mk(5, 0, 5, 0), media: { isRec: false } }], 2, 21), null);
+  // at a clip's very start no split is made
+  const one = [mkr(1, 0, 10, 0)];
+  const g = C.freezeAt(one, 0.1, 30);
+  assert.strictEqual(one.length, 2); assert.strictEqual(g.start, 0); assert.strictEqual(one.find((c) => c.id === 1).start, 5);
+  console.log("freeze frame ok");
+}
+
+// fitStartAt: items added near the end move earlier so they are not cut off
+assert.strictEqual(C.fitStartAt(5, 8, 10), 5);
+assert.strictEqual(C.fitStartAt(5, 2, 10), 2);
+assert.strictEqual(C.fitStartAt(20, 3, 10), 0);
+assert.strictEqual(C.fitStartAt(undefined, 7, 10), 7);
+assert.strictEqual(C.fitStartAt(5, 10, 10), 5);
+
+// everythingSilent: silent Everything + audible source = fail-safe applies
+assert.strictEqual(C.everythingSilent([0, 0.4, 0.2], 0), true);
+assert.strictEqual(C.everythingSilent([0.4, 0.4], 0), false);
+assert.strictEqual(C.everythingSilent([0, 0, 0], 0), false);
+assert.strictEqual(C.everythingSilent([0.4, 0], -1), false);
+assert.strictEqual(C.everythingSilent([0, 0.5], 5), false);
+console.log("fitStartAt / everythingSilent ok");

@@ -296,6 +296,8 @@ pub struct Opts {
     pub upgrading: bool,
     pub desktop: bool,
     pub startup: bool,
+    /// Open the Archy window when done (false for the silent update).
+    pub open_ui: bool,
 }
 
 /// Appends to %TEMP%\archy-setup.log (what to ask for when an install fails).
@@ -434,7 +436,9 @@ pub fn perform(o: &Opts, step: &dyn Fn(f32, &str)) -> Result<Vec<Note>, String> 
                 Err(e) => Err(e.to_string()),
             }
         });
-    let _ = std::process::Command::new(&ui).spawn();
+    if o.open_ui {
+        let _ = std::process::Command::new(&ui).spawn();
+    }
     if let Err(e) = started {
         log(&format!("start: {e}"));
         notes.insert(
@@ -499,10 +503,26 @@ fn uninstall() {
         .spawn();
 }
 
+/// `--silent`: the automatic update. No window: upgrades the existing install in
+/// place, restarts the tray app and leaves the Archy window closed. The result is logged.
+fn silent_update() {
+    let Some(dir) = registered_dir() else {
+        log("silent update: Archy isn't installed, nothing to update");
+        return;
+    };
+    let o = Opts { dir, upgrading: true, desktop: false, startup: false, open_ui: false };
+    match perform(&o, &|_, _| {}) {
+        Ok(notes) => log(&format!("silent update done ({} notes)", notes.len())),
+        Err(e) => log(&format!("silent update failed: {e}")),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--uninstall") {
         uninstall();
+    } else if args.iter().any(|a| a == "--silent") {
+        silent_update();
     } else {
         // --update: the in-app updater; the wizard starts installing at once.
         wizard::run(args.iter().any(|a| a == "--update"));

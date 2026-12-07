@@ -68,6 +68,8 @@ pub struct Settings {
     pub encoder_gpu: String,
     /// Ask GitHub for a newer Archy when it starts (the only time it goes online).
     pub check_updates: bool,
+    /// Install a found update by itself, quietly, once no game is being recorded (needs `check_updates`).
+    pub auto_update: bool,
     /// A version the user chose to skip ("Skip this version").
     pub skipped_version: String,
     /// The version whose "What's new" guide the user has seen.
@@ -275,6 +277,7 @@ impl Default for Settings {
             capture_cursor: true,
             encoder_gpu: String::new(),
             check_updates: true,
+            auto_update: false,
             skipped_version: String::new(),
             whats_new_seen: String::new(),
             whats_new_shown: 0,

@@ -13,6 +13,20 @@
   <a href="https://github.com/hasthij/Archy/releases/latest"><b>⬇ Download Archy-Setup.exe</b></a>
 </p>
 
+<p align="center">
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#first-time-setup-2-minutes">First-time setup</a> ·
+  <a href="#saving-clips">Saving clips</a> ·
+  <a href="#settings-at-a-glance">Settings</a> ·
+  <a href="#troubleshooting">Troubleshooting</a><br>
+  <a href="#uninstall">Uninstall</a> ·
+  <a href="#privacy">Privacy</a> ·
+  <a href="#building-from-source">Building</a> ·
+  <a href="#credits">Credits</a> ·
+  <a href="#license">License</a>
+</p>
+
 ---
 
 ## What it does
@@ -161,6 +175,24 @@ The first command builds the tray recorder and the settings window. The second p
 - The clip editor uses [FFmpeg](https://ffmpeg.org/) (GPL-3.0 build by [Gyan Doshi](https://www.gyan.dev/ffmpeg/builds/)), run as a separate program.
 - Voice clipping uses [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and its gigaspeech keyword-spotting model (Apache-2.0), running on [ONNX Runtime](https://onnxruntime.ai/) (MIT).
 - The window is built with [Tauri](https://tauri.app/).
+
+### Testers
+
+Thank you to everyone who tried Archy early and reported what broke. (Names live in `PEOPLE` in `crates/archy-ui/ui/credits.js`; keep this list in step.)
+
+**#1 top tester**
+
+- ENVIETY: [TikTok](https://www.tiktok.com/@enviety6), [Instagram @zxy.nehan](https://www.instagram.com/zxy.nehan)
+
+**Highest active testers**
+
+1. KD: [Instagram @kd7_baller](https://www.instagram.com/kd7_baller)
+2. Prinyout: [Instagram @tamseel.ducky](https://www.instagram.com/tamseel.ducky)
+
+**Contributors**
+
+- DmxDoll: [Instagram @dmx_shiv](https://www.instagram.com/dmx_shiv)
+- Ash: [Instagram @zxy.shem](https://www.instagram.com/zxy.shem)
 
 ## License
 

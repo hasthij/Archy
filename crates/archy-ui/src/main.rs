@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod animfx;
+mod assets;
 mod captions;
 mod editor;
 mod projects;
@@ -538,13 +539,79 @@ async fn install_update() -> Result<(), String> {
     Ok(())
 }
 
-/// Opens a release page in the browser (only this project's GitHub pages).
+/// Automatic update: installs the offered update quietly, but never while a game is
+/// being recorded (the installer closes the recorder). Errors "recording" then, so the
+/// next check tries again.
+#[tauri::command]
+async fn auto_update_now() -> Result<(), String> {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Err("an update is already in progress".into());
+    }
+    let result = auto_update_inner().await;
+    // After a successful spawn the installer closes this app; on failure allow the next check to retry.
+    if result.is_err() {
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+    result
+}
+
+async fn auto_update_inner() -> Result<(), String> {
+    if !Settings::load().0.auto_update {
+        return Err("automatic updates are off".into());
+    }
+    if get_status().state == "recording" {
+        return Err("recording".into());
+    }
+    let update = OFFERED.lock().ok().and_then(|o| o.clone()).ok_or("no update offered")?;
+    let path = tauri::async_runtime::spawn_blocking(move || archy_core::update::download(&update))
+        .await
+        .map_err(|e| e.to_string())??;
+    // The state may have changed while downloading.
+    if get_status().state == "recording" {
+        return Err("recording".into());
+    }
+    std::process::Command::new(&path).arg("--silent").spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
+    Ok(())
+}
+
+/// Pages the app may open in the browser: this project's GitHub pages and the credited projects (About section).
+const OPENABLE: &[&str] = &[
+    "https://github.com/hasthij/Archy",
+    "https://github.com/k2-fsa/sherpa-onnx",
+    "https://ffmpeg.org/",
+    "https://onnxruntime.ai/",
+    "https://tauri.app/",
+    // Tester profiles shown on the About page (credits.js).
+    "https://www.tiktok.com/@enviety6",
+    "https://www.instagram.com/zxy.nehan",
+    "https://www.instagram.com/kd7_baller",
+    "https://www.instagram.com/tamseel.ducky",
+    "https://www.instagram.com/dmx_shiv",
+    "https://www.instagram.com/zxy.shem",
+];
+
+/// True for an allow-listed page (or a page under one): no `..`, backslash, space or control characters.
+fn openable(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') || url.contains("..") || url.to_ascii_lowercase().contains("%2e") {
+        return false;
+    }
+    OPENABLE.iter().any(|p| {
+        let p = p.trim_end_matches('/');
+        url == p || url.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
+    })
+}
+
+/// Opens a release or credits page in the browser (only the allow-listed pages above).
 #[tauri::command]
 fn open_release_page(url: String) -> Result<(), String> {
-    if !url.starts_with("https://github.com/hasthij/Archy/") {
-        return Err("not an Archy release page".into());
+    if !openable(&url) {
+        return Err("not an Archy page".into());
     }
-    std::process::Command::new("explorer").arg(&url).spawn().map_err(|e| e.to_string())?;
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let explorer = root.join("explorer.exe");
+    let tool = if explorer.exists() { explorer } else { "explorer".into() };
+    std::process::Command::new(tool).arg(&url).spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -568,8 +635,9 @@ fn open_log_folder() -> Result<(), String> {
 
 /// Windows' own folder picker, owned by the Archy window. `None` if cancelled.
 #[tauri::command]
-async fn pick_folder(window: tauri::WebviewWindow) -> Option<String> {
+async fn pick_folder(window: tauri::WebviewWindow, title: Option<String>) -> Option<String> {
     let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    let title: Vec<u16> = title.unwrap_or_else(|| "Choose where Archy saves clips".into()).encode_utf16().chain([0]).collect();
     // The dialog needs a single-threaded COM apartment of its own.
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -579,7 +647,7 @@ async fn pick_folder(window: tauri::WebviewWindow) -> Option<String> {
         dialog
             .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
             .ok()?;
-        let _ = dialog.SetTitle(w!("Choose where Archy saves clips"));
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
         let current = Settings::load().0.save_folder;
         let start: Vec<u16> = current
             .as_os_str()
@@ -720,7 +788,7 @@ async fn export_clip(app: AppHandle, mut request: editor::ExportRequest) -> Resu
         request.save_to = None;
     }
     let to_clipboard = request.to_clipboard;
-    let out = tauri::async_runtime::spawn_blocking(move || editor::export(&src, &request, &|p| { let _ = app.emit("export-progress", p); }))
+    let out = tauri::async_runtime::spawn_blocking(move || editor::export_with_notice(&src, &request, &|p| { let _ = app.emit("export-progress", p); }, &|t| { let _ = app.emit("export-notice", t); }))
         .await
         .map_err(|_| "the export crashed".to_string())??;
     if to_clipboard && !archy_core::clipboard::copy_file(&out) {
@@ -795,6 +863,267 @@ async fn import_project(request: tauri::ipc::Request<'_>) -> Result<projects::Pr
     tauri::async_runtime::spawn_blocking(move || projects::import(&save_folder(), &name, &bytes))
         .await
         .map_err(|_| "couldn't add the project".to_string())?
+}
+
+// ---------- adding a video by drag and drop ----------
+
+/// A file name that is safe on Windows, without the extension.
+fn clip_stem(name: &str) -> String {
+    let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let s: String = stem.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let s = s.trim().trim_matches('.').to_string();
+    if s.is_empty() { "Imported clip".into() } else { s.chars().take(100).collect() }
+}
+
+/// Where a dropped video is written while it arrives. ".partial." keeps it out of the library until it is whole.
+fn import_staging(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{}.import.partial.mp4", clip_stem(name)))
+}
+
+/// One piece of a dropped video (raw bytes; `x-name` = file name, `x-offset` = where this piece starts).
+/// Pieces keep a multi-gigabyte file out of memory. Piece 0 starts the file over.
+#[tauri::command]
+async fn import_clip_chunk(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("no file was sent".into());
+    };
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let name = header("x-name").map(|n| percent_decode(&n)).unwrap_or_else(|| "clip.mp4".into());
+    let offset: u64 = header("x-offset").and_then(|o| o.parse().ok()).ok_or("the file piece had no position")?;
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        let folder = save_folder();
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let path = import_staging(&folder, &name);
+        let mut f = if offset == 0 {
+            std::fs::File::create(&path)
+        } else {
+            std::fs::OpenOptions::new().append(true).open(&path)
+        }
+        .map_err(|e| e.to_string())?;
+        if f.metadata().map_err(|e| e.to_string())?.len() != offset {
+            return Err("the file pieces arrived out of order, try dropping it again".into());
+        }
+        f.write_all(&bytes).map_err(|e| if e.raw_os_error() == Some(112) { "the disk is full, free some space and try again".to_string() } else { e.to_string() })
+    })
+    .await
+    .map_err(|_| "couldn't add the video".to_string())?
+}
+
+/// Finishes a dropped video: checks it plays, then puts it in the library under a free name.
+#[tauri::command]
+async fn import_clip_done(name: String) -> Result<Clip, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Clip, String> {
+        let folder = save_folder();
+        let staged = import_staging(&folder, &name);
+        let ok = editor::info(&staged).is_ok_and(|i| i.duration > 0.0);
+        if !ok {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("{name} isn't a video Archy can read"));
+        }
+        let stem = clip_stem(&name);
+        let mut target = folder.join(format!("{stem}.mp4"));
+        let mut n = 2;
+        while target.exists() {
+            target = folder.join(format!("{stem} ({n}).mp4"));
+            n += 1;
+        }
+        std::fs::rename(&staged, &target).map_err(|e| e.to_string())?;
+        let meta = std::fs::metadata(&target).map_err(|e| e.to_string())?;
+        let modified = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+        Ok(Clip {
+            path: target.to_string_lossy().into_owned(),
+            name: target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            bytes: meta.len(),
+            modified,
+            kind: "clip",
+        })
+    })
+    .await
+    .map_err(|_| "couldn't add the video".to_string())?
+}
+
+/// Drops a half-arrived video (the drop was cancelled or failed).
+#[tauri::command]
+fn import_clip_cancel(name: String) {
+    let _ = std::fs::remove_file(import_staging(&save_folder(), &name));
+}
+
+// ---------- Editing Assets (memes, GIFs, sounds, clips to reuse in edits) ----------
+
+/// Runs file work off the UI thread.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|_| "that didn't finish, try again".to_string())?
+}
+
+fn assets_dir() -> Result<PathBuf, String> {
+    assets::root(&save_folder())
+}
+
+#[derive(serde::Serialize)]
+struct AssetsState {
+    info: assets::AssetsInfo,
+    categories: Vec<String>,
+    assets: Vec<assets::Asset>,
+}
+
+/// Everything the Editing Assets window shows, in one go. Also lets the window play the files.
+#[tauri::command]
+async fn assets_state(app: AppHandle) -> Result<AssetsState, String> {
+    let state = blocking(|| {
+        let dir = assets_dir()?;
+        Ok(AssetsState { info: assets::info(&save_folder())?, categories: assets::categories(&dir), assets: assets::list(&dir) })
+    })
+    .await?;
+    allow_folder(&app, Path::new(&state.info.path));
+    Ok(state)
+}
+
+/// One piece of a file added to the library (`x-name` = file name, `x-offset` = where it starts).
+#[tauri::command]
+async fn assets_chunk(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("no file was sent".into());
+    };
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let name = header("x-name").map(|n| percent_decode(&n)).unwrap_or_else(|| "file".into());
+    let offset: u64 = header("x-offset").and_then(|o| o.parse().ok()).ok_or("the file piece had no position")?;
+    let bytes = bytes.clone();
+    blocking(move || {
+        use std::io::Write;
+        let path = assets::incoming(&name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut f = if offset == 0 { std::fs::File::create(&path) } else { std::fs::OpenOptions::new().append(true).open(&path) }.map_err(|e| e.to_string())?;
+        if f.metadata().map_err(|e| e.to_string())?.len() != offset {
+            return Err("the file pieces arrived out of order, try adding it again".into());
+        }
+        f.write_all(&bytes).map_err(|e| if e.raw_os_error() == Some(112) { "the disk is full, free some space and try again".to_string() } else { e.to_string() })
+    })
+    .await
+}
+
+/// Finishes an added file: it joins the library (in `category`, if given) under a free name.
+#[tauri::command]
+async fn assets_done(name: String, category: Option<String>) -> Result<assets::Asset, String> {
+    blocking(move || {
+        let staged = assets::incoming(&name);
+        let added = assets::adopt(&assets_dir()?, &staged, &name, category.as_deref().unwrap_or(""), false);
+        if added.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        added
+    })
+    .await
+}
+
+#[tauri::command]
+fn assets_cancel(name: String) {
+    let _ = std::fs::remove_file(assets::incoming(&name));
+}
+
+#[tauri::command]
+async fn assets_rename(path: String, name: String) -> Result<assets::Asset, String> {
+    blocking(move || assets::rename(&assets_dir()?, &path, &name)).await
+}
+
+/// Moves files to the Recycle Bin (recoverable). Returns how many went.
+#[tauri::command]
+async fn assets_delete(paths: Vec<String>) -> Result<usize, String> {
+    blocking(move || {
+        let dir = assets_dir()?;
+        let mut gone = 0;
+        let mut last_error = None;
+        for p in &paths {
+            match assets::remove(&dir, p) {
+                Ok(()) => gone += 1,
+                Err(e) => last_error = Some(e),
+            }
+        }
+        match (gone, last_error) {
+            (0, Some(e)) => Err(e),
+            _ => Ok(gone),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn assets_move(paths: Vec<String>, category: String) -> Result<usize, String> {
+    blocking(move || {
+        let dir = assets_dir()?;
+        paths.iter().map(|p| assets::move_asset(&dir, p, &category)).collect::<Result<Vec<_>, _>>().map(|v| v.len())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn assets_tags(path: String, tags: Vec<String>) -> Result<Vec<String>, String> {
+    blocking(move || assets::set_tags(&assets_dir()?, &path, &tags)).await
+}
+
+#[tauri::command]
+async fn assets_category_make(name: String) -> Result<String, String> {
+    blocking(move || assets::make_category(&assets_dir()?, &name)).await
+}
+
+#[tauri::command]
+async fn assets_category_rename(from: String, to: String) -> Result<String, String> {
+    blocking(move || assets::rename_category(&assets_dir()?, &from, &to)).await
+}
+
+#[tauri::command]
+async fn assets_category_delete(name: String) -> Result<(), String> {
+    blocking(move || assets::delete_category(&assets_dir()?, &name)).await
+}
+
+/// Opens the library in Explorer, or shows one file in it.
+#[tauri::command]
+async fn assets_reveal(path: Option<String>) -> Result<(), String> {
+    let dir = assets_dir()?;
+    match path {
+        Some(p) => {
+            let file = assets::inside_root(&dir, &p)?;
+            explorer(&format!("/select,\"{}\"", file.display()))
+        }
+        None => explorer(&format!("\"{}\"", dir.display())),
+    }
+}
+
+/// Moves the library to a folder the user picked (it is called Editing Assets inside it).
+#[tauri::command]
+async fn assets_set_folder(app: AppHandle, parent: String) -> Result<assets::AssetsInfo, String> {
+    let info = blocking(move || {
+        assets::move_to(Path::new(&parent), &save_folder())?;
+        assets::info(&save_folder())
+    })
+    .await?;
+    allow_folder(&app, Path::new(&info.path));
+    Ok(info)
+}
+
+/// Keeps a file from the editor's media folder in the library.
+#[tauri::command]
+async fn assets_save_from(path: String, name: String, category: Option<String>) -> Result<assets::Asset, String> {
+    blocking(move || {
+        let from = editor::in_media_dir(&path)?;
+        assets::adopt(&assets_dir()?, &from, &name, category.as_deref().unwrap_or(""), true)
+    })
+    .await
+}
+
+/// Copies a library file into the editor's media folder and says what it is, ready for the trimmer.
+#[tauri::command]
+async fn assets_stage(app: AppHandle, path: String) -> Result<editor::StagedMedia, String> {
+    let staged = blocking(move || {
+        let file = assets::inside_root(&assets_dir()?, &path)?;
+        editor::stage_media_from(&file)
+    })
+    .await?;
+    allow_folder(&app, &editor::media_dir());
+    Ok(staged)
 }
 
 fn project_path(path: &str) -> Result<PathBuf, String> {
@@ -1015,6 +1344,27 @@ fn start_recorder() -> Result<(), String> {
 
 /// The calibration process while it runs, so Stop can end it.
 static CALIBRATION: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// The page tells us whether the editor holds unsaved changes.
+#[tauri::command]
+fn set_editor_dirty(dirty: bool) {
+    editor::DIRTY.store(dirty, std::sync::atomic::Ordering::Release);
+}
+
+/// The page finished saving (or gave up): close the window for real.
+#[tauri::command]
+fn close_after_save(window: tauri::Window, saved: bool) {
+    use std::sync::atomic::Ordering;
+    CLOSE_TRY.fetch_add(1, Ordering::AcqRel); // cancels the pending force-close timer
+    if !saved {
+        return; // the save failed: the window stays open and the edit stays tracked as unsaved
+    }
+    editor::DIRTY.store(false, Ordering::Release);
+    let _ = window.close();
+}
+
+/// Bumped on every close attempt and every answer from the page, so only the newest force-close timer acts.
+static CLOSE_TRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Stops a running voice calibration (nothing is saved).
 #[tauri::command]
@@ -1241,6 +1591,20 @@ fn main() {
                     if editor::BUSY.load(std::sync::atomic::Ordering::Acquire) {
                         api.prevent_close();
                         let _ = window.emit("export-busy", ());
+                    } else if editor::DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+                        // Unsaved edit: the page saves it, then calls `close_after_save`.
+                        // If the page never answers, close anyway after 60 s (a big project can take a while to write).
+                        api.prevent_close();
+                        let _ = window.emit("save-before-close", ());
+                        let w = window.clone();
+                        let me = CLOSE_TRY.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(60));
+                            if CLOSE_TRY.load(std::sync::atomic::Ordering::Acquire) == me {
+                                editor::DIRTY.store(false, std::sync::atomic::Ordering::Release);
+                                let _ = w.close();
+                            }
+                        });
                     }
                 }
                 // Don't leave the mic monitor or a calibration running unseen.
@@ -1258,6 +1622,15 @@ fn main() {
                 editor::clean_temp();
                 editor::prune_thumbs(&Settings::load().0.save_folder);
             });
+            // A crash mid-save leaves an invisible .partial.mp4: rebuild it into a normal clip.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let folder = Settings::load().0.save_folder;
+                let back = editor::recover_orphans(std::path::Path::new(&folder), std::time::Duration::from_secs(120));
+                if !back.is_empty() {
+                    let _ = handle.emit("clips-recovered", back.len());
+                }
+            });
             // Opening Archy from the Start menu also makes sure the recorder is running.
             if !get_status().running {
                 let _ = start_recorder();
@@ -1265,11 +1638,31 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            set_editor_dirty,
+            close_after_save,
             get_settings,
             save_settings,
             presets,
             get_status,
             list_clips,
+            import_clip_chunk,
+            import_clip_done,
+            import_clip_cancel,
+            assets_state,
+            assets_chunk,
+            assets_done,
+            assets_cancel,
+            assets_rename,
+            assets_delete,
+            assets_move,
+            assets_tags,
+            assets_category_make,
+            assets_category_rename,
+            assets_category_delete,
+            assets_reveal,
+            assets_set_folder,
+            assets_save_from,
+            assets_stage,
             copy_clip,
             reveal_clip,
             recycle_clip,
@@ -1323,8 +1716,39 @@ fn main() {
             gpus,
             check_update,
             install_update,
-            open_release_page
+            open_release_page,
+            auto_update_now
         ])
         .run(tauri::generate_context!())
         .expect("Archy window failed to start");
+}
+
+#[cfg(test)]
+mod openable_tests {
+    use super::openable;
+
+    #[test]
+    fn allows_listed_pages_and_subpages() {
+        assert!(openable("https://github.com/hasthij/Archy"));
+        assert!(openable("https://github.com/hasthij/Archy/releases/tag/v10.0.0"));
+        assert!(openable("https://ffmpeg.org/"));
+        assert!(openable("https://tauri.app/docs"));
+        assert!(openable("https://www.instagram.com/kd7_baller"));
+        assert!(openable("https://www.tiktok.com/@enviety6"));
+        assert!(!openable("https://www.instagram.com/kd7_baller_fake"));
+        assert!(!openable("https://www.instagram.com/"));
+    }
+
+    #[test]
+    fn rejects_lookalikes_and_tricks() {
+        assert!(!openable("https://github.com/hasthij/Archy-evil"));
+        assert!(!openable("https://github.com/hasthij/Archy.evil.com"));
+        assert!(!openable("https://github.com/hasthij/Archy/../../other/repo"));
+        assert!(!openable("https://github.com/hasthij/Archy/%2e%2e/x"));
+        assert!(!openable("https://github.com/hasthij/Archy/a b"));
+        assert!(!openable("https://github.com/hasthij/Archy\\x"));
+        assert!(!openable("https://github.com/hasthij/Archy/\n"));
+        assert!(!openable("https://evil.com/https://ffmpeg.org/"));
+        assert!(!openable("file:///C:/Windows/System32/cmd.exe"));
+    }
 }

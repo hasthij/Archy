@@ -9,8 +9,10 @@
 <script src="theme.js"></script>
 <script src="app.js" defer></script>
 <script src="clips.js" defer></script>
+<script src="assets.js" defer></script>
 <script src="editor.js" defer></script>
 <script src="welcome.js" defer></script>
+<script src="credits.js" defer></script>
 </head>
 <body>
 <!-- Splash: inline styles so it paints before app.css; removed by hideSplash() in app.js -->
@@ -42,7 +44,7 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
 <div id="splash" role="status" aria-label="Loading Archy">
   <div class="glow"></div>
   <div class="sp">
-    <div class="mark"><i class="ring"></i><i class="ring r2"></i><img src="logo.svg" alt=""></div>
+    <div class="mark"><i class="ring"></i><i class="ring r2"></i><img src="logo.svg" alt="" draggable="false"></div>
     <div class="name" aria-hidden="true"><span>A</span><span>R</span><span>C</span><span>H</span><span>Y</span></div>
     <div class="bar"><i></i></div>
     <div class="tip">Everything stays on this PC</div>
@@ -50,7 +52,7 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
 </div>
 <header class="titlebar" data-tauri-drag-region>
   <div class="tb-brand" data-tauri-drag-region>
-    <img src="logo.svg" alt="" aria-hidden="true">
+    <img src="logo.svg" alt="" aria-hidden="true" draggable="false">
     <span data-tauri-drag-region>Archy</span>
   </div>
   <div class="tb-ctl">
@@ -61,9 +63,9 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
 </header>
 <div class="app">
   <nav class="rail" aria-label="Main">
-    <div class="logo" aria-hidden="true">
-      <img src="logo.svg" alt="">
-    </div>
+    <button class="logo" id="logo-about" type="button" aria-label="About Archy" title="About Archy">
+      <img src="logo.svg" alt="" draggable="false">
+    </button>
     <button class="nav rail-btn" data-view="home" aria-current="page" aria-label="Home" title="Home">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8M5 10v10h14V10"/></svg>
       <span>Home</span>
@@ -79,6 +81,10 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
     <button class="nav rail-btn" data-view="projects" aria-label="Projects" title="Projects">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7.5l9 4.5 9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></svg>
       <span>Projects</span>
+    </button>
+    <button class="nav rail-btn" data-view="about" aria-label="About" title="About Archy, its testers and credits">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/></svg>
+      <span>About</span>
     </button>
     <button class="nav rail-btn" data-view="recording" data-group="settings" aria-label="Settings" title="Settings">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
@@ -171,8 +177,17 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
         </div>
       </section>
 
+      <section class="view" id="view-about" hidden>
+        <aside class="about" id="about" aria-labelledby="about-h"></aside>
+      </section>
+
       <section class="view" id="view-projects" hidden>
-        <div class="pj">
+        <div class="pj" id="pj-root">
+          <div class="pj-tabs" role="tablist" aria-label="Projects and Editing Assets">
+            <button class="pj-tab" role="tab" id="pjt-projects" aria-selected="true" data-tab="projects">Projects</button>
+            <button class="pj-tab" role="tab" id="pjt-assets" aria-selected="false" data-tab="assets">Editing Assets</button>
+          </div>
+          <div id="pj-projects" class="pj-panel">
           <div class="pj-head">
             <div>
               <h1 class="pj-title">Projects</h1>
@@ -186,6 +201,8 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
           <input type="file" id="pj-file" accept=".archyproj" hidden>
           <div class="pj-list" id="pj-list"></div>
           <div class="empty" id="pj-empty" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7.5l9 4.5 9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></svg><div class="t1">No projects yet</div><div class="sub">Open a clip in the editor and press Save project.</div></div>
+          </div>
+          <div id="pj-assets" class="pj-panel" role="tabpanel" aria-labelledby="pjt-assets" hidden></div>
         </div>
       </section>
 
@@ -233,6 +250,7 @@ html[data-motion="reduce"] #splash .name span,html[data-motion="reduce"] #splash
         <header class="head"><div><h1>Audio &amp; voice</h1><p class="sub">Each source is its own track, so you can mute a friend or your keyboard later without touching game sound. Changes apply to the next clip.</p></div></header>
         <div id="audio-settings"></div>
       </section>
+
     </main>
   </div>
 </div>

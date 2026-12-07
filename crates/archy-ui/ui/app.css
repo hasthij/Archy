@@ -125,7 +125,10 @@ svg { flex: none; }
 
 /* ---------- Icon rail ---------- */
 .rail { width: 76px; flex: none; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 18px 0 14px; background: var(--rail); border-right: 1px solid var(--line); }
-.logo { width: 40px; height: 40px; border-radius: 12px; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; margin-bottom: 14px; }
+.logo { width: 40px; height: 40px; border-radius: 12px; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; margin-bottom: 14px; padding: 0; border: 0; cursor: pointer; }
+.logo:hover { filter: brightness(1.1); }
+/* The logo is never picked up, selected or dragged: it only opens About. */
+img[src="logo.svg"] { -webkit-user-drag: none; user-select: none; pointer-events: none; }
 .logo svg { width: 20px; height: 20px; }
 .rail-btn { width: 60px; min-height: 56px; padding: 6px 0 4px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--muted); cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 10.5px; }
 .rail-btn svg, .rail-icon svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: var(--icon-stroke); stroke-linecap: round; stroke-linejoin: round; }
@@ -622,7 +625,7 @@ textarea { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid
 .ed-arr-block.slide { transition: transform .12s ease-out; }
 .ed-arr-block.drag { transition: none; z-index: 2; box-shadow: 0 4px 14px rgba(0,0,0,.5); border-color: var(--accent); }
 .ed-snap { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; }
-.ed-stage video, .ed-canvas { transition: transform 0.15s ease-out; }
+.ed-stage video, .ed-canvas { transition: none; }   /* the zoom, animation and transition looks are written every frame; a CSS ease on top made the picture lag and flicker */
 
 /* Session bookmarks on the editor's Clip track */
 .ed-marks { position: absolute; inset: 0; pointer-events: none; }
@@ -961,3 +964,86 @@ html.resizing *, html.resizing *::before, html.resizing *::after { transition: n
 .ed-keys-grid h4 { margin: 0 0 6px; font: 600 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .ed-keys-row { display: grid; grid-template-columns: 150px 1fr; gap: 10px; align-items: center; padding: 3px 0; font-size: 12px; }
 @media (max-width: 640px) { .ed-keys-grid { grid-template-columns: 1fr; } }
+
+/* ---------- About (its own page; the logo opens it) ---------- */
+.about { max-width: 1000px; color: var(--muted); font-size: 14px; }
+.about h2 { margin: 0; font-size: 28px; line-height: 1.1; color: var(--text); display: inline-block; }
+.about h3 { margin: 0; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.about .sub { margin: 8px 0 0; max-width: 62ch; line-height: 1.5; }
+.about-hero { display: flex; align-items: center; gap: 20px; padding: 24px; margin: 0 0 28px; background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); }
+.about-hero img { width: 64px; height: 64px; flex: none; user-select: none; -webkit-user-drag: none; }
+.about-ver { margin-left: 10px; padding: 2px 8px; font: 600 12px var(--mono, ui-monospace, monospace); color: var(--accent); border: 1px solid var(--line-strong); vertical-align: 4px; }
+.about-sec { margin: 0 0 14px !important; color: var(--text) !important; font-size: 12px !important; }
+.about-tier { margin: 0 0 18px; padding: 18px 20px 20px; background: var(--surface); border: 1px solid var(--line); }
+.tier-head { display: flex; align-items: center; justify-content: space-between; }
+.tier-head h3 { color: var(--text); font-size: 12px; }
+.tier-n { min-width: 22px; padding: 1px 7px; text-align: center; font-size: 12px; color: var(--muted); border: 1px solid var(--line-strong); }
+.tier-blurb { margin: 4px 0 16px; color: var(--faint); font-size: 13px; }
+.tier-top { padding: 22px 24px 24px; border-color: var(--accent); border-left-width: 3px; background: var(--raised); }
+.tier-top .tier-head h3 { color: var(--accent); font-size: 14px; }
+.tier-top .tier-n { color: var(--accent); border-color: var(--accent); }
+.tier-active { border-left: 3px solid var(--chip-ink); }
+.who-list { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+.tier-top .who-list { grid-template-columns: 1fr; }
+.who { display: flex; align-items: center; gap: 14px; padding: 14px 16px; background: var(--surface-2); border: 1px solid var(--line); }
+.tier-top .who { padding: 18px 20px; gap: 18px; background: var(--surface); border-color: var(--accent); }
+.who-av { position: relative; flex: none; width: 48px; height: 48px; padding: 6px; background: radial-gradient(circle at 30% 20%, color-mix(in srgb, var(--av, var(--accent)) 30%, var(--bg)), color-mix(in srgb, var(--av, var(--accent)) 8%, var(--bg))); border: 1px solid color-mix(in srgb, var(--av, var(--accent)) 60%, var(--bg)); box-shadow: 0 0 14px color-mix(in srgb, var(--av, var(--accent)) 22%, transparent); }
+.who-pix { display: block; width: 100%; height: 100%; }
+.who-active .who-av { width: 56px; height: 56px; padding: 7px; border-color: var(--av); }
+.who-top .who-av { width: 76px; height: 76px; padding: 10px; border: 2px solid var(--av); box-shadow: 0 0 22px color-mix(in srgb, var(--av) 40%, transparent); }
+.who-rank { position: absolute; right: -8px; bottom: -8px; padding: 1px 6px; font: 700 11px/1.3 var(--mono, ui-monospace, monospace); font-style: normal; color: var(--on-accent); background: var(--chip-ink); }
+.who-top .who-rank { background: var(--accent); font-size: 12px; }
+.who-body { display: grid; gap: 8px; min-width: 0; }
+.who-name { color: var(--text); font-size: 15px; }
+.who-active .who-name { font-size: 17px; }
+.who-top .who-name { font-size: 24px; line-height: 1.1; }
+.who-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.who-link { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; color: var(--text); font-size: 13px; text-decoration: none; background: var(--bg); border: 1px solid var(--line-strong); }
+.who-link:hover { border-color: var(--accent); color: var(--accent); }
+.who-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.who-link .ico { width: 16px; height: 16px; flex: none; }
+.about-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; margin-top: 8px; }
+.about-box { padding: 18px 20px 20px; background: var(--surface); border: 1px solid var(--line); }
+.about-box h3 { margin-bottom: 14px; }
+.about-list { gap: 12px !important; }
+.about-list li { display: grid; gap: 2px; line-height: 1.45; }
+.about-list li b { color: var(--text); font-weight: 600; }
+.about-list li a { font-weight: 600; width: fit-content; }
+.about ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.about code { font-size: 12px; }
+
+/* About page spacing: the page breathes on every side, never touching the rail or the window edge, and stacks cleanly when narrow. */
+#view-about { padding: 32px clamp(20px, 4vw, 48px) 56px; box-sizing: border-box; }
+#view-about .about { margin: 0 auto; }
+.who-list { grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); }
+.about-cols { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); }
+@media (max-width: 720px) {
+  .about-hero { flex-direction: column; align-items: flex-start; padding: 20px; }
+  .about-tier, .about-box { padding: 16px; }
+  .tier-top .who { flex-wrap: wrap; padding: 16px; }
+}
+
+/* Gold top tester: the badge pulses, a sheen sweeps across and three sparkles twinkle. */
+.who-gold { overflow: visible; }
+.who-gold .who-pix { animation: gold-glint 2.6s ease-in-out infinite; }
+.who-gold .sheen { position: absolute; inset: 0; overflow: hidden; pointer-events: none; border-radius: inherit; }
+.who-gold .sheen::before { content: ""; position: absolute; top: -20%; bottom: -20%; width: 40%; left: -60%; background: linear-gradient(100deg, transparent, rgba(255, 244, 190, .75), transparent); transform: skewX(-12deg); animation: gold-sheen 3.2s ease-in-out infinite; }
+.who-gold .spark { position: absolute; width: 6px; height: 6px; background: #fff7c2; clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%); opacity: 0; pointer-events: none; animation: gold-spark 2.4s ease-in-out infinite; }
+.who-gold .s1 { top: 8%; left: 10%; }
+.who-gold .s2 { top: 22%; right: 6%; width: 8px; height: 8px; animation-delay: .8s; }
+.who-gold .s3 { bottom: 14%; left: 22%; animation-delay: 1.6s; }
+@keyframes gold-glint { 0%, 100% { filter: brightness(1) drop-shadow(0 0 2px #ffc933); } 50% { filter: brightness(1.3) drop-shadow(0 0 7px #fff1a8); } }
+@keyframes gold-sheen { 0%, 55% { left: -60%; } 100% { left: 130%; } }
+@keyframes gold-spark { 0%, 100% { opacity: 0; transform: scale(.3) rotate(0); } 45% { opacity: 1; transform: scale(1) rotate(45deg); } 70% { opacity: 0; transform: scale(.4) rotate(90deg); } }
+@media (prefers-reduced-motion: reduce) { .who-gold .who-pix, .who-gold .sheen::before, .who-gold .spark { animation: none; } .who-gold .spark { opacity: .8; } }
+
+/* Display names are always capitals. */
+.who-name { text-transform: uppercase; letter-spacing: .06em; }
+/* The #1 tester's whole plate is gold, with a sheen that sweeps across it. */
+.who-goldplate { position: relative; overflow: hidden; border-color: #FFC933 !important; background: linear-gradient(120deg, rgba(255, 201, 51, .16), rgba(255, 241, 168, .06) 45%, rgba(255, 201, 51, .16)) !important; box-shadow: 0 0 0 1px rgba(255, 201, 51, .35), 0 0 26px rgba(255, 201, 51, .22); }
+.who-goldplate .who-name { color: #FFE27A; text-shadow: 0 0 10px rgba(255, 201, 51, .55); }
+.who-goldplate .who-link { border-color: rgba(255, 201, 51, .45); }
+.who-goldplate .plate-sheen { position: absolute; top: -30%; bottom: -30%; width: 30%; left: -50%; pointer-events: none; background: linear-gradient(100deg, transparent, rgba(255, 244, 190, .35), transparent); transform: skewX(-14deg); animation: plate-sheen 4s ease-in-out infinite; }
+@keyframes plate-sheen { 0%, 50% { left: -50%; } 100% { left: 130%; } }
+.who-goldplate .who-av { overflow: visible; }
+@media (prefers-reduced-motion: reduce) { .who-goldplate .plate-sheen { animation: none; opacity: 0; } }

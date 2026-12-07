@@ -23,6 +23,8 @@ pub struct ProjectEntry {
     /// Seconds of the main clip (0 when unknown).
     pub duration: f64,
     pub files: usize,
+    /// Added files that were gone when saving (stored empty).
+    pub missing: Vec<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -56,37 +58,112 @@ fn unique(dir: &Path, stem: &str) -> PathBuf {
     p
 }
 
+/// Turns an I/O error into words a person can act on (a full disk is the usual cause).
+pub(crate) fn io_text(e: &std::io::Error) -> String {
+    // 112 = ERROR_DISK_FULL, 39 = ERROR_HANDLE_DISK_FULL (Windows).
+    if matches!(e.raw_os_error(), Some(112) | Some(39)) || e.kind() == std::io::ErrorKind::StorageFull {
+        "the disk is full, free some space and try again".into()
+    } else {
+        e.to_string()
+    }
+}
+
 /// Writes the bundle. `state` is the project JSON; `files` are copied in (index = position).
 /// With `replace` set, that bundle is overwritten instead of making a new one.
+///
+/// Fail-safes: the bundle is written beside the old one and checked by reading it back
+/// before it takes the old one's place, and the previous good bundle is kept as `.bak`.
+/// The main clip (file 0) must exist; an added file that has gone missing is stored empty
+/// and reported in `missing`, so one lost file never costs the whole edit.
 pub fn save(save_folder: &Path, name: &str, state: &str, files: &[String], replace: Option<&str>) -> Result<ProjectEntry, String> {
     let root = dir(save_folder);
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&root).map_err(|e| io_text(&e))?;
     let target = match replace {
         Some(p) if is_bundle(Path::new(p), &root) => PathBuf::from(p),
         _ => unique(&root, &clean(name)),
     };
     let tmp = target.with_extension("partial");
+    let mut missing: Vec<String> = Vec::new();
+    let mut sizes: Vec<u64> = Vec::new();
     let result = (|| -> Result<(), String> {
-        let mut zip = ZipWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
+        let mut zip = ZipWriter::new(File::create(&tmp).map_err(|e| io_text(&e))?);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored).large_file(true);
-        zip.start_file(STATE, opts).map_err(|e| e.to_string())?;
-        zip.write_all(state.as_bytes()).map_err(|e| e.to_string())?;
+        zip.start_file(STATE, opts).map_err(|e| io_text(&e.into()))?;
+        zip.write_all(state.as_bytes()).map_err(|e| io_text(&e))?;
         for (i, f) in files.iter().enumerate() {
             let src = Path::new(f);
             let leaf = src.file_name().map(|n| clean(&n.to_string_lossy())).unwrap_or_else(|| "file".into());
-            let mut input = File::open(src).map_err(|_| format!("{leaf} is missing, so the project can't include it"))?;
-            zip.start_file(format!("media/{i}_{leaf}"), opts).map_err(|e| e.to_string())?;
-            std::io::copy(&mut input, &mut zip).map_err(|e| e.to_string())?;
+            zip.start_file(format!("media/{i}_{leaf}"), opts).map_err(|e| io_text(&e.into()))?;
+            match File::open(src) {
+                Ok(mut input) => {
+                    let n = std::io::copy(&mut input, &mut zip).map_err(|e| io_text(&e))?;
+                    sizes.push(n);
+                }
+                Err(_) if i > 0 => {
+                    missing.push(leaf);
+                    sizes.push(0);
+                }
+                Err(_) => return Err(format!("{leaf} is missing, so the project can't include it")),
+            }
         }
-        zip.finish().map_err(|e| e.to_string())?;
-        Ok(())
+        zip.finish().map_err(|e| io_text(&e.into()))?;
+        verify(&tmp, state, &sizes)
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
-    entry(&target).ok_or_else(|| "saved, but couldn't read it back".into())
+    // Keep the last good bundle until the new one is in place.
+    let bak = target.with_extension("bak");
+    let had_old = target.exists();
+    if had_old {
+        let _ = std::fs::remove_file(&bak);
+        if let Err(e) = std::fs::rename(&target, &bak) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io_text(&e));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        if had_old {
+            let _ = std::fs::rename(&bak, &target);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_text(&e));
+    }
+    let mut e = entry(&target).ok_or_else(|| "saved, but couldn't read it back".to_string())?;
+    e.missing = missing;
+    Ok(e)
+}
+
+/// Reads a freshly written bundle back: the state must match and every file must have its size.
+fn verify(path: &Path, state: &str, sizes: &[u64]) -> Result<(), String> {
+    let bad = || "the saved project didn't read back correctly, so the old one was kept".to_string();
+    let mut zip = ZipArchive::new(File::open(path).map_err(|e| io_text(&e))?).map_err(|_| bad())?;
+    let mut json = String::new();
+    zip.by_name(STATE).map_err(|_| bad())?.read_to_string(&mut json).map_err(|_| bad())?;
+    if json != state || zip.len() != sizes.len() + 1 {
+        return Err(bad());
+    }
+    let mut seen = vec![false; sizes.len()];
+    for idx in 0..zip.len() {
+        let f = zip.by_index(idx).map_err(|_| bad())?;
+        let Some(rest) = f.name().strip_prefix("media/") else { continue };
+        let Some(n) = rest.split_once('_').and_then(|(n, _)| n.parse::<usize>().ok()) else { continue };
+        if n >= sizes.len() || f.size() != sizes[n] {
+            return Err(bad());
+        }
+        seen[n] = true;
+    }
+    if seen.iter().all(|s| *s) { Ok(()) } else { Err(bad()) }
+}
+
+/// The newest good bundle among `path` and its `.bak`: used to open a project whose file got damaged.
+pub fn readable(path: &Path) -> PathBuf {
+    if entry(path).is_some() {
+        return path.to_path_buf();
+    }
+    let bak = path.with_extension("bak");
+    if entry(&bak).is_some() { bak } else { path.to_path_buf() }
 }
 
 /// Only files inside the Projects folder with the project extension.
@@ -116,6 +193,7 @@ fn entry(path: &Path) -> Option<ProjectEntry> {
         modified,
         duration: v["duration"].as_f64().unwrap_or(0.0),
         files,
+        missing: Vec::new(),
     })
 }
 
@@ -138,7 +216,9 @@ pub fn open(path: &Path, save_folder: &Path, media_dir: &Path, stamp: u128) -> R
     if !is_bundle(path, &root) {
         return Err("that isn't one of your Archy projects".into());
     }
-    let mut zip = ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|_| "that project file is damaged".to_string())?;
+    // A damaged bundle falls back to its previous good copy (`.bak`).
+    let actual = readable(path);
+    let mut zip = ZipArchive::new(File::open(&actual).map_err(|e| e.to_string())?).map_err(|_| "that project file is damaged".to_string())?;
     let mut state = String::new();
     zip.by_name(STATE).map_err(|_| "that project file is damaged".to_string())?.read_to_string(&mut state).map_err(|e| e.to_string())?;
     let stem = path.file_stem().map(|s| clean(&s.to_string_lossy())).unwrap_or_else(|| "project".into());
@@ -156,22 +236,45 @@ pub fn open(path: &Path, save_folder: &Path, media_dir: &Path, stamp: u128) -> R
         found.push((n, idx, clean(leaf)));
     }
     found.sort();
-    let mut files = Vec::with_capacity(found.len());
-    for (k, (_, idx, leaf)) in found.iter().enumerate() {
-        let dest = if k == 0 {
-            main_dir.join(leaf)
-        } else {
-            let ext = Path::new(leaf).extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-                .unwrap_or_else(|| "bin".into());
-            media_dir.join(format!("{}.{ext}", stamp + k as u128))
-        };
-        let mut f = zip.by_index(*idx).map_err(|e| e.to_string())?;
-        let mut out = File::create(&dest).map_err(|e| e.to_string())?;
-        std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
-        files.push(dest.to_string_lossy().into_owned());
+    let mut files: Vec<String> = Vec::with_capacity(found.len());
+    let mut made: Vec<PathBuf> = Vec::new();
+    let unpack = (|| -> Result<(), String> {
+        for (k, (_, idx, leaf)) in found.iter().enumerate() {
+            let dest = if k == 0 {
+                main_dir.join(leaf)
+            } else {
+                let ext = Path::new(leaf).extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .unwrap_or_else(|| "bin".into());
+                media_dir.join(format!("{}.{ext}", stamp + k as u128))
+            };
+            let mut f = zip.by_index(*idx).map_err(|e| e.to_string())?;
+            if k > 0 && f.size() == 0 {
+                files.push(String::new()); // a file that was already gone when the project was saved
+                continue;
+            }
+            // The main clip is kept beside the bundle: reuse it when it is already there and whole.
+            if k == 0 && std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size()) {
+                files.push(dest.to_string_lossy().into_owned());
+                continue;
+            }
+            let mut out = File::create(&dest).map_err(|e| io_text(&e))?;
+            if k > 0 {
+                made.push(dest.clone());
+            }
+            std::io::copy(&mut f, &mut out).map_err(|e| io_text(&e))?;
+            files.push(dest.to_string_lossy().into_owned());
+        }
+        Ok(())
+    })();
+    if let Err(e) = unpack {
+        // Don't leave half-unpacked media behind.
+        for m in made {
+            let _ = std::fs::remove_file(m);
+        }
+        return Err(e);
     }
-    if files.is_empty() {
+    if files.first().is_none_or(|f| f.is_empty()) {
         return Err("that project has no clip inside".into());
     }
     Ok(OpenedProject { state, files })
@@ -224,6 +327,37 @@ mod tests {
         assert_ne!(e2.path, e.path);
         let e3 = save(&root, "My edit", state, &[a.to_string_lossy().into()], Some(&e.path)).unwrap();
         assert_eq!((e3.path, e3.files), (e.path.clone(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replacing_keeps_the_previous_bundle_as_backup() {
+        let root = scratch("bak");
+        let a = root.join("clip.mp4");
+        std::fs::write(&a, b"MAIN").unwrap();
+        let e = save(&root, "Edit", r#"{"v":1}"#, &[a.to_string_lossy().into()], None).unwrap();
+        let e2 = save(&root, "Edit", r#"{"v":2}"#, &[a.to_string_lossy().into()], Some(&e.path)).unwrap();
+        let bak = Path::new(&e2.path).with_extension("bak");
+        assert!(bak.exists());
+        // Damage the live bundle: opening falls back to the backup (v1).
+        std::fs::write(&e2.path, b"garbage").unwrap();
+        let o = open(Path::new(&e2.path), &root, &root.join("m"), 1).unwrap();
+        assert_eq!(o.state, r#"{"v":1}"#);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_added_file_is_stored_empty_but_the_main_clip_is_required() {
+        let root = scratch("gone");
+        let a = root.join("clip.mp4");
+        std::fs::write(&a, b"MAIN").unwrap();
+        let gone = root.join("sfx.mp3");
+        let e = save(&root, "Edit", "{}", &[a.to_string_lossy().into(), gone.to_string_lossy().into()], None).unwrap();
+        assert_eq!(e.missing, vec!["sfx.mp3".to_string()]);
+        let o = open(Path::new(&e.path), &root, &root.join("m"), 1).unwrap();
+        assert_eq!(o.files.len(), 2);
+        assert!(o.files[1].is_empty());
+        assert!(save(&root, "Edit2", "{}", &[gone.to_string_lossy().into()], None).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

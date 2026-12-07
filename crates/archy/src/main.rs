@@ -1139,6 +1139,19 @@ impl App {
                     i.gpu,
                     rec.audio_report.join(", ")
                 ));
+                // A source that could not start is skipped by the recorder; never let that
+                // pass silently (a clip with no microphone is the worst surprise).
+                let failed: Vec<&str> = rec.audio_report.iter().filter(|r| !r.ends_with(": ok")).map(String::as_str).collect();
+                if !failed.is_empty() {
+                    let mic_lost = self.settings.mic_wanted() && failed.iter().any(|r| r.starts_with("Microphone"));
+                    let main_lost = failed.iter().any(|r| r.starts_with("Everything"));
+                    notify(
+                        self.window.0 as isize,
+                        if mic_lost { "Microphone is not recording" } else if main_lost { "Main audio is not recording" } else { "Some audio is not recording" },
+                        &format!("Archy could not start: {}. Check Windows Settings > Privacy > Microphone, and the device chosen in Archy's audio settings.", failed.join("; ")),
+                        true,
+                    );
+                }
                 if done.fps < self.settings.fps && !done.notes.is_empty() {
                     notify(
                         self.window.0 as isize,

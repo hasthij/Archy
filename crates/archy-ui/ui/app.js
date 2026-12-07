@@ -70,6 +70,10 @@ function show(name) {
   if (window.editorOpen?.() && name !== "editor") {
     if (window.editorBusy?.()) { toast("Exporting: wait for it to finish first"); return; }
     if (!window.editorUnsaved?.()) { window.closeEditor(); show(name); return; }
+    if (window.editorAutoSave?.()) {
+      window.editorFlush().then((ok) => { if (ok) { window.closeEditor(); show(name); } else toast("Could not save, so the editor stays open"); });
+      return;
+    }
     askConfirm("Leave the editor?", "This project has changes you haven't saved. Use Save project first, or leave and lose them.", "Leave without saving", () => { window.closeEditor(); show(name); });
     return;
   }
@@ -108,6 +112,19 @@ async function loadProjects() {
         async () => { try { await invoke("recycle_project", { path: p.path }); toast("Project deleted. It is in the Recycle Bin"); loadProjects(); } catch (x) { toast(String(x)); } }) })))));
 }
 window.loadProjects = loadProjects;
+
+// Projects page tabs: Projects | Editing Assets (the library mounts the first time it is opened).
+let assetsCtl = null;
+function pjTab(name) {
+  document.querySelectorAll(".pj-tab").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === name)));
+  $("#pj-projects").hidden = name !== "projects";
+  $("#pj-assets").hidden = name !== "assets";
+  $("#pj-root").classList.toggle("wide", name === "assets");
+  if (name === "assets") { if (!assetsCtl) assetsCtl = window.Assets.mount($("#pj-assets"), {}); else assetsCtl.reload(); }
+  else assetsCtl?.stop();
+}
+document.querySelectorAll(".pj-tab").forEach((b) => b.addEventListener("click", () => pjTab(b.dataset.tab)));
+window.showAssets = () => { show("projects"); pjTab("assets"); };
 $("#pj-folder").addEventListener("click", () => invoke("open_clips_folder").catch((x) => toast(String(x))));
 $("#pj-import").addEventListener("click", () => $("#pj-file").click());
 $("#pj-file").addEventListener("change", async (e) => {
@@ -319,6 +336,7 @@ function when(ms) {
 
 let clipsSig = "";
 /// Reloads the list; re-renders only when it really changed (keeps thumbnails and hover state). Returns true if changed.
+window.loadClips = () => loadClips();
 async function loadClips() {
   let next; try { next = await invoke("list_clips"); } catch { next = []; }
   const sig = next.map((c) => `${c.path}|${c.bytes}|${c.modified}`).join("\n");
@@ -703,6 +721,16 @@ async function repairClip(c) {
     loadClips();
   } catch (x) { toast(String(x)); }
 }
+/// The editor could not open a clip: ask whether to rebuild it, then open the repaired copy.
+window.repairClipOffer = (c) => askConfirm("This clip won't open", `${c.name} may be damaged. Archy can make a repaired copy next to it; the original is never changed.`, "Repair it", async () => {
+  toast(`Repairing ${c.name}: a copy is being made, the original stays as it is`);
+  try {
+    const r = await invoke("repair_clip", { path: c.path });
+    loadClips();
+    toast(r.audio_only ? "Only the sound could be saved, under a black picture. Opening the copy" : "Repaired. Opening the copy");
+    window.openEditor({ path: r.path, name: c.name + " (repaired)" }, { noRepairOffer: true });
+  } catch (x) { toast(String(x)); }
+});
 async function deleteClip(c) {
   try { await invoke("recycle_clip", { path: c.path }); toast(`Deleted ${c.name}. It is in the Recycle Bin`); loadClips(); } catch (x) { toast(String(x)); }
 }
@@ -1638,8 +1666,10 @@ function renderGeneral() {
       "Never forgetting to open Archy before playing.", "Starting Archy yourself only when you want it.", false),
     onOff("tray_recording_dot", "Recording dot on the tray icon", "A small red dot on Archy's icon while a game is being recorded.",
       "Seeing at a glance that Archy is recording.", "A plain icon at all times."),
-    onOff("check_updates", "Check for updates", "When Archy starts, it asks GitHub whether a newer version exists. This is the only time Archy goes online. Updating always asks you first.",
+    onOff("check_updates", "Check for updates", "When Archy starts, it asks GitHub whether a newer version exists. This is the only time Archy goes online. Unless \"Update automatically\" is on, updating always asks you first.",
       "Getting fixes as soon as they're out.", "Archy never goes online; you update by downloading the installer yourself."),
+    onOff("auto_update", "Update automatically", "When a newer version is found, Archy downloads it, checks it against GitHub's fingerprint and installs it quietly, with no window. It waits while a game is being recorded, so a recording is never cut off. Needs \"Check for updates\".",
+      "Always being on the latest version without lifting a finger.", "Updating only when you choose to (Archy asks first).", false),
     onOff("discord_status", "Show Archy on your Discord status", "Your Discord profile shows Archy and the game you're clipping (just Archy when there's no game). It talks only to the Discord app on this PC. Needs the Discord desktop app open.",
       "Friends seeing what you're playing and that Archy has your back.", "Your Discord status is never touched.", false),
     logCard());
@@ -2362,6 +2392,11 @@ async function checkUpdate(openDialog = true) {
   const fresh = !knownUpdate || knownUpdate.version !== u.version;
   knownUpdate = u;
   setUpdateDot(true);
+  if (settings?.auto_update) {
+    try { await invoke("auto_update_now"); toast(`Updating Archy to ${u.version}…`); }
+    catch (e) { if (String(e) !== "recording") toast(`Automatic update failed: ${e}`); }
+    return;
+  }
   if (openDialog) updateDialog(u);
   else if (fresh) toast(`Archy ${u.version} is available: click Check for updates`);
 }
@@ -2584,22 +2619,54 @@ function renderSounds() {
   });
 })();
 
-// ---------- drag an .mp4 onto the window to edit it ----------
+// ---------- drag an .mp4 onto the window to add it to the library ----------
+const IMPORT_CHUNK = 8 << 20;
+/// Copies one dropped video into the library in pieces (it can be gigabytes), then checks it plays.
+async function importVideo(f, label) {
+  const name = encodeURIComponent(f.name);
+  try {
+    for (let off = 0; off < f.size || off === 0; off += IMPORT_CHUNK) {
+      await invoke("import_clip_chunk", await f.slice(off, off + IMPORT_CHUNK).arrayBuffer(), { headers: { "x-name": name, "x-offset": String(off) } });
+      toast(`${label}Adding ${f.name}… ${Math.min(100, Math.round(((off + IMPORT_CHUNK) / Math.max(1, f.size)) * 100))}%`);
+      if (f.size === 0) break;
+    }
+    return await invoke("import_clip_done", { name: f.name });
+  } catch (e) {
+    invoke("import_clip_cancel", { name: f.name }).catch(() => {});
+    throw e;
+  }
+}
 (function dragDrop() {
-  let depth = 0;
+  let depth = 0, busy = false;
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
   const set = (on) => { document.body.classList.toggle("dragging", on); document.querySelector(".dz")?.classList.toggle("over", on); };
-  addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; set(true); });
+  addEventListener("dragenter", (e) => { if (!hasFiles(e) || window.editorOpen?.() || e.target.closest?.("[data-own-drop]")) return; e.preventDefault(); depth++; set(true); });
   addEventListener("dragleave", (e) => { if (!hasFiles(e)) return; depth = Math.max(0, depth - 1); if (!depth) set(false); });
-  addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
-  addEventListener("drop", (e) => {
-    if (!hasFiles(e)) return;
+  addEventListener("dragover", (e) => { if (hasFiles(e) && !window.editorOpen?.() && !e.target.closest?.("[data-own-drop]")) e.preventDefault(); });
+  addEventListener("drop", async (e) => {
+    if (!hasFiles(e) || window.editorOpen?.() || e.target.closest?.("[data-own-drop]")) return; // the editor and Editing Assets take its own drops (media for the timeline)
     e.preventDefault(); depth = 0; set(false);
-    const f = [...e.dataTransfer.files].find((x) => /\.mp4$/i.test(x.name));
-    if (!f) return toast("Drop an .mp4 file");
-    // The WebView gives no path, so match a library clip by file name.
-    const c = clips.find((x) => x.path.split(/[\\/]/).pop().toLowerCase() === f.name.toLowerCase());
-    if (c) openEditor(c); else toast("Not in your library. Use Browse files…");
+    const all = [...e.dataTransfer.files], vids = all.filter((x) => /\.mp4$/i.test(x.name));
+    if (!vids.length) return toast("Drop an .mp4 file");
+    if (busy) return toast("Still adding the last video. Wait a moment");
+    busy = true;
+    if (!clips.length) await loadClips();
+    let added = 0, same = 0, last = null;
+    try {
+      for (const [i, f] of vids.entries()) {
+        const label = vids.length > 1 ? `${i + 1}/${vids.length} ` : "";
+        // Already in the library (same name and size): don't copy it twice.
+        const dup = clips.find((x) => x.kind === "clip" && x.path.split(/[\\/]/).pop().toLowerCase() === f.name.toLowerCase() && x.bytes === f.size);
+        if (dup) { same++; last = dup; continue; }
+        try { last = await importVideo(f, label); added++; }
+        catch (x) { toast(String(x)); }
+      }
+    } finally { busy = false; }
+    if (added) await loadClips();
+    if (added || same) {
+      show("clips");
+      toast(added ? `Added ${added} video${added === 1 ? "" : "s"} to your clips` : "Already in your clips");
+    }
   });
 })();
 

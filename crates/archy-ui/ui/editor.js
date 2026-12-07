@@ -302,7 +302,12 @@ async function openEditor(clip, opts = {}) {
   if (!ready) { toast("The editor's video tools aren't installed yet. Update or reinstall Archy to get them."); return; }
   let info;
   try { info = await invoke("clip_info", { path: clip.path }); }
-  catch (e) { toast(String(e)); return; }
+  catch (e) {
+    toast(String(e));
+    // A clip that won't open is often just damaged (crash, power cut): offer a repaired copy.
+    if (clip.path && !opts.noRepairOffer && window.repairClipOffer) window.repairClipOffer({ path: clip.path, name: clip.name || "this clip" });
+    return;
+  }
   if (!$("#player").hidden) closePlayer();
   const ev = everythingTrack(info.tracks);
   ed = {
@@ -312,6 +317,8 @@ async function openEditor(clip, opts = {}) {
     sep: info.tracks.map(() => 100),
     mute: info.tracks.map(() => false),
     solo: -1,
+    // false: the clip's Everything track plays. true: the separate sources are mixed instead. Only the user (or the first touch of a source strip, with a notice) changes it; it never flips back by itself.
+    mixSources: false,
     items: [], lanes: { text: 1, image: 1, video: 1, audio: 1 }, audioLanes: [], media: [], selected: null,
     format: opts.format || "mp4", formats: [opts.format || "mp4"], gifWidth: 480, gifFps: 15,
     // Shape of the result: "original" or a crop like "9:16"; where the frame sits.
@@ -326,7 +333,9 @@ async function openEditor(clip, opts = {}) {
     nextClipId: 2, selClip: null, total: info.duration, t: 0, playing: false,
     pool: new Map(), gapAt: 0, snapOff: false, snapClips: true, snapHead: true, center: false, headGrab: false, clipTab: "video", fxKey: "", volFor: null, axisMin: 0, pad: 0, pps: 20, axisKey: "",
     audio: { ctx: null, buffers: null, gains: [], sources: [], t0: 0, at: 0 },
-    cap: { voices: true, people: 0, label: true, model: "parakeet110", detect: true, more: false, status: null, run: null, dl: null, spk: [], srt: false },
+    cap: { voices: true, people: 0, label: true, look: "Classic", model: "parakeet110", detect: true, more: false, status: null, run: null, dl: null, spk: [], srt: false },
+    // Try-on: `ghost` is a thing shown on the current frame without being on any track; `ghostPin` keeps it there until Add or Cancel.
+    ghost: null, ghostPin: false, previewFirst: false,
     busy: false, dirty: true, sig: "", lastT: -1, lastLabel: "", driftAt: 0, dom: {},
   };
   buildEditor();
@@ -342,10 +351,13 @@ function closeEditor() {
   if (!ed) return;
   if (ed.busy) { toast("Exporting: wait for it to finish, or press Cancel export"); return; }
   stopAudio();
+  ed.ghost = null; ed.ghostPin = false;
   for (const it of ed.items) if (it.el) { it.el.pause(); it.el.removeAttribute("src"); it.el.load(); }
   if (ed.audio.ctx) ed.audio.ctx.close().catch(() => {});
   cancelAnimationFrame(ed.raf);
   clearInterval(ed.saveTimer);
+  clearInterval(ed.autoTimer);
+  invoke("set_editor_dirty", { dirty: false }).catch(() => {});
   ed.resize?.disconnect(); ed.dom.fit?.disconnect(); ed.dom.tlw?.disconnect();
   for (const v of [ed.dom.video, ...ed.pool.values()]) { v.pause(); v.removeAttribute("src"); v.load(); }
   ed = null;
@@ -358,9 +370,15 @@ function closeEditor() {
 /// Any source changed or muted: mix the sources instead (master scales them all).
 /// A real mixer: with any source strips, Master scales the sources together and the
 /// Everything track is not played. Everything alone only when it is the clip's only track.
-function sourcesTouched() {
-  return ed.info.tracks.some((_, i) => i !== ed.ev && (ed.sep[i] !== 100 || ed.mute[i]));
+function sourcesTouched() { return ed.mixSources; }
+/// A source strip was used: from now on the sources are what you hear (stays until the user switches back).
+function touchSource() {
+  if (ed.mixSources || ed.ev < 0) return;
+  ed.mixSources = true;
+  toast("Now playing the separate sources, not the Everything track. Switch back under Sound source");
 }
+/// Projects saved before the explicit switch: a touched strip meant mixing.
+function legacyMix(s) { return (s.sep || []).some((v, i) => i !== ed.ev && (v !== 100 || (s.mute || [])[i])); }
 function volumes() {
   // Untouched sources: play Everything alone. Any source moved or muted: Everything goes
   // quiet and the sources are mixed instead (subtracting one from Everything never cancels:
@@ -378,6 +396,29 @@ function volumes() {
 // Long sessions: decoding every track whole costs gigabytes, so only a window around the playhead is decoded.
 const AUDIO_WINDOW = 120, WINDOW_MIN_CLIP = 180;
 
+/// Loudest sample of a decoded track (every 64th sample is plenty to tell silence from sound).
+function trackPeak(buf) {
+  let peak = 0;
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < d.length; i += 64) { const v = Math.abs(d[i]); if (v > peak) peak = v; }
+  }
+  return peak;
+}
+
+/// Fail-safe: if the Everything track is silent but a source track has sound, play the sources instead of an apparently muted clip.
+function pickAudibleSource(mine, buffers) {
+  if (mine.mixSources || mine.ev < 0 || !buffers[mine.ev]) return;
+  const peaks = buffers.map(trackPeak);
+  if (!Clips.everythingSilent(peaks, mine.ev)) return;
+  // The fail-safe is not an edit: keep "unsaved" as it was.
+  const wasBase = mine.baseMix === mixSig(), wasSaved = mine.savedSig !== undefined && projectSig() === mine.savedSig;
+  mine.mixSources = true;
+  if (wasBase) mine.baseMix = mixSig();
+  if (wasSaved) mine.savedSig = projectSig();
+  toast("The Everything track is silent, so Archy is playing the separate sources. Switch under Sound source");
+}
+
 async function fetchAudioWindow(mine, from) {
   const windowed = mine.info.duration > WINDOW_MIN_CLIP;
   const files = await invoke("editor_tracks", { path: mine.clip.path, count: mine.info.tracks.length, from: windowed ? from : 0, len: windowed ? AUDIO_WINDOW : 0 });
@@ -385,9 +426,21 @@ async function fetchAudioWindow(mine, from) {
   const a = mine.audio;
   a.ctx ??= new AudioContext();
   const ctx = a.ctx;
-  const buffers = await Promise.all(files.map((f) =>
-    fetch(fileSrc(f[0])).then((r) => r.arrayBuffer()).then((b) => ctx.decodeAudioData(b))));
+  // One track that won't decode must not take the others' sound with it: it plays as silence.
+  let failed = 0;
+  const bad = new Set();
+  const buffers = await Promise.all(files.map((f, i) =>
+    fetch(fileSrc(f[0])).then((r) => r.arrayBuffer()).then((b) => ctx.decodeAudioData(b))
+      .catch(() => { failed++; bad.add(i); return ctx.createBuffer(1, 1, ctx.sampleRate); })));
   if (ed !== mine) return false;
+  if (failed) toast(`${failed} sound track${failed > 1 ? "s" : ""} couldn't be loaded for the preview; the rest still play`);
+  if (!a.checked) {
+    a.checked = true;
+    if (!windowed && !bad.has(mine.ev)) pickAudibleSource(mine, buffers);
+    // A whole-clip decode with a silent Microphone track: say so, so a lost mic is never a surprise at export.
+    const mic = mine.info.tracks.indexOf("Microphone");
+    if (!windowed && mic >= 0 && !bad.has(mic) && buffers[mic] && trackPeak(buffers[mic]) < Clips.SILENT_PEAK) toast("The Microphone track in this clip is silent: the mic was not picked up while recording");
+  }
   if (!a.master) {
     a.master = ctx.createAnalyser();
     a.master.connect(ctx.destination);
@@ -412,7 +465,7 @@ async function loadPreviewAudio() {
     if (!(await fetchAudioWindow(mine, Math.max(0, t - 5)))) return;
   } catch (e) { toast("Audio preview unavailable: " + e); return; }
   finally { mine.audio.loading = false; }
-  if (mine.playing && curClip()?.media.isRec) startAudio(mine.dom.video.currentTime);
+  if (mine.playing && curClip()?.media.isRec && !curClip().freeze) startAudio(mine.dom.video.currentTime);
 }
 
 // Playhead left (or is nearing the end of) the decoded window: load the one around it.
@@ -424,7 +477,7 @@ async function moveAudioWindow(t) {
   try { await fetchAudioWindow(mine, Math.max(0, t - 5)); }
   catch (e) { toast("Audio preview unavailable: " + e); if (ed === mine) a.failed = true; return; }
   finally { a.loading = false; }
-  if (ed === mine && mine.playing && curClip()?.media.isRec) startAudio(mine.dom.video.currentTime);
+  if (ed === mine && mine.playing && curClip()?.media.isRec && !curClip().freeze) startAudio(mine.dom.video.currentTime);
 }
 
 function applyVolumes() {
@@ -510,6 +563,7 @@ const ED_ICONS = {
   snapclip: '<rect x="2" y="8" width="8" height="8" rx="1"/><rect x="14" y="8" width="8" height="8" rx="1"/><path d="M12 5v14"/>',
   center: '<path d="M12 3v18"/><path d="M4 8l-2 4 2 4M20 8l2 4-2 4"/><path d="M7 12h3M14 12h3"/>',
   snaphead: '<path d="M12 7v14"/><path d="M7 3h10v4l-5 3-5-3z"/>',
+  freeze: '<rect x="4" y="4" width="16" height="16"/><path d="M12 4v16M4 12h16"/>',
   mag: '<path d="M6 3v9a6 6 0 0 0 12 0V3"/><path d="M6 8h4M14 8h4"/>',
   zin: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6M11 8v6"/>',
   zout: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6"/>',
@@ -562,7 +616,8 @@ function buildEditor() {
   d.crop = el("div", { class: "ed-crop", hidden: true }, d.cropGrip);
   d.aimOver = el("div", { class: "ed-aimover", hidden: true });
   d.aimOver.addEventListener("pointerdown", (e) => { if (e.target.closest(".msg")) return; e.preventDefault(); e.stopPropagation(); aimOverClick(e); });
-  d.stage = el("div", { class: "ed-stage" }, d.video, d.canvas, d.crop, d.aimOver);
+  d.ghostBar = el("div", { class: "ed-ghostbar", role: "group", "aria-label": "Preview", hidden: true });
+  d.stage = el("div", { class: "ed-stage" }, d.video, d.canvas, d.crop, d.aimOver, d.ghostBar);
   cropDrag(d.cropGrip);
   cropHandles(d.crop);
   stagePointer(d.canvas);
@@ -653,11 +708,11 @@ function buildEditor() {
   const box = el("div", { class: "ed-box", role: "dialog", "aria-modal": "true", "aria-label": "Clip editor" },
     el("div", { class: "player-bar" },
       (d.title = el("span", { class: "ed-title", text: `Edit · ${ed.clip.name}`, title: "Click to rename (F2)" })),
-      iconBtn("swap", "Change clip", { onclick: () => { if (projectUnsaved() && !confirm("This project has changes you haven't saved. Change clip anyway?")) return; closeEditor(); window.openPicker?.(); } }),
-      (d.saveProject = iconBtn("save", "Save project", { title: "Save the edit and its clips as one project you can reopen or send to someone", onclick: saveProject })),
+      iconBtn("swap", "Change clip", { onclick: async () => { if (projectUnsaved() && !autoSaveOn() && !confirm("This project has changes you haven't saved. Change clip anyway?")) return; await flushSave(); closeEditor(); window.openPicker?.(); } }),
+      (d.saveProject = iconBtn("save", "Save project", { title: "Save the edit and its clips as one project you can reopen or send to someone", onclick: () => saveProject() })),
       (d.saveChip = el("span", { class: "ed-savechip", role: "status", "aria-live": "polite" })),
       d.exportBtn,
-      (d.close = iconBtn("x", "Close", { onclick: closeEditor }))),
+      (d.close = iconBtn("x", "Close", { onclick: leaveEditor }))),
     d.exportPop,
     (d.body = el("div", { class: "ed-body" },
       d.leftBox,
@@ -681,6 +736,7 @@ function buildEditor() {
           el("span", { class: "ed-tsep" }),
           (d.magnet = iconBtn("mag", "Magnet", { title: "Magnet on: main-track clips close every gap and stay in order. Off: place clips anywhere. Hold Alt while dragging to flip it for that drag (M).", "aria-pressed": String(!ed.snapOff),
             onclick: () => { setMagnet(!ed.snapOff); toast(ed.snapOff ? "Magnet off: free placement" : "Magnet on: clips click into place"); } })),
+          iconBtn("freeze", "Freeze frame", { title: "Hold the picture at the playhead as a 5 s clip, splitting the clip there. Drag its edges to make it shorter or longer (up to 60 s).", onclick: freezeHere }),
           (d.snapClipBtn = iconBtn("snapclip", "Clip snap", { title: "Clip snap on: clips and items land on 0.1 s steps and click to other clips' and items' edges, on any track. Off: they move smoothly. Hold Alt while dragging to flip it.",
             onclick: () => { ed.snapClips = !ed.snapClips; snapLabels(); toast(ed.snapClips ? "Clip snap on: 0.1 s steps and edges" : "Clip snap off: clips move smoothly"); } })),
           (d.snapHeadBtn = iconBtn("snaphead", "Playhead snap", { title: "Playhead snap on: dragging the playhead jumps in 0.1 s steps and clicks to clip and item edges. Off: it moves smoothly. Hold Alt while dragging to flip it.",
@@ -749,12 +805,12 @@ function buildEditor() {
   box.addEventListener("keydown", (e) => { if (e.key === "F2" && !e.target.closest("input,textarea")) { e.preventDefault(); renameHere(); } });
 
   const v = d.video;
-  v.addEventListener("loadedmetadata", () => { const c = curClip(); if (c?.media.isRec) v.currentTime = Clips.toSource(c, ed.t); });
-  v.addEventListener("playing", () => { const c = curClip(); if (ed.playing && c?.media.isRec) startAudio(v.currentTime, Clips.speedAt(c, v.currentTime)); });
+  v.addEventListener("loadedmetadata", () => { const c = curClip(); if (c?.media.isRec) v.currentTime = Clips.srcTime(c, ed.t); });
+  v.addEventListener("playing", () => { const c = curClip(); if (ed.playing && c?.media.isRec && !c.freeze) startAudio(v.currentTime, Clips.speedAt(c, v.currentTime)); });
   v.addEventListener("pause", stopAudio);
   v.addEventListener("seeking", stopAudio);
   v.addEventListener("waiting", stopAudio);
-  v.addEventListener("seeked", () => { ed.dirty = true; const c = curClip(); if (ed.playing && !v.paused && c?.media.isRec) startAudio(v.currentTime, Clips.speedAt(c, v.currentTime)); });
+  v.addEventListener("seeked", () => { ed.dirty = true; const c = curClip(); if (ed.playing && !v.paused && c?.media.isRec && !c.freeze) startAudio(v.currentTime, Clips.speedAt(c, v.currentTime)); });
 
   // The canvas matches its on-screen size (sharp, and far cheaper than clip size).
   ed.resize = new ResizeObserver(() => {
@@ -776,9 +832,11 @@ function buildEditor() {
   ed.raf = requestAnimationFrame(tick);
   refreshSaveChip();
   ed.saveTimer = setInterval(refreshSaveChip, 2500);
+  ed.autoTimer = setInterval(autoSave, AUTOSAVE_MS);
   magnetLabel();
   snapLabels();
   renderBay(); renderAudio(); renderLanes(); renderProps(); renderExport(); renderCrop(); renderSections(); applyCropView();
+  ed.baseMix = mixSig();
 }
 
 // ---------- auto captions ----------
@@ -808,16 +866,18 @@ const CAP_LOOKS = [
   ["Subtitle", { bold: false, outline: false, bg: "#000000CC", spacing: 0.01 }],
   ["Retro", { upper: true, outline: false, shadow: true, bg: "#FFE14DE6", color: "#1A1A1A", spacing: 0.06 }],
 ];
+/// A new speaker's starting style: the look picked before generating (Classic = plain).
+function newSpeaker(i, lookName) {
+  const c = ed.cap, look = CAP_LOOKS.find(([label]) => label === (lookName || c.look))?.[1] || {};
+  return Object.assign({ name: c.youFirst ? (i === 0 ? "You" : `User ${i}`) : `User ${i + 1}`, color: CAP_COLORS[i % CAP_COLORS.length], font: "Segoe UI", size: 0.06, y: 0.88 }, CAP_PLAIN, look);
+}
 function capSpeaker(n) {
   const c = ed.cap;
-  while (c.spk.length <= n) {
-    const i = c.spk.length;
-    c.spk.push({ name: c.youFirst ? (i === 0 ? "You" : `User ${i}`) : `User ${i + 1}`, color: CAP_COLORS[i % CAP_COLORS.length], font: "Segoe UI", size: 0.06, y: 0.88 });
-  }
+  while (c.spk.length <= n) c.spk.push(newSpeaker(c.spk.length));
   return c.spk[n];
 }
-function styleCaption(it) {
-  const sp = capSpeaker(it.speaker);
+function styleCaption(it, speaker) {
+  const sp = speaker || capSpeaker(it.speaker);
   // Lines that overlap in time (people talking over each other) stack upward instead of printing on top of each other.
   Object.assign(it, {
     font: sp.font, size: sp.size, color: sp.color, outline: sp.outline !== false,
@@ -838,6 +898,18 @@ function applyCapLook(n, look) {
   const sp = capSpeaker(n);
   Object.assign(sp, CAP_PLAIN, look);
   applySpeaker(n);
+}
+const SAMPLE_CAPTION = "This is how your captions look";
+/// A caption-shaped item that is on no track, styled by `speaker`, for the try-on preview.
+function sampleCaption(speaker) {
+  const it = { id: -1, kind: "text", cap: true, lane: -1, speaker: 0, start: ed.t, end: ed.t + 3, text: SAMPLE_CAPTION };
+  styleCaption(it, speaker);
+  return it;
+}
+/// Chip that previews a caption look on the frame while hovered; `pick` applies it.
+function lookChip(label, look, speakerFor, pick, title) {
+  const b = el("button", { class: "chip", title, "aria-pressed": String(ed.cap.look === label && !speakerFor) }, label);
+  return tryOn(b, () => sampleCaption(Object.assign({}, speakerFor ? { ...speakerFor() } : newSpeaker(0, label), CAP_PLAIN, look)), pick);
 }
 function applySpeaker(n, resetPos) { for (const it of capItems()) if (it.speaker === n) { if (resetPos) it.moved = false; styleCaption(it); } ed.dirty = true; }
 
@@ -896,7 +968,7 @@ async function generateCaptions(scope) {
   const c = ed.cap, mine = ed;
   if (c.run || c.dl) return;
   if (!mine.info.tracks.length) { toast("This clip has no sound to caption"); return; }
-  const recs = (scope === "part" ? [selectedClip()] : mine.clips).filter((x) => x?.media.isRec);
+  const recs = (scope === "part" ? [selectedClip()] : mine.clips).filter((x) => x?.media.isRec && !x.freeze);
   if (!recs.length) { toast(scope === "part" ? "Select a clip of the recording first" : "There is no recording clip to caption"); return; }
   const len = recs.reduce((a, x) => a + (x.out - x.in), 0);
   if (len < 0.5) { toast("That part is too short to caption"); return; }
@@ -1031,6 +1103,11 @@ function renderCaptions() {
           title: n ? `Exactly ${n} ${n === 1 ? "person talks" : "people talk"}` : "Let Archy work it out",
           onclick: () => { c.people = n; renderCaptions(); } }, label))),
         el("p", { class: "ed-note", text: "People talking: if one person keeps getting split into two, set the real number. Auto can split a quiet or crackly mic into a second person." }));
+      kids.push(el("div", { class: "t2", text: "Caption look" }),
+        el("div", { class: "chips ed-chips", role: "group", "aria-label": "Caption look before generating" },
+          CAP_LOOKS.map(([label, look]) => lookChip(label, look, null, () => { c.look = label; for (let i = 0; i < c.spk.length; i++) if (!capItems().some((x) => x.speaker === i)) c.spk[i] = newSpeaker(i); renderCaptions(); }, `Start your captions with the ${label} look. Hover to see it on this frame.`))),
+        el("p", { class: "ed-note", text: "Hover a look to see it on the picture before you pick it. Every look can be changed per speaker after generating." }),
+        previewToggle());
       if (c.more) kids.push(el("div", { class: "chips ed-chips", role: "group", "aria-label": "Caption model" },
         CAP_MODELS.map(([id, name, hint, mb]) => el("button", { class: "chip", "aria-pressed": String(c.model === id), title: hint,
           onclick: () => { c.model = id; renderCaptions(); } }, `${name}${st[id] ? "" : ` · ${mb} MB`}`))),
@@ -1093,8 +1170,7 @@ function renderCaptions() {
           sizeSlider("Size", sp.size * 100, 2, 20, (v) => { sp.size = v / 100; applySpeaker(n); }),
           el("div", { class: "t2", text: "Look" }),
           el("div", { class: "chips ed-chips", role: "group", "aria-label": "Caption look" },
-            CAP_LOOKS.map(([label, look]) => el("button", { class: "chip", title: `Give ${sp.name}'s captions the ${label} look`,
-              onclick: () => { snap(); applyCapLook(n, look); renderCaptions(); renderLanes(); } }, label))),
+            CAP_LOOKS.map(([label, look]) => lookChip(label, look, () => sp, () => { snap(); applyCapLook(n, look); renderCaptions(); renderLanes(); }, `Give ${sp.name}'s captions the ${label} look. Hover to see it on this frame.`))),
           el("div", { class: "ed-row" }, flag("Bold", "bold", true), flag("Italic", "italic"), flag("Shadow", "shadow"), flag("ALL CAPS", "upper")),
           flag("Outline", "outline", true),
           ...(sp.outline !== false ? [tint("Outline colour", "outlineColor", false, "#000000"),
@@ -1210,6 +1286,12 @@ function engage() {
   showClip(shownClip());
   applyVolumes();
   if (!c) { stopAudio(); return; }
+  if (c.freeze) {                                       // a held frame: the picture stays put and nothing plays
+    stopAudio();
+    if (!cur.paused) cur.pause();
+    if (Math.abs(cur.currentTime - c.fz) > 0.001) cur.currentTime = c.fz;
+    return;
+  }
   const sp = Clips.speedAt(c, cur.currentTime);
   cur.playbackRate = sp;
   if (!c.media.isRec) { cur.muted = !!c.mute; cur.volume = clamp((c.vol ?? 100) / 100, 0, 1); }
@@ -1225,7 +1307,7 @@ function seek(t) {
   ed.t = clamp(t, 0, Math.max(0, ed.total));
   const c = curClip();
   if (c) {
-    const v = mediaEl(c), s = Clips.toSource(c, ed.t);
+    const v = mediaEl(c), s = Clips.srcTime(c, ed.t);
     if (Math.abs(v.currentTime - s) > 0.001) v.currentTime = s;
   }
   ed.gapAt = performance.now();
@@ -1251,8 +1333,8 @@ function handoff(prev) {
   if (ed.t >= ed.total - 0.001) { ed.t = ed.total; setPlaying(false); return; }
   const n = curClip();
   if (n) {
-    const v = mediaEl(n), s = Clips.toSource(n, ed.t);
-    const same = prev && mediaEl(prev) === v && Math.abs(v.currentTime - s) < 0.15 && prev.speed === n.speed;
+    const v = mediaEl(n), s = Clips.srcTime(n, ed.t);
+    const same = prev && !n.freeze && !prev.freeze && mediaEl(prev) === v && Math.abs(v.currentTime - s) < 0.15 && prev.speed === n.speed;
     if (!same) v.currentTime = s;
     if (!same) stopAudio();
   }
@@ -1268,6 +1350,11 @@ function advance(ts) {
     ed.t += dt;
     if (ed.t >= ed.total - 0.001) { handoff(null); return; }
     if (curClip()) handoff(null);
+    return;
+  }
+  if (c.freeze) {                                       // no video clock to follow: the held frame runs on wall time, like a gap
+    ed.t += dt;
+    if (ed.t >= Clips.clipEnd(c) - 0.02) { ed.t = Clips.clipEnd(c); handoff(c); }
     return;
   }
   const v = mediaEl(c);
@@ -1348,6 +1435,67 @@ function tick(ts) {
   ed.raf = requestAnimationFrame(tick);
 }
 
+// ---------- try-on: see a thing on the current frame before adding it ----------
+/// Draws the try-on item (not on any track) over the frame, with a dashed outline so it reads as a preview.
+function drawGhost(ctx, W, H, k) {
+  const g = ed.ghost?.it;
+  if (!g || (g.img && !g.img.complete)) return;
+  ctx.save();
+  drawItem(ctx, g, W, H, null);
+  const [w, h] = itemSize(g, W, H);
+  ctx.setLineDash([6 / k, 4 / k]);
+  ctx.lineWidth = 1.5 / k;
+  ctx.strokeStyle = "rgba(255,255,255,.85)";
+  ctx.strokeRect(g.x * W - w / 2, g.y * H - h / 2, w, h);
+  ctx.restore();
+}
+
+/// Show `it` on the frame (null = take it away). `add` is what Add to track does for it.
+function setGhost(it, add) {
+  if (!ed) return;
+  ed.ghost = it ? { it, add } : null;
+  if (!it) ed.ghostPin = false;
+  renderGhostBar();
+  ed.dirty = true; ed.lastT = -1;
+}
+
+/// The bar over the picture while a try-on is pinned: add it for real, or drop it.
+function renderGhostBar() {
+  const bar = ed.dom.ghostBar;
+  if (!bar) return;
+  bar.hidden = !(ed.ghostPin && ed.ghost);
+  if (bar.hidden) return;
+  const name = ed.ghost.it.name || ed.ghost.it.text || "this";
+  bar.replaceChildren(
+    el("span", { class: "ed-ghostname", text: `Preview: ${name}` }),
+    el("button", { class: "btn primary", text: "Add to track", onclick: () => { const g = ed.ghost; setGhost(null); g.add(); } }),
+    el("button", { class: "btn", text: "Cancel", onclick: () => setGhost(null) }));
+}
+
+/// Makes `btn` preview `make()` while hovered or focused; a click adds it, or (with Preview first on) pins the preview and asks.
+function tryOn(btn, make, add) {
+  const show = () => { if (ed && !ed.ghostPin) setGhost(make(), add); };
+  const hide = () => { if (ed && !ed.ghostPin) setGhost(null); };
+  btn.addEventListener("pointerenter", show);
+  btn.addEventListener("focus", show);
+  btn.addEventListener("pointerleave", hide);
+  btn.addEventListener("blur", hide);
+  btn.addEventListener("click", () => {
+    if (ed.previewFirst) { ed.ghostPin = true; setGhost(make(), add); ed.ghostPin = true; renderGhostBar(); return; }
+    setGhost(null);
+    add();
+  });
+  return btn;
+}
+
+/// The "Preview first" switch shared by the Text, Images and Captions panels.
+function previewToggle() {
+  const b = el("input", { type: "checkbox" });
+  b.checked = ed.previewFirst;
+  b.addEventListener("change", () => { ed.previewFirst = b.checked; setGhost(null); renderTools(); renderCaptions(); });
+  return el("label", { class: "ed-check", title: "Clicking a style, image or sticker shows it on this frame first. Then choose Add to track or Cancel." }, b, "Preview first, then add");
+}
+
 function drawPreview(t) {
   const c = ed.dom.canvas;
   const ctx = c.getContext("2d");
@@ -1364,6 +1512,7 @@ function drawPreview(t) {
     drawItem(ctx, it, W, H, t);
   }
   ctx.globalAlpha = 1;
+  drawGhost(ctx, W, H, k);
   const sel = selectedItem();
   if (sel && sel.kind !== "audio") {
     const [w, h] = itemSize(sel, W, H);
@@ -1520,7 +1669,7 @@ function edgeJump(dir) {
 function setZoom(pps) {
   const d = ed.dom, keep = ed.t * ed.pps - d.tls.scrollLeft;   // keep the playhead where it is on screen
   ed.pps = clamp(pps, PPS_MIN, PPS_MAX);
-  if (d.zoom) d.zoom.value = String(ed.pps);
+  if (d.zoom) { d.zoom.value = String(ed.pps); syncRange(d.zoom); }   // setting .value fires no input event, so redraw the blue fill by hand
   applyAxis();
   renderSections(); renderLanes();
   d.tls.scrollLeft = Math.max(0, ed.t * ed.pps - keep);
@@ -1584,7 +1733,7 @@ function renderMarks() {
   if (!ed.marks?.length) return;
   const dots = [];
   for (const c of ed.clips) {
-    if (!c.media.isRec) continue;
+    if (!c.media.isRec || c.freeze) continue;
     for (const m of ed.marks) {
       if (m < c.in || m > c.out) continue;
       const t = Clips.toTimeline(c, m);
@@ -1642,6 +1791,20 @@ function splitHere() {
   ed.selClip = parts[1].id;
   settle(parts[1]);
   clipsChanged();
+  return true;
+}
+
+/// Hold the picture under the playhead as a 5 s clip (edges trim or stretch it); the clip is split there and what follows moves later.
+function freezeHere() {
+  snap();
+  const f = Clips.freezeAt(ed.clips, ed.t, ed.nextClipId);
+  if (!f) { ed.undo.pop(); toast("Move the playhead onto a clip of your recording first"); return false; }
+  ed.nextClipId += 2;                                          // the freeze and, when the clip was split, its right half
+  ed.selClip = f.id;
+  settle(f);
+  clipsChanged();
+  seek(f.start);
+  toast(`Froze the frame for ${Clips.FREEZE_DEFAULT} s: drag its edges to change the length`);
   return true;
 }
 
@@ -1977,10 +2140,11 @@ function renderSecPanel() {
     el("p", { class: "ed-note", text: ed.clips.length > 1
       ? "Click a clip to select it, drag it to move it, drag its edges to trim. Press S to split at the playhead."
       : "Play to a moment and press Split at playhead to cut the clip into separate clips." }),
-    c ? el("b", { text: "Speed of this clip" }) : null,
-    c ? chipGroup(`Speed (${c.name || "clip"})`, SPEEDS, c.speed, (v) => { snap(); Clips.setSpeed(c, v); settle(c); clipsChanged(); }) : null,
-    c ? el("b", { text: "Zoom of this clip" }) : null,
-    c ? chipGroup(`Zoom (${c.name || "clip"})`, ZOOMS, c.zoom, (v) => { if (c.auto) c.auto.zoom = []; set({ zoom: v }); }) : null,
+    c?.freeze ? el("p", { class: "ed-note", text: "Frozen frame: drag its edges on the timeline to make it shorter or longer. Speed and zoom do not apply." }) : null,
+    c && !c.freeze ? el("b", { text: "Speed of this clip" }) : null,
+    c && !c.freeze ? chipGroup(`Speed (${c.name || "clip"})`, SPEEDS, c.speed, (v) => { snap(); Clips.setSpeed(c, v); settle(c); clipsChanged(); }) : null,
+    c && !c.freeze ? el("b", { text: "Zoom of this clip" }) : null,
+    c && !c.freeze ? chipGroup(`Zoom (${c.name || "clip"})`, ZOOMS, c.zoom, (v) => { if (c.auto) c.auto.zoom = []; set({ zoom: v }); }) : null,
   ].filter(Boolean));
 }
 
@@ -2222,6 +2386,24 @@ function addSticker(name, body) {
   img.src = "data:image/svg+xml;utf8," + encodeURIComponent(stickerSvg(body, 400));
 }
 
+const stickerCache = new Map();
+/// The picture of a sticker, drawn once and kept, so hovering over it again is instant.
+function stickerImage(name, body) {
+  let img = stickerCache.get(name);
+  if (!img) {
+    img = new Image();
+    img.onload = () => { if (ed?.dirty === false) ed.dirty = true; };
+    img.src = "data:image/svg+xml;utf8," + encodeURIComponent(stickerSvg(body, 400));
+    stickerCache.set(name, img);
+  }
+  return img;
+}
+
+/// An image-shaped try-on item (a sticker or one of your images) at the picture's centre.
+function ghostImage(img, name) {
+  return { id: -1, kind: "image", lane: 0, start: ed.t, end: ed.t + 3, img, name, aspect: (img.naturalWidth || 1) / Math.max(1, img.naturalHeight || 1), w: 0.3, x: 0.5, y: 0.5 };
+}
+
 function pickCut(id) { ed.clipTab = "tr"; selectClip(id); }
 
 function renderTools() {
@@ -2229,12 +2411,13 @@ function renderTools() {
   if (!d.txtBox) return;
   const it = selectedItem();
   d.txtBox.replaceChildren(
-    el("div", { class: "ed-grid" }, TEXT_PRESETS.map(([label, st]) => el("button", {
+    el("div", { class: "ed-grid" }, TEXT_PRESETS.map(([label, st]) => tryOn(el("button", {
       class: "ed-pre", style: `font-family:"${st.font}";color:${st.color}${st.outline ? `;-webkit-text-stroke:1px ${st.outlineColor || "#000"}` : ""}${st.bg ? `;background:${st.bg}` : ""}${st.italic ? ";font-style:italic" : ""}${st.bold === false ? ";font-weight:400" : ""}${st.shadow ? ";text-shadow:1px 1px 3px #000" : ""}${st.spacing ? `;letter-spacing:${Math.min(3, st.spacing * 10)}px` : ""}`, text: "Aa Text",
-      title: `Add ${label} text at the playhead`, "aria-label": `Add ${label} text`,
-      onclick: () => { addText(0); const t = selectedItem(); if (t) Object.assign(t, st); ed.dirty = true; renderProps(); },
-    }))),
-    el("p", { class: "ed-note", text: "Click a style to put text on the video at the playhead. Change the words, size and rotation in Selected." }));
+      title: `Add ${label} text at the playhead. Hover to see it on this frame.`, "aria-label": `Add ${label} text`,
+    }), () => ({ id: -1, kind: "text", lane: 0, start: ed.t, end: ed.t + 3, text: "Your text", font: "Impact", size: 0.075, color: "#FFFFFF", outline: true, x: 0.5, y: 0.85, ...st, name: label }),
+    () => { addText(0); const t = selectedItem(); if (t) Object.assign(t, st); ed.dirty = true; renderProps(); }))),
+    el("p", { class: "ed-note", text: "Hover a style to see it on the picture. Click to put it on the video at the playhead. Change the words, size and rotation in Selected." }),
+    previewToggle());
   const pick = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
   pick.addEventListener("change", () => { importFiles(pick.files); pick.value = ""; });
   d.imgBox.replaceChildren(
@@ -2244,9 +2427,10 @@ function renderTools() {
     el("b", { text: "Stickers" }),
     ...STICKER_GROUPS.flatMap(([group, list]) => [
       el("p", { class: "ed-note", text: group }),
-      el("div", { class: "ed-grid ed-stks" }, list.map(([name, body]) => el("button", {
-        class: "ed-pre", title: `Add ${name}`, "aria-label": `Add ${name} sticker`, onclick: () => addSticker(name, body),
-      }, (() => { const w = el("span", { class: "ed-stk" }); w.innerHTML = stickerSvg(body, 48); return w; })(), el("small", { text: name })))),
+      el("div", { class: "ed-grid ed-stks" }, list.map(([name, body]) => tryOn(el("button", {
+        class: "ed-pre", title: `Add ${name}. Hover to see it on this frame.`, "aria-label": `Add ${name} sticker`,
+      }, (() => { const w = el("span", { class: "ed-stk" }); w.innerHTML = stickerSvg(body, 48); return w; })(), el("small", { text: name })),
+      () => ghostImage(stickerImage(name, body), name), () => addSticker(name, body)))),
     ]));
   renderImgList();
   const aClip = !it ? selectedClip() : null;
@@ -2266,7 +2450,10 @@ function renderTools() {
     el("div", { class: "ed-row" },
       el("button", { class: "btn", "aria-pressed": String(!ed.snapOff), text: ed.snapOff ? "Magnet: off" : "Magnet: on", title: "On: no gaps. Off: free placement.",
         onclick: () => setMagnet(!ed.snapOff) })),
-    el("div", { class: "ed-row" }, el("button", { class: "btn", text: ed.projectPath ? "Update project" : "Save project", onclick: saveProject })),
+    el("div", { class: "ed-row" }, el("button", { class: "btn", text: ed.projectPath ? "Update project" : "Save project", onclick: () => saveProject() })),
+    el("div", { class: "ed-row" }, el("button", { class: "btn", "aria-pressed": String(autoSaveOn()), text: autoSaveOn() ? "Auto-save: on" : "Auto-save: off",
+      title: "On: the edit saves itself every 5 minutes and whenever you leave the editor or close Archy. Off: only the Save button saves.",
+      onclick: () => { setAutoSave(!autoSaveOn()); renderProps(); } })),
     el("p", { class: "ed-note", text: ed.projectPath ? `Project: ${ed.projectName}. Saving updates this same project, it never makes a copy.` : "Not saved yet. Saving creates the project once; after that it updates the same one." }),
     el("p", { class: "ed-note", text: `Length ${fmt(ed.total)} · ${ed.clips.length} clip${ed.clips.length === 1 ? "" : "s"} · ${ed.items.length} item${ed.items.length === 1 ? "" : "s"}.` }),
     el("p", { class: "ed-note", text: "Keys: Space play · S split · M magnet (hold Alt while dragging to flip it) · Del delete · arrows nudge a picked item · Ctrl+D copy · C zoom crosshair · Ctrl+Z undo · ? all shortcuts." }));
@@ -2415,12 +2602,12 @@ function renderAudio() {
   const strip = ({ key, name, value, muted, solo, set, setMute, setSolo, about }) => {
     const out = el("span", { class: "mx-val", text: `${value}%` });
     const fader = el("input", { type: "range", class: "mx-fader", min: "0", max: "200", step: "5", value: String(value), "aria-label": `${name} volume` });
-    fader.addEventListener("input", () => { set(Number(fader.value)); out.textContent = `${fader.value}%`; applyVolumes(); });
+    fader.addEventListener("input", () => { if (key !== "master") touchSource(); set(Number(fader.value)); out.textContent = `${fader.value}%`; applyVolumes(); });
     fader.addEventListener("dblclick", () => { fader.value = "100"; fader.dispatchEvent(new Event("input")); });
     const bar = el("i");
     const meter = el("div", { class: "mx-meter" }, bar);
     dom.meters[key] = bar;
-    const m = el("button", { class: "mx-btn mute", text: "M", title: "Mute", "aria-pressed": String(muted), onclick: () => { setMute(); applyVolumes(); renderAudio(); } });
+    const m = el("button", { class: "mx-btn mute", text: "M", title: "Mute", "aria-pressed": String(muted), onclick: () => { if (key !== "master") touchSource(); setMute(); applyVolumes(); renderAudio(); } });
     const buttons = [m];
     if (setSolo) buttons.push(el("button", { class: "mx-btn solo", text: "S", title: "Listen to only this", "aria-pressed": String(solo), onclick: () => { setSolo(); applyVolumes(); if (ed.solo >= 0 && dom.video.paused) togglePlay(); renderAudio(); } }));
     return el("div", { class: "mx-strip" + (muted ? " off" : ""), title: about || "" },
@@ -2457,7 +2644,11 @@ function renderAudio() {
   const sync = el("div", { class: "mx-strip", title: "Only changes what you hear in this preview on this computer; the clip and exports are untouched." },
     el("b", { class: "mx-name", text: "Sync" }), el("div", { class: "mx-fade" }, off), offOut);
   const syncNote = el("p", { class: "ed-note", text: "Sound late in this preview? Slide right to play it earlier, left for later. Double-click resets. Your clip and exports aren't changed." });
-  dom.audio.replaceChildren(el("div", { class: "mx" }, ...strips, sync), syncNote, ...(hint ? [hint] : []));
+  const pick = (on) => { ed.mixSources = on; applyVolumes(); renderAudio(); ed.dirty = true; };
+  const modeRow = ed.ev >= 0 && strips.length > 1 ? el("div", { class: "ed-row mx-mode", role: "group", "aria-label": "Sound source" },
+    el("button", { class: "btn", "aria-pressed": String(!ed.mixSources), text: "Everything track", title: "Play the one track that holds all the sound, as recorded", onclick: () => pick(false) }),
+    el("button", { class: "btn", "aria-pressed": String(ed.mixSources), text: "Separate sources", title: "Mix Game, Discord and the others with the faders below", onclick: () => pick(true) })) : null;
+  dom.audio.replaceChildren(...(modeRow ? [modeRow] : []), el("div", { class: "mx" + (modeRow && !ed.mixSources ? " mx-idle" : "") }, ...strips, sync), syncNote, ...(hint ? [hint] : []));
 }
 
 function hintText() {
@@ -2550,6 +2741,11 @@ function addAudio(m, lane, t) {
     media: m, el: mediaElement(m, "audio"), name: m.name, volume: 100 };
   ed.items.push(it);
   select(it.id);
+}
+
+/// Where a bay item goes when added without a drop point: the playhead, moved earlier if the item would otherwise be cut off at the clip's end.
+function fitStart(m, t) {
+  return Clips.fitStartAt(m.info?.duration, t, ed.total);
 }
 
 /// Puts a bay item on the clip, on a track of its own kind.
@@ -2676,6 +2872,7 @@ const state = () => ({ items: ed.items.map((i) => ({ ...i })), clips: ed.clips.m
 
 /// Call just before a change: remembers how things were.
 function snap() {
+  if (!ed.dirtySent) { ed.dirtySent = true; invoke("set_editor_dirty", { dirty: true }).catch(() => {}); }   // closing the window right after an edit still saves it
   ed.undo.push(state());
   if (ed.undo.length > 80) ed.undo.shift();
   ed.redo = [];
@@ -3069,7 +3266,13 @@ function renderLanes() {
   for (let n = 0; n < ed.lanes.image; n++) lane("image", n);
   for (let n = ed.lanes.video - 1; n >= 0; n--) lane("video", n);
   rows.push(d.mainRow); // the main video sits under the overlays, above the sounds (as in the lab)
-  const chartClip = clipById(ed.selClip);
+  // The chart rows (zoom, and the aim X/Y lines under it) belong to the clip you last picked: they stay while you click an overlay,
+  // press Esc or drag a box, instead of vanishing and taking the zoom path with them. Only a clip with lines of its own is kept this way.
+  const picked = clipById(ed.selClip);
+  if (picked) ed.chartId = picked.id;
+  const kept = clipById(ed.chartId);
+  const hasLines = (x) => x && (Clips.hasRegions(x) || x.auto?.zoom?.length || x.auto?.aim?.length || x.auto?.speed?.length);
+  const chartClip = picked || (hasLines(kept) ? kept : null);
   if (chartClip && chartClip.media.isRec) {
     // Two charts: Zoom (with the aim X·Y lines of a moving zoom right under it) and Speed.
     if (ed.autoKey === "speed") rows.push(autoRow(chartClip, "speed"));
@@ -3257,7 +3460,9 @@ function renderBay() {
     el("div", { class: "ed-drop-icon", text: "⇩" }),
     el("b", { text: "Drop files here" }),
     el("p", { class: "ed-note", text: "Images, videos, GIFs and sounds (MP3, WAV and more). Long videos and songs open a trimmer." }),
-    el("button", { class: "btn", text: "Browse…", onclick: () => input.click() }), input);
+    el("div", { class: "ed-row" },
+      el("button", { class: "btn", text: "Browse…", onclick: () => input.click() }),
+      el("button", { class: "btn", text: "Editing Assets…", title: "Your saved memes, GIFs, images and sounds", onclick: openAssetsPopup })), input);
   zone.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); zone.classList.add("over"); } });
   zone.addEventListener("dragleave", () => zone.classList.remove("over"));
   zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("over"); importFiles(e.dataTransfer.files); });
@@ -3271,9 +3476,10 @@ function renderBay() {
         : el("img", { src: m.src, alt: m.name, draggable: "true", title: tip });
     thumb.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/archy-media", String(m.id)); startDrag(m); });
     thumb.addEventListener("dragend", endDrag);
-    thumb.addEventListener("click", () => place(m, 0, ed.t));
+    thumb.addEventListener("click", () => place(m, 0, fitStart(m, ed.t)));
     return el("div", { class: `ed-thumb ${kind}` }, thumb,
       kind === "video" ? el("button", { class: "ed-thumb-trim ed-thumb-add", text: "+ Timeline", title: "Add as its own clip at the end of the timeline", onclick: () => addMediaClip(m) }) : null,
+      el("button", { class: "ed-thumb-trim ed-thumb-save", text: "Save to assets", title: "Keep this in Editing Assets for other edits", onclick: () => saveToAssets(m) }),
       m.staged ? el("button", { class: "ed-thumb-trim", text: "Trim…", title: "Pick a different part", onclick: () => openTrimmer(m.staged, m.name) }) : null,
       el("button", { class: "ed-thumb-x", text: "×", "aria-label": `Remove ${m.name}`, onclick: () => { ed.media = ed.media.filter((x) => x !== m); renderBay(); } }));
   }));
@@ -3282,16 +3488,66 @@ function renderBay() {
   renderDrawList();
 }
 
+// ---------- Editing Assets: pick from the library / keep bay items in it ----------
+function openAssetsPopup() {
+  if (!window.Assets) return toast("Editing Assets isn't available");
+  window.Assets.openPopup({ onUse: useAsset });
+}
+
+/// Brings a library asset into the edit. mode: "add" (bay + timeline), "trim" (video: trimmer if long), "bay" (bay only).
+async function useAsset(a, mode) {
+  const onTimeline = mode !== "bay";
+  try {
+    if (a.kind === "image") {
+      const blob = await (await fetch(fileSrc(a.path))).blob();
+      const src = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(new Error("can't read the image")); r.readAsDataURL(blob); });
+      const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error(`${a.name} can't be opened`)); i.src = src; });
+      if (!ed) return;
+      const m = { id: nextId++, kind: "image", name: a.name, src, img };
+      ed.media.push(m); renderBay();
+      if (onTimeline) place(m, 0, ed.t);
+      return;
+    }
+    toast(`Adding ${a.name}…`);
+    const staged = await invoke("assets_stage", { path: a.path });
+    if (!ed) return;
+    if (staged.kind !== "audio") staged.limit = Math.min(staged.limit, ed.total);
+    if (staged.duration > staged.limit + 0.5 && mode !== "bay") { openTrimmer(staged, a.name); return; }
+    await finishMedia(staged, a.name, 0, Math.min(staged.duration, staged.kind === "audio" ? staged.duration : staged.limit));
+    const m = ed?.media[ed.media.length - 1];
+    if (!m || !onTimeline) return;
+    if (m.kind === "video" && a.kind === "video") addMediaClip(m); else place(m, 0, fitStart(m, ed.t));
+  } catch (e) { toast(String(e)); }
+}
+
+/// Copies a bay item into Editing Assets (images are sent from the page, videos and sounds from their stored file).
+async function saveToAssets(m) {
+  try {
+    const kind = m.kind || "image";
+    if (kind === "image") {
+      const blob = await (await fetch(m.src)).blob();
+      const ext = (blob.type.split("/")[1] || "png").replace("jpeg", "jpg");
+      const name = /\.(png|jpe?g|webp|bmp|gif)$/i.test(m.name) ? m.name : `${m.name || "image"}.${ext}`;
+      await window.Assets.sendFile(new File([blob], name, { type: blob.type }), "");
+    } else {
+      const base = m.name.replace(/[\\/:*?"<>|]/g, "_");
+      const ext = (m.info.path.match(/\.[^.\/]+$/) || [""])[0];
+      await invoke("assets_save_from", { path: m.info.path, name: /\.[a-z0-9]+$/i.test(base) ? base : base + ext, category: null });
+    }
+    toast(`${m.name} saved to Editing Assets`);
+  } catch (e) { toast(String(e)); }
+}
+
 /// The Images tab shows only the bay's images (videos and sounds stay in Media).
 function renderImgList() {
   const box = ed.dom.imgList;
   if (!box) return;
   const imgs = ed.media.filter((m) => (m.kind || "image") === "image" && !m.drawn);
   box.replaceChildren(...(imgs.length ? imgs.map((m) => {
-    const img = el("img", { src: m.src, alt: m.name, draggable: "true", title: `${m.name}: drag it onto the picture or an Image track, or click to add it now` });
-    img.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/archy-media", String(m.id)); startDrag(m); });
+    const img = el("img", { src: m.src, alt: m.name, draggable: "true", title: `${m.name}: hover to see it on this frame, drag it onto the picture or an Image track, or click to add it now`, tabindex: "0" });
+    img.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/archy-media", String(m.id)); setGhost(null); startDrag(m); });
     img.addEventListener("dragend", endDrag);
-    img.addEventListener("click", () => place(m, 0, ed.t));
+    tryOn(img, () => ghostImage(m.img, m.name), () => place(m, 0, ed.t));
     return el("div", { class: "ed-thumb image" }, img);
   }) : [el("p", { class: "ed-note", text: "No images yet. Add one above, or drop files on the editor." })]));
 }
@@ -4537,7 +4793,7 @@ async function runExport(toClipboard) {
   d.percent.textContent = "Exporting… 0%";
   d.save.disabled = d.copy.disabled = d.close.disabled = true;
   d.close.title = "Exporting: wait for it to finish, or press Cancel export";
-  let unlisten = null;
+  let unlisten = null, unlistenNotice = null;
   const formats = toClipboard ? [mine.format] : [...mine.formats];
   let doneCount = 0;
   try {
@@ -4548,6 +4804,7 @@ async function runExport(toClipboard) {
       d.exportBtn.replaceChildren(edIcon("exp"), el("span", { text: p >= 100 ? "Finishing…" : `Exporting ${p}%` }));
     });
   } catch {}
+  try { unlistenNotice = await tauri.event.listen("export-notice", (e) => toast(String(e.payload))); } catch {}
   try {
     const used = drawOrder().filter((it) => it.end > 0 && it.start < mine.total);
     const overlays = used.filter((it) => it.kind === "image" || (it.kind === "text" && it.text.trim())).flatMap(overlayParts);
@@ -4578,6 +4835,7 @@ async function runExport(toClipboard) {
     toast(String(e) === "cancelled" ? (doneCount ? `Export cancelled. ${doneCount} file(s) were already saved` : "Export cancelled. Nothing was saved") : String(e));
   } finally {
     if (unlisten) unlisten();
+    if (unlistenNotice) unlistenNotice();
     mine.busy = false;
     d.progress.hidden = true;
     d.exportBtn.replaceChildren(edIcon("exp"), el("span", { text: "Export" }));
@@ -4599,10 +4857,10 @@ document.addEventListener("keydown", (e) => {
   const key = e.key.toLowerCase();
   if (e.key === "Escape" && !typing) {
     if (document.querySelector(".ed-keys")) closeKeys();
+    else if (ed.ghost) setGhost(null);
     else if (ed.aiming || ed.aimAsk) cancelAim();
     else if (ed.multi.size || ed.selected != null || ed.selClip != null) { ed.selClip = null; select(null); renderSections(); }
-    else if (projectUnsaved()) toast("You have unsaved changes: press Save project, or leave with the Home button");
-    else closeEditor();
+    else leaveEditor();
   }
   else if (typing) return;
   else if (e.key === "?" || (e.key === "/" && e.shiftKey)) { e.preventDefault(); toggleKeys(); }
@@ -4664,7 +4922,7 @@ function toggleKeys() {
 }
 
 // ---------- projects (a .archyproj bundle: the edit plus every file it uses) ----------
-const PROJECT_KEYS = ["main", "mmute", "sep", "mute", "solo", "aspect", "cropX", "cropY", "free", "cropView",
+const PROJECT_KEYS = ["main", "mmute", "sep", "mute", "solo", "mixSources", "aspect", "cropX", "cropY", "free", "cropView",
   "format", "formats", "gifWidth", "gifFps", "quietSpeed", "lanes", "audioLanes", "snapOff"];
 
 /// Saved clips refer to their media by id: "rec" is the recording itself, anything else is a bay entry.
@@ -4716,11 +4974,15 @@ function projectData() {
 /// What "the same project" means: the saved data without its timestamp.
 function projectSig() { return JSON.stringify({ ...projectData().state, saved: 0 }); }
 
+/// The mixer settings alone: lets a fader-only edit count as a change (it pushes no undo step).
+function mixSig() { return JSON.stringify([ed.main, ed.mmute, ed.sep, ed.mute, ed.solo, ed.mixSources]); }
+
 /// True when the edit differs from the last save (or, never saved, from an untouched editor).
 function projectUnsaved() {
   if (!ed) return false;
   if (ed.savedSig !== undefined) return projectSig() !== ed.savedSig;
-  return ed.undo.length > 0 || ed.items.length > 0 || ed.clips.length > 1 || ed.media.length > 0;
+  return ed.undo.length > 0 || ed.items.length > 0 || ed.clips.length > 1 || ed.media.length > 0
+    || (ed.baseMix !== undefined && mixSig() !== ed.baseMix);
 }
 window.editorUnsaved = projectUnsaved;
 
@@ -4728,6 +4990,9 @@ window.editorUnsaved = projectUnsaved;
 function refreshSaveChip() {
   const chip = ed?.dom.saveChip;
   if (!chip) return;
+  const unsaved = projectUnsaved();
+  ed.dirtySent = unsaved;
+  invoke("set_editor_dirty", { dirty: unsaved }).catch(() => {});
   const clean = ed.projectPath && !projectUnsaved();
   const text = clean ? `Saved ${ed.savedAt || ""}`.trim() : ed.projectPath ? "Unsaved changes" : "Not saved yet";
   chip.className = "ed-savechip " + (clean ? "ok" : "dirty");
@@ -4736,24 +5001,60 @@ function refreshSaveChip() {
 }
 const clockNow = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-async function saveProject() {
-  if (ed.busy) return;
+const AUTOSAVE_MS = 5 * 60 * 1000;
+const AUTOSAVE_KEY = "archy.editor.autosave";
+/// Auto-save is on unless the user switched it off.
+function autoSaveOn() { try { return localStorage.getItem(AUTOSAVE_KEY) !== "off"; } catch { return true; } }
+function setAutoSave(on) { try { localStorage.setItem(AUTOSAVE_KEY, on ? "on" : "off"); } catch {} toast(on ? "Auto-save on: every 5 minutes and when you leave" : "Auto-save off: only the Save button saves"); }
+
+/// Saves quietly when there is something unsaved. Never throws.
+async function autoSave() {
+  if (!ed || ed.busy || ed.saving || !autoSaveOn() || !projectUnsaved()) return;
+  await saveProject({ silent: true });
+}
+/// Before leaving: save the edit if auto-save is on and it changed.
+async function flushSave() {
+  if (!ed || ed.busy || !autoSaveOn() || !projectUnsaved()) return;
+  await saveProject({ silent: true });
+}
+/// Close button / Esc: saves first (when auto-save is on), then closes. A failed save keeps the editor open.
+async function leaveEditor() {
+  if (!ed) return;
+  if (ed.busy) { closeEditor(); return; }
+  while (ed?.saving) await new Promise((r) => setTimeout(r, 100));   // a save already running finishes first
+  if (ed && projectUnsaved()) {
+    if (!autoSaveOn()) { toast("You have unsaved changes: press Save project, or turn Auto-save on"); return; }
+    await flushSave();
+    if (ed && projectUnsaved()) { toast("Could not save, so the editor stays open. Press Save project to see why"); return; }
+  }
+  closeEditor();
+}
+window.editorAutoSave = autoSaveOn;
+window.editorFlush = async () => { await flushSave(); return !projectUnsaved?.() || !ed; };
+
+async function saveProject(opts = {}) {
+  if (ed.busy || ed.saving) return;
+  const silent = !!opts.silent;
   const mine = ed;
+  mine.saving = true;
   const btn = mine.dom.saveProject;
   btn.disabled = true;
   const wasSaved = !!mine.projectPath;
   try {
     const { state, files } = projectData();
+    const sigNow = JSON.stringify({ ...state, saved: 0 });   // what was written, so an edit made while saving still counts as unsaved
     const entry = await invoke("save_project", { name: state.name, state: JSON.stringify(state), files, replace: mine.projectPath || null });
     mine.projectPath = entry.path; mine.projectName = entry.name;
-    mine.savedSig = projectSig();
+    mine.savedSig = sigNow;
     mine.savedAt = clockNow();
-    refreshSaveChip();
+    if (ed === mine) refreshSaveChip();
+    if (entry.missing?.length) setTimeout(() => toast(`Saved, but ${entry.missing.join(", ")} could not be found and is not in the project`), 2500);
     btn.classList.add("saved-flash"); setTimeout(() => btn.classList.remove("saved-flash"), 1200);
-    toast(wasSaved ? `Updated ${entry.name} (same project, no copy)` : `Saved to Projects: ${entry.name}. It holds the clips too, so you can send it to someone`);
+    if (silent) toast(`Auto-saved ${entry.name}`);
+    else toast(wasSaved ? `Updated ${entry.name} (same project, no copy)` : `Saved to Projects: ${entry.name}. It holds the clips too, so you can send it to someone`);
     window.loadProjects?.();
-  } catch (e) { toast(String(e)); }
-  finally { btn.disabled = false; }
+  } catch (e) { toast(silent ? `Auto-save failed: ${e}` : String(e)); }
+  finally { btn.disabled = false; mine.saving = false; }
 }
 
 /// Opens a saved bundle: unpacks it, then rebuilds the edit exactly as it was.
@@ -4768,6 +5069,7 @@ async function openProjectInner(path) {
   let packed;
   try { packed = await invoke("open_project", { path }); } catch (e) { toast(String(e)); return; }
   const s = JSON.parse(packed.state);
+  if (!packed.files?.[0]) { toast("This project has no recording inside, so it cannot be opened"); return; }
   await openEditor({ path: packed.files[0], name: s.clipName || "Project" });
   if (!ed) return;
   const mine = ed;
@@ -4786,6 +5088,7 @@ async function openProjectInner(path) {
     if (ed !== mine) return;
     nextId = Math.max(nextId, s.nextId || 0, ...s.media.map((m) => m.id + 1));
     for (const k of PROJECT_KEYS) if (s[k] !== undefined) mine[k] = s[k];
+    if (s.mixSources === undefined) mine.mixSources = legacyMix(s);
     mine.format = ["mp4", "gif", "mp3"].includes(mine.format) ? mine.format : "mp4"; mine.formats = [mine.format];
     mine.media = [...byId.values()];
     const recMedia = mine.clips[0].media;
@@ -4822,5 +5125,19 @@ async function openProjectInner(path) {
 window.openProject = openProject;
 
 // Archy refused to close because an export is running (see main.rs).
+// Window closing with unsaved edits: save, then let it close (main.rs force-closes after 20 s anyway).
+tauri?.event.listen("save-before-close", async () => {
+  let saved = true;
+  try {
+    while (ed?.saving) await new Promise((r) => setTimeout(r, 100));   // let a save already running finish first
+    if (ed && projectUnsaved()) {
+      if (autoSaveOn()) await flushSave();
+      saved = !ed || !projectUnsaved();
+      if (!saved) toast(autoSaveOn() ? "Could not save, so Archy stays open. Press Save project to see why" : "You have unsaved changes: press Save project, or turn Auto-save on");
+    }
+  } catch { saved = false; }
+  invoke("close_after_save", { saved }).catch(() => {});
+}).catch(() => {});
+tauri?.event.listen("clips-recovered", (e) => { toast(`Recovered ${e.payload} clip${e.payload === 1 ? "" : "s"} that a crash had left half-written. They are in your Clips as "(repaired)"`); window.loadClips?.(); }).catch(() => {});
 tauri?.event.listen("export-busy", () => toast("Archy is still exporting. Wait for it to finish, or press Cancel export first")).catch(() => {});
 })();

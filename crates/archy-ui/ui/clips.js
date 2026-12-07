@@ -359,6 +359,27 @@
     return [c, right];
   }
 
+  // Freeze frame: c.freeze = true, c.fz = the picture's time in c.media. The clip's own in/out count seconds of the hold (0..MAX_FREEZE),
+  // so trimming, splitting and moving work like any clip; mediaLen caps how far it can be stretched.
+  const MAX_FREEZE = 60, FREEZE_DEFAULT = 5;
+  /// The media time to show at timeline time t: a freeze clip always shows its one frame.
+  const srcTime = (c, t) => (c.freeze ? c.fz : toSource(c, t));
+  /// Hold the picture at timeline time t as a `dur`-second clip, splitting the clip under t and pushing everything after it later.
+  /// Only recording clips (not freezes) can be held. Returns the new clip, or null.
+  function freezeAt(clips, t, newId, dur = FREEZE_DEFAULT) {
+    const c = clipAt(clips, t);
+    if (!c || c.freeze || !c.media?.isRec) return null;
+    const len = clamp(dur, MIN_CLIP, MAX_FREEZE), d = t - c.start, fz = clamp(toSource(c, t), c.in, Math.max(c.in, c.out - 0.05));
+    let at = t;
+    if (d <= MIN_SPLIT) at = c.start;
+    else if (clipLen(c) - d <= MIN_SPLIT) at = clipEnd(c);
+    else split(clips, t, newId + 1);
+    for (const o of clips) if (o.start >= at - 1e-6) o.start += len;
+    const f = { id: newId, media: c.media, in: 0, out: len, mediaLen: MAX_FREEZE, start: at, speed: 1, zoom: 1, fit: c.fit, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, freeze: true, fz, name: "Freeze frame" };
+    clips.push(f);
+    return f;
+  }
+
   /// Left edge dragged to timeline time t: the media start moves, the clip start follows.
   function trimLeft(c, t) {
     const sp = c.speed || 1;
@@ -462,6 +483,7 @@
       const gap = c.start - (i ? clipEnd(recs[i - 1]) : 0);
       const volume = c.mute ? 0 : (c.vol ?? 100) / 100;
       // A clip with a speed or zoom line becomes several steady pieces; only the first carries the gap before the clip.
+      if (c.freeze) return [{ start: c.fz, end: c.fz + (c.out - c.in), speed: 1, zoom: 1, zx: 0.5, zy: 0.5, volume: 0, freeze: true, gap: gap > GAP ? gap : 0 }];
       const parts = hasAuto(c, "speed") || hasAuto(c, "zoom") || hasAuto(c, "aim") ? autoPieces(c) : [{ start: c.in, end: c.out, speed: c.speed || 1, zoom: c.zoom || 1, ...aimXY(c, c.in) }];
       return parts.map((p, k) => {
         const look = lookOf(c), lk = hasLook(c) ? { look } : {};
@@ -477,9 +499,22 @@
       extras.push({ path: c.media.path, offset: c.in, dur: c.out - c.in, start: Math.max(0, c.start - prev), fit: c.fit || "fit", volume: c.mute ? 0 : c.vol ?? 100, has_audio: !!c.media.info?.has_audio, ...(fxKeys && fxKeys(c, 0, c.out - c.in).length ? { fx: { keys: fxKeys(c, 0, c.out - c.in) } } : {}) });
       prev = clipEnd(c);
     }
-    return { ok: true, start: Math.min(...recs.map((c) => c.in)), end: Math.max(...recs.map((c) => c.out)), sections, extras };
+    return { ok: true, start: Math.min(...recs.map((c) => (c.freeze ? c.fz : c.in))), end: Math.max(...recs.map((c) => (c.freeze ? c.fz : c.out))), sections, extras };
   }
 
-  const api = { hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
+  /// Where an item of `len` seconds starts when added at `t` on a clip `total` long: earlier if it would be cut off at the end.
+  function fitStartAt(len, t, total) {
+    if (!len) return t;
+    return clamp(Math.min(t, total - len), 0, Math.max(0, total - 0.5));
+  }
+
+  const SILENT_PEAK = 0.003;
+  /// True when the Everything track (`ev`) is silent while another track has sound: the clip would seem muted.
+  function everythingSilent(peaks, ev) {
+    if (ev < 0 || ev >= peaks.length) return false;
+    return peaks[ev] < SILENT_PEAK && peaks.some((p, i) => i !== ev && p >= SILENT_PEAK);
+  }
+
+  const api = { fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -346,7 +346,7 @@ fn start_install(hwnd: HWND) {
         u.shown = 0.0;
         u.status = "Starting…".into();
         u.notes.clear();
-        Opts { dir: u.dir.clone(), upgrading: u.upgrading, desktop: u.desktop, startup: u.startup }
+        Opts { dir: u.dir.clone(), upgrading: u.upgrading, desktop: u.desktop, startup: u.startup, open_ui: true }
     };
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);

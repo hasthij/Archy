@@ -57,7 +57,7 @@ fn curl() -> Command {
 /// GET one GitHub API address as JSON.
 fn fetch(url: &str) -> Result<serde_json::Value, String> {
     let out = curl()
-        .args(["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: Archy", url])
+        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: Archy", url])
         .output()
         .map_err(|e| format!("couldn't run curl: {e}"))?;
     if !out.status.success() {
@@ -142,7 +142,7 @@ pub fn download(update: &Update) -> Result<PathBuf, String> {
     let path = std::env::temp_dir().join(format!("Archy-Setup-{}.exe", update.version));
     let _ = std::fs::remove_file(&path);
     let status = curl()
-        .args(["-fsSL", "--retry", "2", "--max-time", "300", "-o"])
+        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--max-time", "300", "-o"])
         .arg(&path)
         .arg(&update.download)
         .status()
