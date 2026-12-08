@@ -336,7 +336,6 @@ function when(ms) {
 
 let clipsSig = "";
 /// Reloads the list; re-renders only when it really changed (keeps thumbnails and hover state). Returns true if changed.
-window.loadClips = () => loadClips();
 async function loadClips() {
   let next; try { next = await invoke("list_clips"); } catch { next = []; }
   const sig = next.map((c) => `${c.path}|${c.bytes}|${c.modified}`).join("\n");
@@ -717,7 +716,9 @@ async function repairClip(c) {
     const r = await invoke("repair_clip", { path: c.path });
     toast(r.audio_only
       ? "Only the sound could be saved: it is back under a black picture, as a new copy"
-      : "Repaired: the new copy is next to the original");
+      : r.mixed_everything
+        ? "Repaired. This clip had no Everything track, so one was built from its game/Discord/app sound. A microphone that was never recorded can't be brought back"
+        : "Repaired: the new copy is next to the original");
     loadClips();
   } catch (x) { toast(String(x)); }
 }
@@ -728,6 +729,16 @@ window.repairClipOffer = (c) => askConfirm("This clip won't open", `${c.name} ma
     const r = await invoke("repair_clip", { path: c.path });
     loadClips();
     toast(r.audio_only ? "Only the sound could be saved, under a black picture. Opening the copy" : "Repaired. Opening the copy");
+    window.openEditor({ path: r.path, name: c.name + " (repaired)" }, { noRepairOffer: true });
+  } catch (x) { toast(String(x)); }
+});
+/// The editor found a clip with no Everything track: offer to build one in a repaired copy and open it.
+window.repairAudioOffer = (c) => askConfirm("Build the Everything track?", `${c.name} has no single track holding all the sound. Archy can make a copy next to it with one built from the game, Discord and app sound. The original is never changed. A microphone that was never recorded can't be brought back.`, "Make the copy", async () => {
+  toast(`Rebuilding the sound of ${c.name}: a copy is being made`);
+  try {
+    const r = await invoke("repair_clip", { path: c.path });
+    loadClips();
+    toast(r.mixed_everything ? "Done. Opening the copy with its Everything track" : "Done. Opening the copy");
     window.openEditor({ path: r.path, name: c.name + " (repaired)" }, { noRepairOffer: true });
   } catch (x) { toast(String(x)); }
 });
@@ -1668,8 +1679,8 @@ function renderGeneral() {
       "Seeing at a glance that Archy is recording.", "A plain icon at all times."),
     onOff("check_updates", "Check for updates", "When Archy starts, it asks GitHub whether a newer version exists. This is the only time Archy goes online. Unless \"Update automatically\" is on, updating always asks you first.",
       "Getting fixes as soon as they're out.", "Archy never goes online; you update by downloading the installer yourself."),
-    onOff("auto_update", "Update automatically", "When a newer version is found, Archy downloads it, checks it against GitHub's fingerprint and installs it quietly, with no window. It waits while a game is being recorded, so a recording is never cut off. Needs \"Check for updates\".",
-      "Always being on the latest version without lifting a finger.", "Updating only when you choose to (Archy asks first).", false),
+    onOff("auto_update", "Update automatically", "On by default. When a newer version is out and you're not in a game, Archy downloads it, checks it against GitHub's fingerprint, installs it with no window and starts again within seconds. It waits while a game is being recorded, so a recording is never cut off. Needs \"Check for updates\".",
+      "Always being on the latest version without lifting a finger.", "Updating only when you choose to (Archy asks first)."),
     onOff("discord_status", "Show Archy on your Discord status", "Your Discord profile shows Archy and the game you're clipping (just Archy when there's no game). It talks only to the Discord app on this PC. Needs the Discord desktop app open.",
       "Friends seeing what you're playing and that Archy has your back.", "Your Discord status is never touched.", false),
     logCard());
@@ -2368,7 +2379,7 @@ async function updateDialog(u = null) {
   const install = el("button", { class: "btn primary", text: "Install now", onclick: async () => {
     install.disabled = true;
     status.textContent = "Downloading the installer… (checked against GitHub's fingerprint before it runs)";
-    try { await invoke("install_update"); status.textContent = "The update window is open and installing. Archy restarts on the new version; your clips and settings are kept."; }
+    try { await invoke("install_update", { silent: true }); status.textContent = "Updating silently. Archy will be back in a moment on the new version; your clips and settings are kept."; toast("Updating Archy silently, back soon"); }
     catch (err) { status.textContent = "Update failed: " + err; install.disabled = false; }
   } });
   show([
@@ -2393,8 +2404,8 @@ async function checkUpdate(openDialog = true) {
   knownUpdate = u;
   setUpdateDot(true);
   if (settings?.auto_update) {
-    try { await invoke("auto_update_now"); toast(`Updating Archy to ${u.version}…`); }
-    catch (e) { if (String(e) !== "recording") toast(`Automatic update failed: ${e}`); }
+    // Fully silent: no toast, no dialog. A failure is in the log and the manual button still works.
+    try { await invoke("auto_update_now"); } catch (e) { console.warn("automatic update:", String(e)); }
     return;
   }
   if (openDialog) updateDialog(u);
@@ -2674,16 +2685,19 @@ async function importVideo(f, label) {
 (function typer() {
   const out = document.getElementById("typer-text");
   if (!out) return;
-  const Q = ["Archy, clip that.", "Holy clip!", "That was INSANE. Clip it.", "Clip that. Clip that NOW.", "No way that just happened!",
-    "Your best plays, saved locally.", "Press the hotkey, thank yourself later.", "Zero lag, all clips.", "Ctrl+Shift+C, and chill.",
-    "Was that a world record? Clipped.", "The replay buffer never blinks.", "GG. Clipped.", "Everything stays on this PC.", "One more clip…"];
+  // Lines come only from %APPDATA%\Archy\home-lines.md (the backend regenerates it from the starter pack if missing).
+  let Q = [];
+  invoke("home_lines").then((l) => { Q = l; pick(); }).catch((e) => console.error("home lines:", e));
   const quote = (s) => (s ? `“${s}”` : "");
   let last = -1, i = 0, text = "", dir = 1, wait = 0;
-  const pick = () => { let n; do n = Math.floor(Math.random() * Q.length); while (n === last); last = n; text = Q[n]; i = 0; dir = 1; };
-  pick();
+  const pick = () => {
+    if (!Q.length) { text = ""; return; }
+    let n; do n = Math.floor(Math.random() * Q.length); while (n === last && Q.length > 1);
+    last = n; text = Q[n]; i = 0; dir = 1;
+  };
   const rm = () => document.documentElement.dataset.motion === "reduce";
   (function tick() {
-    const home = view === "home" && !document.hidden;
+    const home = view === "home" && !document.hidden && Q.length > 0;
     if (!home) { setTimeout(tick, 600); return; }
     if (rm()) { out.textContent = quote(text); setTimeout(() => { pick(); tick(); }, 4000); return; }
     if (wait > 0) { wait--; setTimeout(tick, 60); return; }

@@ -146,6 +146,28 @@ pub(crate) fn device_client(flow: EDataFlow, id: Option<&str>) -> Result<IAudioC
     }
 }
 
+
+/// Rates tried, after the device's own, when Windows refuses to convert to 16-bit stereo at it.
+/// Some interfaces (a mono 44.1 kHz Minifuse input, for one) only accept a conversion at a high rate.
+const FALLBACK_RATES: [u32; 6] = [96_000, 48_000, 44_100, 192_000, 88_200, 32_000];
+
+/// `AUDCLNT_E_UNSUPPORTED_FORMAT`
+pub(crate) const UNSUPPORTED_FORMAT: windows::core::HRESULT = windows::core::HRESULT(0x8889_0008u32 as i32);
+
+/// Opens `client` in shared mode as 16-bit stereo, at the device's rate when Windows allows it and
+/// otherwise at the first rate it accepts. Returns the rate in use (what the resampler must be told).
+pub(crate) fn initialize_shared(client: &IAudioClient, flags: u32, buffer_hns: i64, rate: u32) -> Result<u32> {
+    let mut failure = None;
+    for r in std::iter::once(rate).chain(FALLBACK_RATES.into_iter().filter(|r| *r != rate)) {
+        match unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_hns, 0, &pcm_format(r), None) } {
+            Ok(()) => return Ok(r),
+            Err(e) if e.code() == UNSUPPORTED_FORMAT => failure = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(failure.expect("the ladder has at least one rate"))
+}
+
 /// 16-bit stereo at `rate`: the device's own rate, so Windows only converts
 /// the sample format; Archy resamples to the encoder's rate itself.
 pub(crate) fn pcm_format(rate: u32) -> WAVEFORMATEX {
@@ -217,6 +239,65 @@ pub fn list_devices(input: bool) -> Vec<AudioDevice> {
 /// Error code of a track that stopped on purpose because Windows' default device changed
 /// (not a failure: the track restarts on the new default at once, without an alarm).
 pub const DEFAULT_CHANGED: windows::core::HRESULT = windows::core::HRESULT(0x8A5D_0001u32 as i32);
+/// A track that stayed open but delivered no audio for too long; restarted quietly, like a device switch.
+pub const STALLED: windows::core::HRESULT = windows::core::HRESULT(0x8A5D_0002u32 as i32);
+
+/// A live microphone always delivers packets; none for this long means the device went deaf.
+const MIC_STALL: std::time::Duration = std::time::Duration::from_secs(4);
+/// An app's loopback is allowed long silences, but a session that never speaks again is rebound.
+const APP_STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Watches for a track that is open but no longer delivering packets.
+struct Stall {
+    limit: Option<std::time::Duration>,
+    last: std::time::Instant,
+}
+
+impl Stall {
+    fn new(source: &Source) -> Self {
+        let limit = match source {
+            Source::Microphone { .. } => Some(MIC_STALL),
+            Source::Process { .. } => Some(APP_STALL),
+            _ => None,
+        };
+        Self { limit, last: std::time::Instant::now() }
+    }
+
+    fn packet(&mut self) {
+        self.last = std::time::Instant::now();
+    }
+
+    fn stalled(&self) -> bool {
+        self.limit.is_some_and(|l| self.last.elapsed() >= l)
+    }
+
+    fn error() -> Error {
+        Error::new(STALLED, "the track stopped delivering audio")
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    #[test]
+    fn only_mic_and_app_tracks_can_stall() {
+        let mut s = Stall::new(&Source::Microphone { device: None });
+        assert!(!s.stalled());
+        s.last -= MIC_STALL;
+        assert!(s.stalled());
+        s.packet();
+        assert!(!s.stalled());
+        let mut sys = Stall::new(&Source::System { device: None });
+        sys.last -= APP_STALL * 10;
+        assert!(!sys.stalled());
+        let mut app = Stall::new(&Source::Process { pid: 1 });
+        app.last -= MIC_STALL * 2;
+        assert!(!app.stalled());
+        app.last -= APP_STALL;
+        assert!(app.stalled());
+    }
+}
 
 /// True when the default device is now a different one than at start.
 /// `now` None (nothing could be read) never counts as a change.
@@ -313,6 +394,7 @@ fn run_on(
     crate::audio_thread();
     // `activation` must outlive `client` (see ActivationData); both are dropped
     // explicitly, client first, at the end.
+    let mut stall = Stall::new(&source);
     let (client, loopback, activation) = match source {
         Source::System { device } => (device_client(eRender, device.as_deref())?, true, None),
         Source::Process { pid } => {
@@ -323,10 +405,8 @@ fn run_on(
         Source::Mix { .. } => unreachable!("mixed sources run in mix::run"),
     };
     // Capture at the device's own rate (process loopback has no mix format: it takes the encoder's).
-    let rate = if activation.is_some() { SAMPLE_RATE } else { crate::resample::device_rate(&client) };
-    let mut resampler = crate::resample::Resampler::new(rate);
+    let mut rate = if activation.is_some() { SAMPLE_RATE } else { crate::resample::device_rate(&client) };
     let mut resampled: Vec<i16> = Vec::new();
-    let format = pcm_format(rate);
     let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -337,9 +417,15 @@ fn run_on(
     let result = (|| -> Result<()> {
         unsafe {
             // 200 ms buffer: generous, so a busy PC never loses audio.
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+            rate = if activation.is_some() {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &pcm_format(rate), None)?;
+                rate
+            } else {
+                initialize_shared(&client, flags, 2_000_000, rate)?
+            };
             client.SetEventHandle(event)?;
         }
+        let mut resampler = crate::resample::Resampler::new(rate);
         let capture: IAudioCaptureClient = unsafe { client.GetService()? };
         let mut encoder = AacEncoder::new(kbps)?;
         let _ = ready.send(Ok(encoder.info.clone()));
@@ -362,6 +448,10 @@ fn run_on(
                 unsafe { let _ = client.Stop(); }
                 return Err(DefaultWatch::error());
             }
+            if stall.stalled() {
+                unsafe { let _ = client.Stop(); }
+                return Err(Stall::error());
+            }
             // System loopback goes quiet (no events) when nothing plays; the timeout keeps us responsive.
             let _ = unsafe { WaitForSingleObject(event, 100) } == WAIT_OBJECT_0;
             loop {
@@ -369,6 +459,7 @@ fn run_on(
                 if pending == 0 {
                     break;
                 }
+                stall.packet();
                 let mut data = std::ptr::null_mut();
                 let mut frames = 0u32;
                 let mut bflags = 0u32;
@@ -431,3 +522,4 @@ fn run_on(
     drop(activation);
     result
 }
+

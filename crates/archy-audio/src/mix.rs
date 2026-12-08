@@ -16,7 +16,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::aac::{AacEncoder, AacInfo};
-use crate::capture::{device_client, pcm_format, DefaultWatch};
+use crate::capture::{device_client, DefaultWatch};
 use crate::resample::{device_rate, Resampler};
 use crate::{AudioPacket, CHANNELS, SAMPLE_RATE};
 
@@ -101,9 +101,8 @@ fn open(client: &IAudioClient, loopback: bool) -> Result<(IAudioCaptureClient, O
     if loopback {
         flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
     }
-    let rate = device_rate(client);
+    let rate = crate::capture::initialize_shared(client, flags, 2_000_000, device_rate(client))?;
     unsafe {
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &pcm_format(rate), None)?;
         let capture = client.GetService()?;
         client.Start()?;
         Ok((capture, Resampler::new(rate)))

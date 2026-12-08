@@ -149,6 +149,10 @@ pub struct Settings {
     /// deliberate: it differs from `Settings::default()`.
     #[serde(default)]
     pub sounds_migrated: bool,
+    /// Set once the one-time "automatic updates on" upgrade ran (see `load`); a file
+    /// without it was saved when the default was off, so its `false` is not a choice.
+    #[serde(default)]
+    pub auto_update_migrated: bool,
     /// Shift each app sound a little to the left or right ear (alternating). Off = centred, as before.
     pub sound_pan: bool,
     /// Show "Archy" and the current game on your Discord profile (local, via Discord's own app). On by default.
@@ -277,7 +281,7 @@ impl Default for Settings {
             capture_cursor: true,
             encoder_gpu: String::new(),
             check_updates: true,
-            auto_update: false,
+            auto_update: true,
             skipped_version: String::new(),
             whats_new_seen: String::new(),
             whats_new_shown: 0,
@@ -323,6 +327,7 @@ impl Default for Settings {
             voice_sensitivity: 50,
             custom_sounds: true,
             sounds_migrated: true,
+            auto_update_migrated: true,
             sound_pan: false,
             discord_status: true,
             tone_clip: "chime".into(),
@@ -386,6 +391,12 @@ impl Settings {
                     if !s.sounds_migrated {
                         s.custom_sounds = true;
                         s.sounds_migrated = true;
+                        let _ = s.save();
+                    }
+                    // One-time: automatic updates are on by default, also for upgrades (the toggle turns them off).
+                    if !s.auto_update_migrated {
+                        s.auto_update = true;
+                        s.auto_update_migrated = true;
                         let _ = s.save();
                     }
                     (s.clamped(), None)
@@ -594,6 +605,8 @@ mod tests {
         assert_eq!(s.tone_stop, "sparkle");
         let old: Settings = serde_json::from_str("{\"fps\":60}").unwrap();
         assert!(!old.sounds_migrated, "an old file is migrated once by load()");
+        assert!(!old.auto_update_migrated, "an old file gets automatic updates switched on once by load()");
+        assert!(Settings::default().auto_update && Settings::default().auto_update_migrated);
     }
 
     #[test]

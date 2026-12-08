@@ -249,7 +249,10 @@ function drawItemRaw(ctx, it, W, H) {
     const src = it.kind === "video" ? it.el : it.img;
     // A video with no frame yet shows as an outline, so it can still be placed.
     if (it.kind === "video" && it.el.readyState < 2) { ctx.strokeStyle = "#B8F5D2"; ctx.lineWidth = 2; ctx.strokeRect(cx - w / 2, cy - h / 2, w, h); return; }
+    ctx.save();
+    if (it.opacity != null) ctx.globalAlpha *= it.opacity;
     ctx.drawImage(src, cx - w / 2, cy - h / 2, w, h);
+    ctx.restore();
     return;
   }
   const px = it.size * H;
@@ -288,9 +291,33 @@ function drawItemRaw(ctx, it, W, H) {
 
 /// Bottom layer first: video tracks, then image tracks, then text tracks (track 1 lowest).
 /// Sounds aren't drawn, so they're not in it.
+/// An item you moved in the stack (Layer buttons) keeps its own place (`z`); the rest sit above them in the usual order.
 function drawOrder() {
-  const rank = (it) => ({ video: 0, image: 10, text: 20 })[it.kind] + it.lane;
-  return ed.items.filter((it) => it.kind !== "audio").sort((a, b) => rank(a) - rank(b) || a.start - b.start);
+  const vis = ed.items.filter((it) => it.kind !== "audio");
+  const top = vis.reduce((m, it) => (it.z != null ? Math.max(m, it.z) : m), -1) + 1;
+  const rank = (it) => it.z ?? top + ({ video: 0, image: 10, text: 20 })[it.kind] + it.lane;
+  return vis.sort((a, b) => rank(a) - rank(b) || a.start - b.start);
+}
+
+/// Moves `it` in the stack of pictures: "front", "back", "up" (one in front) or "down" (one behind).
+function moveLayer(it, how) {
+  const order = drawOrder();
+  const i = order.indexOf(it);
+  if (i < 0) return;
+  order.splice(i, 1);
+  const to = how === "front" ? order.length : how === "back" ? 0 : how === "up" ? Math.min(order.length, i + 1) : Math.max(0, i - 1);
+  order.splice(to, 0, it);
+  order.forEach((o, n) => { o.z = n; });
+}
+
+function layerPanel(it) {
+  const pos = drawOrder().indexOf(it) + 1, n = drawOrder().length;
+  const go = (how, label, title) => el("button", { class: "btn", text: label, title, onclick: () => { snap(); moveLayer(it, how); ed.dirty = true; ed.lastT = -1; renderLanes(); renderProps(); redo(); } });
+  return el("div", { class: "ed-colorrow" },
+    el("span", { class: "ed-note", text: `Layer ${pos} of ${n} (higher = in front of the others)` }),
+    el("div", { class: "ed-row" },
+      go("front", "To front", "In front of everything"), go("up", "Forward", "One step in front"),
+      go("down", "Backward", "One step behind"), go("back", "To back", "Behind everything")));
 }
 
 const shownAt = (it, t) => t >= it.start && t < it.end;
@@ -2645,10 +2672,15 @@ function renderAudio() {
     el("b", { class: "mx-name", text: "Sync" }), el("div", { class: "mx-fade" }, off), offOut);
   const syncNote = el("p", { class: "ed-note", text: "Sound late in this preview? Slide right to play it earlier, left for later. Double-click resets. Your clip and exports aren't changed." });
   const pick = (on) => { ed.mixSources = on; applyVolumes(); renderAudio(); ed.dirty = true; };
+  const noEverything = ed.ev < 0 && strips.length > 1 && window.repairAudioOffer
+    ? el("div", { class: "ed-row" },
+        el("p", { class: "ed-note", text: "This clip has no Everything track, so there is no Everything / Separate sources switch: the strips below are the only sound it holds." }),
+        el("button", { class: "btn", text: "Build Everything track", title: "Make a copy of this clip with one track that holds all the sound", onclick: () => window.repairAudioOffer({ path: ed.clip.path, name: ed.clip.name }) }))
+    : null;
   const modeRow = ed.ev >= 0 && strips.length > 1 ? el("div", { class: "ed-row mx-mode", role: "group", "aria-label": "Sound source" },
     el("button", { class: "btn", "aria-pressed": String(!ed.mixSources), text: "Everything track", title: "Play the one track that holds all the sound, as recorded", onclick: () => pick(false) }),
     el("button", { class: "btn", "aria-pressed": String(ed.mixSources), text: "Separate sources", title: "Mix Game, Discord and the others with the faders below", onclick: () => pick(true) })) : null;
-  dom.audio.replaceChildren(...(modeRow ? [modeRow] : []), el("div", { class: "mx" + (modeRow && !ed.mixSources ? " mx-idle" : "") }, ...strips, sync), syncNote, ...(hint ? [hint] : []));
+  dom.audio.replaceChildren(...(modeRow ? [modeRow] : []), ...(noEverything ? [noEverything] : []), el("div", { class: "mx" + (modeRow && !ed.mixSources ? " mx-idle" : "") }, ...strips, sync), syncNote, ...(hint ? [hint] : []));
 }
 
 function hintText() {
@@ -4486,6 +4518,8 @@ function renderProps() {
     kids.push(el("p", { class: "ed-note", text: it.name }),
       sizeSlider("Size", it.w * 100, 3, 150, (v) => (it.w = v / 100)));
   }
+  if (it.kind === "image" || it.kind === "video") kids.push(numSlider("Opacity", (it.opacity ?? 1) * 100, 10, 100, 5, (v) => `${Math.round(v)}%`, (v) => { it.opacity = v / 100; }));
+  if (it.kind !== "audio") kids.push(layerPanel(it));
   if (it.kind !== "audio") kids.push(section("Rotate", rotatePanel(it)), el("p", { class: "ed-note", text: "Animations: open the Animate tab above, or the Animations tab on the left." }));
   kids.push(timeInputs(it),
     el("div", { class: "ed-row" },
@@ -4807,12 +4841,14 @@ async function runExport(toClipboard) {
   try { unlistenNotice = await tauri.event.listen("export-notice", (e) => toast(String(e.payload))); } catch {}
   try {
     const used = drawOrder().filter((it) => it.end > 0 && it.start < mine.total);
-    const overlays = used.filter((it) => it.kind === "image" || (it.kind === "text" && it.text.trim())).flatMap(overlayParts);
+    const stack = drawOrder();
+    const rankOf = (it) => stack.indexOf(it);
+    const overlays = used.filter((it) => it.kind === "image" || (it.kind === "text" && it.text.trim())).flatMap((it) => overlayParts(it).map((p) => ({ ...p, rank: rankOf(it) })));
     const sounds = ed.items.filter((it) => it.kind === "audio" && it.end > 0 && it.start < mine.total);
     const media = [...used.filter((it) => it.kind === "video"), ...sounds].map((it) => ({
       kind: it.kind, path: it.media.info.path, start: it.start, end: it.end, offset: it.offset || 0,
       x: it.x ?? 0.5, y: it.y ?? 0.5, w: it.w ?? 0.1, aspect: it.aspect ?? 1,
-      volume: effectiveVolume(it), has_audio: it.media.info.has_audio }));
+      volume: effectiveVolume(it), has_audio: it.media.info.has_audio, rank: it.kind === "video" ? rankOf(it) : 0, opacity: it.opacity ?? null }));
     const names = { gif: "GIF", mp3: "MP3", mp4: "Video" };
     const saved = [];
     for (const format of formats) {

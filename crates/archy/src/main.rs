@@ -425,7 +425,9 @@ fn extra_apps(s: &Settings, game_pid: u32) -> Vec<(u32, String)> {
         .collect()
 }
 
-fn recorder_config(s: &Settings, target: Target, game_pid: u32, vols: &TrackVolumes, avoid: &[String]) -> RecorderConfig {
+fn recorder_config(s: &Settings, target: Target, window_pid: u32, vols: &TrackVolumes, avoid: &[String]) -> RecorderConfig {
+    // The window's process may only be a child of the one that plays the sound.
+    let game_pid = if window_pid == 0 { 0 } else { archy_audio::game_audio_root(window_pid) };
     let mut audio = Vec::new();
     let (with_game, with_discord, with_mic) = s.audio_sources();
     {
@@ -871,7 +873,7 @@ impl App {
             let mut new_app = None;
             if !ended && check_apps && !discord {
                 let have = s.recorder.audio_tracks();
-                new_app = extra_apps(&self.settings, watch::pid_of(s.hwnd))
+                new_app = extra_apps(&self.settings, archy_audio::game_audio_root(watch::pid_of(s.hwnd)))
                     .into_iter()
                     .map(|(_, n)| n)
                     .find(|n| !have.iter().any(|t| t.eq_ignore_ascii_case(n)) && !self.apps_tried.iter().any(|t| t.eq_ignore_ascii_case(n)));
@@ -1144,7 +1146,8 @@ impl App {
                 let failed: Vec<&str> = rec.audio_report.iter().filter(|r| !r.ends_with(": ok")).map(String::as_str).collect();
                 if !failed.is_empty() {
                     let mic_lost = self.settings.mic_wanted() && failed.iter().any(|r| r.starts_with("Microphone"));
-                    let main_lost = failed.iter().any(|r| r.starts_with("Everything"));
+                    let main_lost = failed.iter().any(|r| r.starts_with("Everything:") && !r.contains("no microphone in it"));
+                    let mic_lost = mic_lost || (self.settings.mic_wanted() && failed.iter().any(|r| r.contains("no microphone in it")));
                     notify(
                         self.window.0 as isize,
                         if mic_lost { "Microphone is not recording" } else if main_lost { "Main audio is not recording" } else { "Some audio is not recording" },

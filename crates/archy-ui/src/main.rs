@@ -459,6 +459,56 @@ fn open_clips_folder() -> Result<(), String> {
     explorer(&format!("\"{}\"", folder.display()))
 }
 
+const HOME_LINES_FILE: &str = "home-lines.md";
+
+/// Starter pack written when the lines file is missing or has no usable line.
+const HOME_LINES_SAMPLE: &str = "# Archy home lines\n\
+One line per bullet. Archy shows these at random at the top of the home page.\n\
+Add or change lines here; delete this file to get the starter pack back.\n\n\
+- Archy, clip that.\n\
+- Holy clip!\n\
+- That was INSANE. Clip it.\n\
+- Clip that. Clip that NOW.\n\
+- No way that just happened!\n\
+- Your best plays, saved locally.\n\
+- Press the hotkey, thank yourself later.\n\
+- Zero lag, all clips.\n\
+- Ctrl+Shift+C, and chill.\n\
+- Was that a world record? Clipped.\n\
+- The replay buffer never blinks.\n\
+- GG. Clipped.\n\
+- Everything stays on this PC.\n\
+- One more clip…\n";
+
+/// Bullet lines (`- text` or `* text`) of a home-lines markdown file; headings, prose and blanks are skipped.
+fn parse_home_lines(md: &str) -> Vec<String> {
+    md.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).map(str::trim)
+        })
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Home-page lines from %APPDATA%\Archy\home-lines.md only. A missing or empty file is regenerated from the starter pack.
+#[tauri::command]
+fn home_lines() -> Result<Vec<String>, String> {
+    let path = archy_core::settings::app_dir().join(HOME_LINES_FILE);
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => parse_home_lines(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("Couldn't read {}: {e}", path.display())),
+    };
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    std::fs::create_dir_all(path.parent().unwrap_or(&path)).map_err(|e| e.to_string())?;
+    std::fs::write(&path, HOME_LINES_SAMPLE).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
+    Ok(parse_home_lines(HOME_LINES_SAMPLE))
+}
+
 /// The last `lines` lines of Archy's log (%APPDATA%\Archy\archy.log), newest last.
 #[tauri::command]
 fn read_log(lines: usize) -> String {
@@ -527,15 +577,28 @@ async fn check_update(manual: Option<bool>) -> Result<Option<archy_core::update:
     Ok(Some(update))
 }
 
+/// True when the recorder is recording or its state can't be told: an unreadable status file must
+/// not let a silent update close the recorder mid-game (fail closed).
+fn recorder_may_be_recording() -> bool {
+    match Status::read() {
+        Some(s) => s.state == "recording" && process_alive(s.pid),
+        None => archy_core::status::path().exists(),
+    }
+}
+
 /// Downloads and verifies the offered installer, then runs it. The installer
 /// asks before changing anything and closes Archy itself.
 #[tauri::command]
-async fn install_update() -> Result<(), String> {
+async fn install_update(silent: Option<bool>) -> Result<(), String> {
+    let silent = silent.unwrap_or(false);
+    if silent && recorder_may_be_recording() {
+        return Err("A game is being recorded right now. Archy will update by itself when you're out of the game.".into());
+    }
     let update = OFFERED.lock().ok().and_then(|o| o.clone()).ok_or("no update offered")?;
     let path = tauri::async_runtime::spawn_blocking(move || archy_core::update::download(&update))
         .await
         .map_err(|e| e.to_string())??;
-    std::process::Command::new(&path).arg("--update").spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
+    std::process::Command::new(&path).arg(if silent { "--silent" } else { "--update" }).spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
     Ok(())
 }
 
@@ -560,7 +623,7 @@ async fn auto_update_inner() -> Result<(), String> {
     if !Settings::load().0.auto_update {
         return Err("automatic updates are off".into());
     }
-    if get_status().state == "recording" {
+    if recorder_may_be_recording() {
         return Err("recording".into());
     }
     let update = OFFERED.lock().ok().and_then(|o| o.clone()).ok_or("no update offered")?;
@@ -568,7 +631,7 @@ async fn auto_update_inner() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())??;
     // The state may have changed while downloading.
-    if get_status().state == "recording" {
+    if recorder_may_be_recording() {
         return Err("recording".into());
     }
     std::process::Command::new(&path).arg("--silent").spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
@@ -1548,7 +1611,7 @@ async fn captions_generate(
     force: Option<bool>,
 ) -> Result<(), String> {
     // "recording" is a code the editor answers with a confirm box; with `force` the job runs anyway (still low priority).
-    if get_status().state == "recording" && !force.unwrap_or(false) {
+    if recorder_may_be_recording() && !force.unwrap_or(false) {
         return Err("recording".into());
     }
     let whisper = captions::whisper_dir(&model).ok_or("that caption model isn't downloaded yet")?;
@@ -1641,6 +1704,7 @@ fn main() {
             set_editor_dirty,
             close_after_save,
             get_settings,
+            home_lines,
             save_settings,
             presets,
             get_status,
@@ -1724,13 +1788,37 @@ fn main() {
 }
 
 #[cfg(test)]
+mod home_lines_tests {
+    use super::{parse_home_lines, HOME_LINES_SAMPLE};
+
+    #[test]
+    fn takes_only_bullets() {
+        let md = "# Title\nsome prose\n\n- one\n* two\n-   \n  - three  \n-nospace\n";
+        assert_eq!(parse_home_lines(md), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn empty_or_prose_gives_nothing() {
+        assert!(parse_home_lines("").is_empty());
+        assert!(parse_home_lines("# only a heading\nand text").is_empty());
+    }
+
+    #[test]
+    fn sample_pack_has_lines_and_no_prose() {
+        let lines = parse_home_lines(HOME_LINES_SAMPLE);
+        assert_eq!(lines.len(), 14);
+        assert_eq!(lines[0], "Archy, clip that.");
+    }
+}
+
+#[cfg(test)]
 mod openable_tests {
     use super::openable;
 
     #[test]
     fn allows_listed_pages_and_subpages() {
         assert!(openable("https://github.com/hasthij/Archy"));
-        assert!(openable("https://github.com/hasthij/Archy/releases/tag/v10.0.0"));
+        assert!(openable("https://github.com/hasthij/Archy/releases/tag/v1.0.0"));
         assert!(openable("https://ffmpeg.org/"));
         assert!(openable("https://tauri.app/docs"));
         assert!(openable("https://www.instagram.com/kd7_baller"));

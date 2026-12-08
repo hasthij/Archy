@@ -193,3 +193,32 @@ impl AacEncoder {
         }
     }
 }
+
+/// AAC frames of pure silence covering `from`..`to` (100 ns), as (data, time, duration).
+/// Stands in for a track that captured nothing in a clip's window, so the clip keeps
+/// every track the editor and exports expect (Everything, Microphone).
+pub fn silence(kbps: u32, from: i64, to: i64) -> Result<Vec<(Vec<u8>, i64, i64)>> {
+    const BLOCK_FRAMES: usize = 1024;
+    let mut encoder = AacEncoder::new(kbps)?;
+    let pcm = vec![0i16; BLOCK_FRAMES * CHANNELS as usize];
+    let step = BLOCK_FRAMES as i64 * 10_000_000 / SAMPLE_RATE as i64;
+    let mut out = Vec::new();
+    let mut at = from;
+    while at < to + 2 * step {
+        encoder.encode(&pcm, at, |d, t, dur| out.push((d.to_vec(), t, dur)))?;
+        at += step;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod silence_tests {
+    #[test]
+    fn silence_covers_the_window_in_order() {
+        unsafe { windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, 0).unwrap() };
+        let frames = super::silence(128, 0, 10_000_000).expect("encodes silence");
+        assert!(frames.len() > 40, "about 47 frames a second, got {}", frames.len());
+        assert!(frames.windows(2).all(|w| w[0].1 < w[1].1));
+        assert!(frames.last().unwrap().1 >= 9_000_000);
+    }
+}

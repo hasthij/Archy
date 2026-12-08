@@ -118,6 +118,8 @@
         el("section", { class: "about-box" }, el("h3", { text: "Project" }),
           el("ul", { class: "about-list" },
             el("li", {}, link("Source, releases and issues", "https://github.com/hasthij/Archy"), el("span", { text: "report a bug or follow development" })),
+            el("li", {}, link("Send feedback or report a bug", "https://github.com/hasthij/Archy/issues/new"), el("span", { text: "opens GitHub in your browser; needs a free GitHub account" })),
+            el("li", {}, link("Rate Archy: star it on GitHub", "https://github.com/hasthij/Archy"), el("span", { text: "a star helps other players find it" })),
             el("li", {}, el("b", { text: "Log file" }), el("code", { text: "%APPDATA%\\Archy\\archy.log" }))))));
   }
 

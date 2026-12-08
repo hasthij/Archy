@@ -535,6 +535,12 @@ pub struct MediaOverlay {
     #[serde(default)]
     pub offset: f64,
     pub has_audio: bool,
+    /// Place in the stack of pictures (higher = in front). Ties keep videos under text and images.
+    #[serde(default)]
+    pub rank: f64,
+    /// Picture opacity 0-1 (`None` = solid).
+    #[serde(default)]
+    pub opacity: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -547,6 +553,9 @@ pub struct Overlay {
     /// How the picture moves, fades, blurs while shown (times from `start`).
     #[serde(default)]
     pub fx: crate::animfx::Fx,
+    /// Place in the stack of pictures (higher = in front).
+    #[serde(default)]
+    pub rank: f64,
 }
 
 #[derive(Deserialize)]
@@ -1159,8 +1168,44 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
         }
     }
 
-    // Videos and GIFs first (bottom layers), each looped to fill its span.
-    for m in &req.media {
+    // Videos, GIFs, text and images, back to front by their place in the stack (ties: videos under the rest).
+    let mut stack: Vec<(f64, Option<usize>, Option<usize>)> = req.media.iter().enumerate().map(|(i, m)| (m.rank, Some(i), None))
+        .chain(req.overlays.iter().enumerate().map(|(i, o)| (o.rank, None, Some(i)))).collect();
+    stack.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, media_i, overlay_i) in stack {
+        if let Some(i) = overlay_i {
+            let c = &req.overlays[i];
+        use base64::Engine as _;
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(c.png.as_bytes())
+                .map_err(|_| "a caption image was damaged")?;
+            let file = work.join(format!("caption{i}.png"));
+            std::fs::write(&file, png).map_err(|e| e.to_string())?;
+            let (a, b) = (c.start.max(0.0), c.end.max(0.0));
+            let ofps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
+            let moving = crate::animfx::overlay_filter(&c.fx, cw, ch, ofps);
+            // A moving picture is a looped still that lasts as long as it is shown.
+            let opts = if moving.is_some() {
+                ["-loop", "1", "-framerate", &ofps.to_string(), "-t", &format!("{:.3}", (b - a).max(0.04))].map(String::from).to_vec()
+            } else {
+                Vec::new()
+            };
+            inputs.push((opts, file));
+            let k = inputs.len();
+            layer += 1;
+            let next = format!("v{layer}");
+            let src_label = match moving {
+                Some(chain) => {
+                    graph.push(format!("[{k}:v]{chain},setpts=PTS-STARTPTS+{a:.3}/TB[ov{k}]"));
+                    format!("[ov{k}]")
+                }
+                None => format!("[{k}:v]"),
+            };
+            graph.push(format!("[{last}]{src_label}overlay=0:0:enable='between(t,{a:.3},{b:.3})'[{next}]"));
+            last = next;
+            continue;
+        }
+        let Some(m) = media_i.map(|i| &req.media[i]) else { continue };
         let path = PathBuf::from(&m.path);
         let inside = path.canonicalize().ok().zip(media_root.clone()).is_some_and(|(p, r)| p.starts_with(r));
         if !inside {
@@ -1192,7 +1237,8 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
         if !sound_only {
             layer += 1;
             let next = format!("v{layer}");
-            graph.push(format!("[{k}:v]scale={w}:{h},format=rgba,setpts=PTS-STARTPTS+{a:.3}/TB[m{k}]"));
+            let alpha = m.opacity.filter(|o| *o < 0.999).map(|o| format!(",colorchannelmixer=aa={:.3}", o.clamp(0.0, 1.0))).unwrap_or_default();
+            graph.push(format!("[{k}:v]scale={w}:{h},format=rgba{alpha},setpts=PTS-STARTPTS+{a:.3}/TB[m{k}]"));
             graph.push(format!(
                 "[{last}][m{k}]overlay=x={x}:y={y}:eof_action=pass:enable='between(t,{:.3},{b:.3})'[{next}]",
                 a.max(0.0)
@@ -1208,37 +1254,6 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
             graph.push(format!("[{k}:a]aresample=48000,volume={:.2},{shift}[ma{k}]", m.volume.min(200) as f32 / 100.0));
             media_audio.push(format!("[ma{k}]"));
         }
-    }
-    // Then text and images (drawn by the window as clip-sized PNGs).
-    for (i, c) in req.overlays.iter().enumerate() {
-        use base64::Engine as _;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(c.png.as_bytes())
-            .map_err(|_| "a caption image was damaged")?;
-        let file = work.join(format!("caption{i}.png"));
-        std::fs::write(&file, png).map_err(|e| e.to_string())?;
-        let (a, b) = (c.start.max(0.0), c.end.max(0.0));
-        let ofps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
-        let moving = crate::animfx::overlay_filter(&c.fx, cw, ch, ofps);
-        // A moving picture is a looped still that lasts as long as it is shown.
-        let opts = if moving.is_some() {
-            ["-loop", "1", "-framerate", &ofps.to_string(), "-t", &format!("{:.3}", (b - a).max(0.04))].map(String::from).to_vec()
-        } else {
-            Vec::new()
-        };
-        inputs.push((opts, file));
-        let k = inputs.len();
-        layer += 1;
-        let next = format!("v{layer}");
-        let src_label = match moving {
-            Some(chain) => {
-                graph.push(format!("[{k}:v]{chain},setpts=PTS-STARTPTS+{a:.3}/TB[ov{k}]"));
-                format!("[ov{k}]")
-            }
-            None => format!("[{k}:v]"),
-        };
-        graph.push(format!("[{last}]{src_label}overlay=0:0:enable='between(t,{a:.3},{b:.3})'[{next}]"));
-        last = next;
     }
     // Sounds laid on the timeline join the clip's own sound.
     if !media_audio.is_empty() {
@@ -1552,6 +1567,46 @@ pub struct Repaired {
     /// True when the picture couldn't be saved: the sound is back, under a black picture.
     pub audio_only: bool,
     pub duration: f64,
+    /// True when the clip had no "Everything" track (it was never recorded) and one was built by mixing the tracks that exist.
+    pub mixed_everything: bool,
+}
+
+/// True when `names` come from a real track trailer and none of them is "Everything".
+fn lacks_everything(names: &[String]) -> bool {
+    !names.is_empty() && !names.iter().any(|n| n.starts_with("Track ")) && !names.iter().any(|n| n == "Everything")
+}
+
+/// Puts a new first "Everything" track into `clip` by mixing every sound track it has, so players
+/// that only play track 1 (VLC) and the editor hear the game, Discord and app sound. Returns false when nothing changed.
+fn add_everything_mix(clip: &Path, tracks: usize) -> bool {
+    if tracks == 0 {
+        return false;
+    }
+    let tmp = clip.with_extension("mix.mp4");
+    let inputs: String = (0..tracks).map(|i| format!("[0:a:{i}]")).collect();
+    let graph = if tracks == 1 { "[0:a:0]anull[mix]".to_string() } else { format!("{inputs}amix=inputs={tracks}:normalize=0:duration=longest,alimiter=limit=0.95[mix]") };
+    let args: Vec<std::ffi::OsString> = ["-i"].map(Into::into).into_iter().chain([clip.as_os_str().to_owned()])
+        .chain(["-filter_complex", &graph, "-map", "0:v?", "-map", "[mix]", "-map", "0:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"].map(Into::into))
+        .chain([tmp.clone().into_os_string()]).collect();
+    let ok = run_repair(args).is_ok() && audio_count(&tmp) == tracks + 1 && std::fs::rename(&tmp, clip).is_ok();
+    let _ = std::fs::remove_file(&tmp);
+    ok
+}
+
+/// Replaces the sound of `out` with every sound track of `src`, decoded through damage and re-encoded.
+/// Keeps `out` untouched unless all `want` tracks come out. Returns whether it did.
+fn rescue_audio(out: &Path, src: &Path, want: usize) -> bool {
+    let tmp = out.with_extension("rescue.mp4");
+    let mut a: Vec<std::ffi::OsString> = ["-i"].map(Into::into).into();
+    a.push(out.as_os_str().to_owned());
+    a.extend(DEEP_PROBE.iter().map(|x| (*x).into()));
+    a.extend(["-fflags", "+genpts+igndts", "-i"].map(Into::into));
+    a.push(src.as_os_str().to_owned());
+    a.extend(["-map", "0:v?", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart"].map(Into::into));
+    a.push(tmp.clone().into_os_string());
+    let ok = run_repair(a).is_ok() && audio_count(&tmp) == want && std::fs::rename(&tmp, out).is_ok();
+    let _ = std::fs::remove_file(&tmp);
+    ok
 }
 
 /// `<name> (repaired).mp4` beside the original, or `(repaired 2)` and so on: never an existing file.
@@ -1736,10 +1791,17 @@ pub fn repair(src: &Path) -> Result<Repaired, String> {
         let _ = std::fs::remove_file(tmp(n));
     }
     let (duration, audio_only, tracks) = kept.ok_or("Nothing in this clip could be brought back. The original is untouched.")?;
-    let names = track_names(src, tracks);
+    // A copy that lost sound tracks the original still has: decode every track of the original and
+    // lay it under the repaired picture.
+    let tracks = if !audio_only && tracks < want_tracks && rescue_audio(&out, src, want_tracks) { want_tracks } else { tracks };
+    let mut names = track_names(src, tracks);
+    let mixed_everything = lacks_everything(&names) && add_everything_mix(&out, tracks);
+    if mixed_everything {
+        names.insert(0, "Everything".into());
+    }
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     archy_core::recorder::append_track_names(&out, &refs);
-    Ok(Repaired { path: out.to_string_lossy().into_owned(), audio_only, duration })
+    Ok(Repaired { path: out.to_string_lossy().into_owned(), audio_only, duration, mixed_everything })
 }
 
 #[cfg(test)]
@@ -1784,6 +1846,31 @@ mod tests {
         assert!(r.audio_only && r.duration > 3.0);
         assert!(super::info(std::path::Path::new(&r.path)).unwrap().width > 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_builds_an_everything_track_when_the_clip_has_none() {
+        let dir = scratch("mix");
+        let src = dir.join("nomic.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=4", "-f", "lavfi", "-i", "sine=d=4", "-f", "lavfi", "-i", "sine=f=800:d=4",
+            "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-c:a", "aac"], &src);
+        archy_core::recorder::append_track_names(&src, &["Game", "Discord"]);
+        let r = super::repair(&src).expect("repairs");
+        assert!(r.mixed_everything);
+        let p = std::path::Path::new(&r.path);
+        let i = super::info(p).unwrap();
+        assert_eq!(i.tracks.len(), 3);
+        assert_eq!(super::track_names(p, 3), ["Everything", "Game", "Discord"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lacks_everything_only_trusts_a_real_trailer() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(super::lacks_everything(&v(&["Game", "Discord"])));
+        assert!(!super::lacks_everything(&v(&["Everything", "Game"])));
+        assert!(!super::lacks_everything(&v(&["Track 1", "Track 2"])));
+        assert!(!super::lacks_everything(&[]));
     }
 
     #[test]
@@ -2095,6 +2182,33 @@ mod export_tests {
         }
     }
 
+    /// Real FFmpeg run: a freeze frame holds one picture for its length, in silence, between normal parts.
+    /// Needs FFmpeg next to Archy (or on the tools path); says so and passes without it.
+    #[test]
+    fn exports_a_freeze_frame() {
+        let Ok(mut gen) = tool("ffmpeg.exe") else { println!("skipped: FFmpeg not found"); return };
+        let work = std::env::temp_dir().join("archy-freeze-test");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let src = work.join("src.mp4");
+        let ok = gen
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-shortest", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status();
+        if !ok.is_ok_and(|s| s.success()) { println!("skipped: FFmpeg could not make the test clip"); return }
+        let part = |start: f64, end: f64, freeze: bool| Section { start, end, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze, look: None };
+        let req = ExportRequest {
+            path: String::new(), start: 0.0, end: 6.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
+            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, extras: Vec::new(),
+            // 1 s as is, a 2 s hold of the picture at 1 s, then 1 s more: 4 s in all.
+            sections: vec![part(0.0, 1.0, false), part(1.0, 3.0, true), part(1.0, 2.0, false)],
+        };
+        let out = export(&src, &req, &|_| {}).unwrap();
+        let o = info(&out).unwrap();
+        assert!((o.duration - 4.0).abs() < 0.3, "{}", o.duration);
+        assert_eq!((o.width, o.height), (320, 180));
+    }
+
     /// Real FFmpeg run: animated parts and imports must encode (inline and long-graph file paths).
     #[test]
     #[ignore]
@@ -2179,7 +2293,7 @@ mod export_tests {
                 req.sections[0].fx = Default::default();
                 req.extras.clear();
                 let png = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&ov).unwrap());
-                req.overlays.push(Overlay { png, start: 1.0, end: 3.0, fx: overlay_fx.clone() });
+                req.overlays.push(Overlay { png, start: 1.0, end: 3.0, fx: overlay_fx.clone(), rank: 0.0 });
             }
             "wipe" => { req.sections.truncate(1); req.sections[0].fx = crate::animfx::Fx { keys: wipe.clone(), pivot: None }; req.extras.clear(); }
             "shake" => { req.sections.remove(0); req.extras.clear(); }
@@ -2246,7 +2360,7 @@ mod export_tests {
             start: 2.0,
             end: 7.0,
             volumes: clip_info.tracks.iter().enumerate().map(|(i, _)| if i == 0 { 150 } else { 50 }).collect(),
-            overlays: vec![Overlay { png, start: 3.0, end: 5.0, fx: Default::default() }],
+            overlays: vec![Overlay { png, start: 3.0, end: 5.0, fx: Default::default(), rank: 0.0 }],
             format: "mp4".into(),
             gif_width: 480,
             gif_fps: 15,
@@ -2311,17 +2425,17 @@ mod export_tests {
         assert!(long.kind == "video" && long.duration > 24.0 && long.limit == MAX_MEDIA_SECONDS);
         let cut = finish_media(&long.path, 3.0, 13.0).unwrap();
         assert!((info(Path::new(&cut.path)).unwrap().duration - 10.0).abs() < 0.3);
-        // A song: an MP3 with cover art is still a sound, trimmed to 60 s at most.
+        // A song: an MP3 with cover art is still a sound, trimmed to 600 s at most.
         let song = work.join("song.mp3");
         let raw = work.join("raw.mp3");
         let cover = work.join("cover.jpg");
-        make(&["-f", "lavfi", "-i", "sine=frequency=330:duration=75"], &raw);
+        make(&["-f", "lavfi", "-i", "sine=frequency=330:duration=650"], &raw);
         make(&["-f", "lavfi", "-i", "color=red:size=64x64", "-frames:v", "1"], &cover);
         make(&["-i", raw.to_str().unwrap(), "-i", cover.to_str().unwrap(), "-map", "0:a", "-map", "1:v", "-c:a", "copy", "-c:v", "mjpeg", "-disposition:v", "attached_pic"], &song);
         let staged_song = stage_media("song.mp3", &std::fs::read(&song).unwrap()).unwrap();
         assert_eq!(staged_song.kind, "audio", "cover art must not make it a video");
-        let whole = finish_media(&staged_song.path, 0.0, 75.0);
-        assert!(whole.as_ref().err().is_some_and(|e| e.contains("at most 60")), "duration {} -> {:?}", staged_song.duration, whole);
+        let whole = finish_media(&staged_song.path, 0.0, 650.0);
+        assert!(whole.as_ref().err().is_some_and(|e| e.contains("at most 600")), "duration {} -> {:?}", staged_song.duration, whole);
         let s = finish_media(&staged_song.path, 10.0, 40.0).unwrap();
         assert!(s.kind == "audio" && Path::new(&s.proxy).exists());
         let wav = work.join("beep.wav");
@@ -2333,10 +2447,10 @@ mod export_tests {
         assert_eq!(g.kind, "gif");
         assert!(v.has_audio && !g.has_audio && Path::new(&v.proxy).exists() && Path::new(&g.proxy).exists());
         req.media = vec![
-            MediaOverlay { kind: "video".into(), path: v.path.clone(), start: 2.5, end: 6.5, x: 0.25, y: 0.3, w: 0.3, aspect: 320.0 / 240.0, volume: 100, has_audio: true, offset: 0.5 },
-            MediaOverlay { kind: "gif".into(), path: g.path.clone(), start: 3.0, end: 5.0, x: 0.75, y: 0.7, w: 0.2, aspect: 160.0 / 120.0, volume: 0, has_audio: false, offset: 0.0 },
-            MediaOverlay { kind: "audio".into(), path: s.path.clone(), start: 2.0, end: 7.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 80, has_audio: true, offset: 4.0 },
-            MediaOverlay { kind: "audio".into(), path: w.path.clone(), start: 4.0, end: 6.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 150, has_audio: true, offset: 0.0 },
+            MediaOverlay { kind: "video".into(), path: v.path.clone(), start: 2.5, end: 6.5, x: 0.25, y: 0.3, w: 0.3, aspect: 320.0 / 240.0, volume: 100, has_audio: true, offset: 0.5, rank: 0.0, opacity: None },
+            MediaOverlay { kind: "gif".into(), path: g.path.clone(), start: 3.0, end: 5.0, x: 0.75, y: 0.7, w: 0.2, aspect: 160.0 / 120.0, volume: 0, has_audio: false, offset: 0.0, rank: 0.0, opacity: None },
+            MediaOverlay { kind: "audio".into(), path: s.path.clone(), start: 2.0, end: 7.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 80, has_audio: true, offset: 4.0, rank: 0.0, opacity: None },
+            MediaOverlay { kind: "audio".into(), path: w.path.clone(), start: 4.0, end: 6.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 150, has_audio: true, offset: 0.0, rank: 0.0, opacity: None },
         ];
         let with_media = export(&src, &req, &|_| {}).unwrap();
         let _ = std::fs::copy(&with_media, work.join("with-media.mp4"));

@@ -80,24 +80,41 @@ pub fn install(dir: &Path) -> Result<(), String> {
     result
 }
 
-/// Downloads with Windows' own curl.exe (built in since Windows 10 1803).
+/// Tries per file: a dropped connection resumes the partial file, a bad checksum restarts it.
+const ATTEMPTS: u32 = 5;
+/// Pause before attempt n+1, in seconds: 2, 4, 8, 16.
+const BACKOFF_BASE_SECS: u64 = 2;
+/// curl exit code for "range refused" (the file is already complete).
+const CURL_RANGE_ERROR: i32 = 33;
+
+/// Downloads with Windows' own curl.exe (built in since Windows 10 1803), retrying with
+/// a growing pause and resuming partial files. The checksum decides if a file is good.
 pub(crate) fn fetch(url: &str, sha256: &str, work: &Path, name: &str) -> Result<std::path::PathBuf, String> {
     let path = work.join(name);
-    let status = tool("curl.exe")
-        .args(["-fsSL", "--retry", "2", "--connect-timeout", "20", "-o"])
-        .arg(&path)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("couldn't run curl: {e}"))?;
-    if !status.success() {
-        return Err("the download failed (are you online?)".into());
-    }
-    let actual = hash(&path)?;
-    if !actual.eq_ignore_ascii_case(sha256) {
+    let mut last = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(BACKOFF_BASE_SECS << (attempt - 1)));
+        }
+        let status = tool("curl.exe")
+            .args(["-fsSL", "-C", "-", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-o"])
+            .arg(&path)
+            .arg(url)
+            .status()
+            .map_err(|e| format!("couldn't run curl: {e}"))?;
+        if !status.success() && status.code() != Some(CURL_RANGE_ERROR) {
+            last = "the download failed (are you online?)".into();
+            continue;
+        }
+        let actual = hash(&path)?;
+        if actual.eq_ignore_ascii_case(sha256) {
+            return Ok(path);
+        }
+        // A damaged file can't be resumed: start it again from zero.
         let _ = std::fs::remove_file(&path);
-        return Err(format!("{name} didn't match its expected checksum, so it wasn't used"));
+        last = format!("{name} didn't match its expected checksum, so it wasn't used");
     }
-    Ok(path)
+    Err(format!("{last} (tried {ATTEMPTS} times)"))
 }
 
 /// SHA-256 via Windows' certutil.

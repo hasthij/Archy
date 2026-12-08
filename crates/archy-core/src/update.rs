@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const RELEASES: &str = "https://api.github.com/repos/hasthij/Archy/releases?per_page=10";
+const RELEASE_PAGE_PREFIX: &str = "https://github.com/hasthij/Archy/";
 const LATEST: &str = "https://api.github.com/repos/hasthij/Archy/releases/latest";
 const ASSET: &str = "Archy-Setup.exe";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -36,6 +37,17 @@ fn parse(v: &str) -> Option<(u32, u32, u32)> {
         p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok()
     });
     Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+/// The version a release really holds. Its title ("Archy 1.0.0") wins over its tag: the
+/// tag of the renumbering release (v10.0.1) is only high so that installs from before
+/// "newest release wins" still see it as an update.
+fn release_version(r: &serde_json::Value) -> Option<(u32, u32, u32)> {
+    r["name"]
+        .as_str()
+        .and_then(|n| n.trim().strip_prefix("Archy "))
+        .and_then(parse)
+        .or_else(|| parse(r["tag_name"].as_str()?))
 }
 
 /// Windows' own curl (System32), not whatever is first on PATH.
@@ -90,8 +102,10 @@ pub fn check(current: &str) -> Result<Option<Update>, String> {
 }
 
 /// The update to offer from GitHub's release list, if any: the newest release
-/// above `current` that is published (not a draft), not a pre-release, has the
-/// installer, from github.com, with a SHA-256 fingerprint.
+/// most recently published release that differs from `current` (published, not a
+/// draft, not a pre-release), with the installer, from github.com, and a SHA-256
+/// fingerprint. "Newest" is by publish date, not by version number, so a release
+/// that restarts the numbering (10.0.0 -> 1.0.0) still reaches everyone.
 fn newest(releases: &serde_json::Value, current: &str) -> Result<Option<Update>, String> {
     let current = parse(current).ok_or("bad version")?;
     let newest = releases
@@ -101,10 +115,12 @@ fn newest(releases: &serde_json::Value, current: &str) -> Result<Option<Update>,
         .filter(|r| !r["draft"].as_bool().unwrap_or(true))
         // A beta must never reach everyone as an update.
         .filter(|r| !r["prerelease"].as_bool().unwrap_or(true))
-        .filter_map(|r| Some((parse(r["tag_name"].as_str()?)?, r)))
-        .max_by_key(|(v, _)| *v);
+        .filter_map(|r| Some((release_version(r)?, r)))
+        .max_by_key(|(v, r)| (r["published_at"].as_str().unwrap_or_default().to_string(), *v));
     let Some((version, release)) = newest else { return Ok(None) };
-    if version <= current {
+    // Only the renumbering (10.x -> 1.x) may go "down"; an ordinary older release is never an update.
+    let renumbering = current.0 >= 10 && version.0 == 1;
+    if version == current || (version < current && !renumbering) {
         return Ok(None);
     }
     let Some(asset) = release["assets"]
@@ -128,9 +144,14 @@ fn newest(releases: &serde_json::Value, current: &str) -> Result<Option<Update>,
     else {
         return Err("the new version has no fingerprint to check it against; download it from the Archy website instead".into());
     };
+    // The page is shown as a link: it must be this project's own release page, nothing else.
+    let page = release["html_url"].as_str().unwrap_or_default();
+    if !page.starts_with(RELEASE_PAGE_PREFIX) {
+        return Err("unexpected release page address".into());
+    }
     Ok(Some(Update {
         version: format!("{}.{}.{}", version.0, version.1, version.2),
-        page: release["html_url"].as_str().unwrap_or_default().to_string(),
+        page: page.to_string(),
         notes: release["body"].as_str().unwrap_or_default().chars().take(3000).collect(),
         download,
         sha256,
@@ -139,7 +160,11 @@ fn newest(releases: &serde_json::Value, current: &str) -> Result<Option<Update>,
 
 /// Downloads the update's installer to the temp folder and verifies it.
 pub fn download(update: &Update) -> Result<PathBuf, String> {
-    let path = std::env::temp_dir().join(format!("Archy-Setup-{}.exe", update.version));
+    // A folder only this user can write (not the shared temp folder), so the verified file can't be
+    // swapped before it is launched.
+    let dir = crate::settings::app_dir().join("update");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't prepare the update folder: {e}"))?;
+    let path = dir.join(format!("Archy-Setup-{}.exe", update.version));
     let _ = std::fs::remove_file(&path);
     let status = curl()
         .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--max-time", "300", "-o"])
@@ -181,6 +206,12 @@ mod tests {
         assert_eq!(super::parse("beta"), None);
     }
 
+    fn release_at(tag: &str, published: &str) -> serde_json::Value {
+        let mut r = release(tag, false, Some(HASH));
+        r["published_at"] = serde_json::json!(published);
+        r
+    }
+
     fn release(tag: &str, prerelease: bool, digest: Option<&str>) -> serde_json::Value {
         let mut asset = serde_json::json!({
             "name": "Archy-Setup.exe",
@@ -189,10 +220,18 @@ mod tests {
         if let Some(d) = digest {
             asset["digest"] = serde_json::json!(d);
         }
-        serde_json::json!({ "tag_name": tag, "draft": false, "prerelease": prerelease, "assets": [asset] })
+        serde_json::json!({ "tag_name": tag, "html_url": format!("https://github.com/hasthij/Archy/releases/tag/{tag}"), "draft": false, "prerelease": prerelease, "assets": [asset] })
     }
 
     const HASH: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn an_older_release_is_never_offered_except_the_renumbering() {
+        let list = serde_json::json!([release_at("v0.9.9", "2026-12-07T00:00:00Z")]);
+        assert!(super::newest(&list, "1.0.0").unwrap().is_none(), "1.0.0 must not be 'updated' to 0.9.9");
+        assert!(super::newest(&list, "10.0.0").unwrap().is_none(), "nor 10.0.0 until 1.0.0 is out");
+        assert_eq!(super::newest(&list, "0.9.8").unwrap().unwrap().version, "0.9.9");
+    }
 
     #[test]
     fn offers_the_newest_stable_release() {
@@ -216,6 +255,31 @@ mod tests {
         let only_latest = super::merged(Err("x".into()), Ok(release("v0.5.0", false, Some(HASH)))).unwrap();
         assert_eq!(super::newest(&only_latest, "0.4.0").unwrap().unwrap().version, "0.5.0");
         assert!(super::merged(Err("a".into()), Err("b".into())).is_err());
+    }
+
+    #[test]
+    fn never_offers_a_release_page_outside_this_project() {
+        let mut r = release("v0.5.0", false, Some(HASH));
+        r["html_url"] = serde_json::json!("https://evil.example/releases/tag/v0.5.0");
+        assert!(super::newest(&serde_json::json!([r]), "0.4.0").is_err());
+    }
+
+    #[test]
+    fn the_most_recent_release_wins_even_with_a_lower_number() {
+        let list = serde_json::json!([release_at("v10.0.0", "2026-12-01T00:00:00Z"), release_at("v1.0.0", "2026-12-08T00:00:00Z")]);
+        assert_eq!(super::newest(&list, "10.0.0").unwrap().unwrap().version, "1.0.0");
+        assert_eq!(super::newest(&list, "10.0.1").unwrap().unwrap().version, "1.0.0");
+    }
+
+    #[test]
+    fn the_title_decides_the_version_not_the_tag() {
+        let mut r = release_at("v10.0.1", "2026-12-08T00:00:00Z");
+        r["name"] = "Archy 1.0.0".into();
+        let list = serde_json::json!([r]);
+        // Old installs (10.0.0) are offered it; 1.0.0 itself is up to date.
+        assert_eq!(super::newest(&list, "10.0.0").unwrap().unwrap().version, "1.0.0");
+        assert!(super::newest(&list, "1.0.0").unwrap().is_none());
+        assert!(super::newest(&list, "1.0.0").unwrap().is_none());
     }
 
     #[test]

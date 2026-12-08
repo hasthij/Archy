@@ -97,7 +97,37 @@ pub fn registered_dir() -> Option<PathBuf> {
         .ok()?;
         let n = (size as usize / 2).saturating_sub(1);
         let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
-        p.join("archy.exe").exists().then_some(p)
+        (valid_install_dir(&p) && p.join("archy.exe").exists()).then_some(p)
+    }
+}
+
+/// The registry value is user-writable and the uninstaller deletes this folder, so only a plain absolute
+/// path to a folder named "Archy" is trusted (no `..`, not a drive root, not a relative path).
+fn valid_install_dir(p: &std::path::Path) -> bool {
+    use std::path::Component;
+    p.is_absolute()
+        && !p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Archy"))
+}
+
+#[cfg(test)]
+mod install_dir_tests {
+    use super::valid_install_dir;
+    use std::path::Path;
+
+    #[test]
+    fn accepts_a_normal_archy_folder() {
+        assert!(valid_install_dir(Path::new(r"C:\Users\a\AppData\Local\Programs\Archy")));
+        assert!(valid_install_dir(Path::new(r"D:\Games\archy")));
+    }
+
+    #[test]
+    fn rejects_other_names_roots_relative_and_dotdot() {
+        assert!(!valid_install_dir(Path::new(r"C:\Users\a\Documents")));
+        assert!(!valid_install_dir(Path::new(r"C:\")));
+        assert!(!valid_install_dir(Path::new(r"Programs\Archy")));
+        assert!(!valid_install_dir(Path::new(r"C:\Users\a\..\Archy")));
+        assert!(!valid_install_dir(Path::new("")));
     }
 }
 
@@ -503,6 +533,46 @@ fn uninstall() {
         .spawn();
 }
 
+/// Whether a running recorder must not be closed: it is recording, or its status can't be read.
+/// `running` are the live Archy process ids; a leftover status file from a dead recorder doesn't block.
+fn recording_blocks_update(status: Option<archy_core::status::Status>, status_file_exists: bool, running: &[u32]) -> bool {
+    if running.is_empty() {
+        return false;
+    }
+    match status {
+        Some(s) => s.state == "recording" && running.contains(&s.pid),
+        None => status_file_exists,
+    }
+}
+
+#[cfg(test)]
+mod silent_guard_tests {
+    use super::recording_blocks_update;
+    use archy_core::status::Status;
+
+    fn st(state: &str, pid: u32) -> Option<Status> {
+        Some(Status { state: state.into(), pid, ..Default::default() })
+    }
+
+    #[test]
+    fn blocks_while_recording() {
+        assert!(recording_blocks_update(st("recording", 7), true, &[7, 9]));
+    }
+
+    #[test]
+    fn allows_when_idle_or_nothing_runs() {
+        assert!(!recording_blocks_update(st("waiting", 7), true, &[7]));
+        assert!(!recording_blocks_update(st("recording", 7), true, &[]));
+        assert!(!recording_blocks_update(st("recording", 7), true, &[9])); // stale file, other pid
+    }
+
+    #[test]
+    fn unreadable_status_fails_closed() {
+        assert!(recording_blocks_update(None, true, &[7]));
+        assert!(!recording_blocks_update(None, false, &[7]));
+    }
+}
+
 /// `--silent`: the automatic update. No window: upgrades the existing install in
 /// place, restarts the tray app and leaves the Archy window closed. The result is logged.
 fn silent_update() {
@@ -510,6 +580,11 @@ fn silent_update() {
         log("silent update: Archy isn't installed, nothing to update");
         return;
     };
+    // Closing Archy ends a recording in progress. Unknown state counts as recording.
+    if recording_blocks_update(archy_core::status::Status::read(), archy_core::status::path().exists(), &archy_processes()) {
+        log("silent update: a game is being recorded (or its state is unknown), update skipped");
+        return;
+    }
     let o = Opts { dir, upgrading: true, desktop: false, startup: false, open_ui: false };
     match perform(&o, &|_, _| {}) {
         Ok(notes) => log(&format!("silent update done ({} notes)", notes.len())),

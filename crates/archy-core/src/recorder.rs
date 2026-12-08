@@ -75,6 +75,7 @@ pub struct AudioSource {
 struct AudioTrackState {
     name: String,
     info: AacInfo,
+    kbps: u32,
     ring: Arc<Mutex<ReplayBuffer>>,
     capture: AudioCapture,
 }
@@ -148,6 +149,9 @@ const ENCODER_STALL: Duration = Duration::from_secs(10);
 const ENCODER_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// A started recording must be up within this; a driver that hangs while the
 /// encoder is created must never freeze the caller (the tray's message thread).
+/// Attempts to open one audio source at recorder start, and the wait between them.
+const AUDIO_START_TRIES: u32 = 3;
+const AUDIO_START_RETRY_WAIT: Duration = Duration::from_millis(400);
 const START_LIMIT: Duration = Duration::from_secs(15);
 /// Frames going in but no packet coming out for this long: the encoder has
 /// silently stopped (seen with misbehaving drivers). Recording ends with an
@@ -157,10 +161,91 @@ const START_LIMIT: Duration = Duration::from_secs(15);
 const OUTPUT_STALL: i64 = 80_000_000; // 8 s, capture-clock units
 
 
+/// Why an audio source failed, with the Windows code (its message is often empty).
+fn describe(e: &Error) -> String {
+    let msg = e.message();
+    if msg.is_empty() { format!("failed (0x{:08X})", e.code().0 as u32) } else { format!("{msg} (0x{:08X})", e.code().0 as u32) }
+}
+
+/// Opens one audio source into `ring` (and the session writer as track `track`), retrying a few
+/// times: a device that is still waking up, or briefly held by another app, often opens a moment later.
+fn start_audio_once(
+    source: &Source,
+    kbps: u32,
+    volumes: &archy_audio::Volumes,
+    ring: &Arc<Mutex<ReplayBuffer>>,
+    session: &Arc<Mutex<Option<std::sync::mpsc::Sender<crate::session::Msg>>>>,
+    track: usize,
+) -> Result<AudioCapture> {
+    let (sink, session) = (ring.clone(), session.clone());
+    AudioCapture::start(source.clone(), kbps, volumes.clone(), move |p| {
+        let packet = StoredPacket { data: Arc::from(p.data), time: p.time, duration: p.duration, keyframe: true };
+        if let Ok(mut r) = sink.lock() {
+            r.push(packet.clone());
+        }
+        if let Some(tx) = session.lock().ok().and_then(|s| s.clone()) {
+            let _ = tx.send(crate::session::Msg::Audio(track, packet));
+        }
+    })
+}
+
+fn start_audio(
+    source: &Source,
+    kbps: u32,
+    volumes: &archy_audio::Volumes,
+    ring: &Arc<Mutex<ReplayBuffer>>,
+    session: &Arc<Mutex<Option<std::sync::mpsc::Sender<crate::session::Msg>>>>,
+    track: usize,
+) -> Result<AudioCapture> {
+    let mut last = None;
+    for attempt in 0..AUDIO_START_TRIES {
+        match start_audio_once(source, kbps, volumes, ring, session, track) {
+            Ok(c) => return Ok(c),
+            Err(e) => last = Some(e),
+        }
+        if attempt + 1 < AUDIO_START_TRIES {
+            std::thread::sleep(AUDIO_START_RETRY_WAIT);
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+type LateTracks = Arc<Mutex<Vec<AudioTrackState>>>;
+
+/// How often a source that failed to open (the microphone, the main mix) is tried again while recording.
+const LATE_ATTACH_EVERY: Duration = Duration::from_secs(5);
+
+/// Keeps trying to open `src` until it works or the recording stops, then adds it as a track that
+/// starts from that moment: a microphone that was busy at the start still ends up in the clips.
+fn attach_late(src: AudioSource, kbps: u32, seconds: u32, shared: Arc<Shared>, late: LateTracks) {
+    let _ = std::thread::Builder::new().name("archy-audio-late".into()).spawn(move || {
+        let ring = Arc::new(Mutex::new(ReplayBuffer::new(seconds)));
+        let no_session = Arc::new(Mutex::new(None));
+        loop {
+            let mut waited = Duration::ZERO;
+            while waited < LATE_ATTACH_EVERY {
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                waited += Duration::from_millis(250);
+            }
+            if let Ok(capture) = start_audio_once(&src.source, kbps, &src.volumes, &ring, &no_session, 0) {
+                if let Ok(mut l) = late.lock() {
+                    l.push(AudioTrackState { name: src.name.clone(), info: capture.info.clone(), kbps, ring, capture });
+                }
+                return;
+            }
+        }
+    });
+}
+
 pub struct Recorder {
     shared: Arc<Shared>,
     capture_thread: Option<JoinHandle<()>>,
     audio: Vec<AudioTrackState>,
+    /// Tracks that failed at the start and were opened later (see `attach_late`).
+    late: LateTracks,
     pub info: RecorderInfo,
     /// Audio tracks that started (and any that failed, with the reason).
     pub audio_report: Vec<String>,
@@ -225,36 +310,43 @@ impl Recorder {
         // Audio never blocks video: a source that can't start is reported and skipped.
         let mut audio = Vec::new();
         let mut audio_report = Vec::new();
+        let late: LateTracks = Arc::new(Mutex::new(Vec::new()));
         for src in audio_sources {
             let ring = Arc::new(Mutex::new(ReplayBuffer::new(buffer_seconds)));
-            let sink = ring.clone();
-            let session = shared.session.clone();
             let track = audio.len(); // its index if it starts
-            match AudioCapture::start(src.source.clone(), audio_kbps, src.volumes.clone(), move |p| {
-                let packet = StoredPacket { data: Arc::from(p.data), time: p.time, duration: p.duration, keyframe: true };
-                if let Ok(mut r) = sink.lock() {
-                    r.push(packet.clone());
-                }
-                if let Some(tx) = session.lock().ok().and_then(|s| s.clone()) {
-                    let _ = tx.send(crate::session::Msg::Audio(track, packet));
-                }
-            }) {
+            let open = |source: &Source| start_audio(source, audio_kbps, &src.volumes, &ring, &shared.session, track);
+            let mut started = open(&src.source);
+            let mut note = String::new();
+            // An Everything mix that cannot open the microphone still records the desktop sound,
+            // so the track (and the editor's Everything fader) exists; the missing mic is reported.
+            if let (Err(e), Source::Mix { output, .. }) = (&started, &src.source) {
+                note = format!(" (no microphone in it: {})", describe(e));
+                started = open(&Source::System { device: output.clone() });
+            }
+            match started {
                 Ok(capture) => {
-                    audio_report.push(format!("{}: ok", src.name));
+                    audio_report.push(if note.is_empty() { format!("{}: ok", src.name) } else { format!("{}:{note}", src.name) });
                     audio.push(AudioTrackState {
                         name: src.name,
                         info: capture.info.clone(),
+                        kbps: audio_kbps,
                         ring,
                         capture,
                     });
                 }
-                Err(e) => audio_report.push(format!("{}: {}", src.name, e.message())),
+                Err(e) => {
+                    audio_report.push(format!("{}: {}", src.name, describe(&e)));
+                    if src.name == "Microphone" || src.name == "Everything" {
+                        attach_late(src, audio_kbps, buffer_seconds, shared.clone(), late.clone());
+                    }
+                }
             }
         }
         Ok(Self {
             shared,
             capture_thread: Some(capture_thread),
             audio,
+            late,
             info,
             audio_report,
         })
@@ -268,6 +360,11 @@ impl Recorder {
         self.shared.stop.store(true, Ordering::Release);
         for a in &self.audio {
             a.capture.stop();
+        }
+        if let Ok(late) = self.late.lock() {
+            for a in late.iter() {
+                a.capture.stop();
+            }
         }
     }
 
@@ -397,7 +494,8 @@ impl Recorder {
 
     /// Names of the audio tracks being recorded, in file order.
     pub fn audio_tracks(&self) -> Vec<String> {
-        self.audio.iter().map(|a| a.name.clone()).collect()
+        let late = self.late.lock().map(|l| l.iter().map(|a| a.name.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        self.audio.iter().map(|a| a.name.clone()).chain(late).collect()
     }
 
     pub fn status(&self) -> RecorderStatus {
@@ -447,9 +545,11 @@ impl Recorder {
 
     /// Every audio track's health: (name, times it died, down right now).
     pub fn audio_health(&self) -> Vec<(String, u32, bool)> {
+        let late = self.late.lock().map(|l| l.iter().map(|t| (t.name.clone(), t.capture.health().deaths(), t.capture.health().is_down())).collect::<Vec<_>>()).unwrap_or_default();
         self.audio
             .iter()
             .map(|t| (t.name.clone(), t.capture.health().deaths(), t.capture.health().is_down()))
+            .chain(late)
             .collect()
     }
 
@@ -495,7 +595,8 @@ impl Recorder {
         let mut audio: Vec<Vec<StoredPacket>> = Vec::new();
         let mut tracks: Vec<AudioTrack> = Vec::new();
         let mut names: Vec<&str> = Vec::new();
-        for a in &self.audio {
+        let late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        for a in self.audio.iter().chain(late.iter()) {
             let clip: Vec<StoredPacket> = a
                 .ring
                 .lock()
@@ -505,9 +606,23 @@ impl Recorder {
                     r.since_time(start).into_iter().filter(|p| p.time < end).collect()
                 })
                 .unwrap_or_default();
-            if clip.is_empty() {
-                continue;
-            }
+            let clip = if clip.is_empty() {
+                // Everything and the Microphone always stay in the clip: a mic that
+                // produced nothing must show up (silent, with a warning) in the editor,
+                // not vanish. Other idle apps are left out.
+                if a.name != "Everything" && a.name != "Microphone" {
+                    continue;
+                }
+                match archy_audio::silence(a.kbps, start, end) {
+                    Ok(frames) => frames
+                        .into_iter()
+                        .map(|(data, time, duration)| StoredPacket { data: Arc::from(data), time, duration, keyframe: true })
+                        .collect(),
+                    Err(_) => continue,
+                }
+            } else {
+                clip
+            };
             audio.push(clip);
             names.push(&a.name);
             tracks.push(AudioTrack {

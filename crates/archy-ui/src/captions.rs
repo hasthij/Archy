@@ -4,6 +4,7 @@
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -82,8 +83,18 @@ pub fn speaker_models() -> Option<(PathBuf, PathBuf)> {
 
 /// The running download, so Cancel can end it.
 static DOWNLOAD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+/// Set by Cancel so the retry loop stops instead of starting another attempt.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Tries per model: a dropped connection resumes the partial file, a corrupt one restarts.
+const ATTEMPTS: u32 = 5;
+/// Wait before attempt n+1 (seconds): 2, 4, 8, 16.
+const BACKOFF_BASE_SECS: u64 = 2;
+/// curl exit code for "the range was refused" (the file is already complete).
+const CURL_RANGE_ERROR: i32 = 33;
 
 pub fn cancel_download() {
+    CANCELLED.store(true, Ordering::SeqCst);
     if let Ok(mut d) = DOWNLOAD.lock() {
         if let Some(c) = d.as_mut() {
             let _ = c.kill();
@@ -101,19 +112,12 @@ fn remote_size(url: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Downloads and unpacks one item. `progress` gets 0.0..=1.0.
-pub fn download(id: &str, progress: &dyn Fn(f64)) -> Result<(), String> {
-    let it = item(id).ok_or("unknown model")?;
-    let root = root();
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let part = root.join("download.part");
-    let _ = std::fs::remove_file(&part);
-    let url = url_of(it);
-    let total = remote_size(&url).max(it.mb as u64 * 1_000_000 / 2) as f64;
+/// One curl run that resumes `part` where it stopped. Ok when the file is complete.
+fn fetch_once(url: &str, part: &std::path::Path, total: f64, progress: &dyn Fn(f64)) -> Result<(), String> {
     let child = std::process::Command::new("curl.exe")
-        .args(["-L", "--fail", "-s", "-o"])
-        .arg(&part)
-        .arg(&url)
+        .args(["-L", "--fail", "-s", "-C", "-", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-o"])
+        .arg(part)
+        .arg(url)
         .creation_flags(NO_WINDOW)
         .spawn()
         .map_err(|e| format!("couldn't start the download: {e}"))?;
@@ -126,35 +130,81 @@ pub fn download(id: &str, progress: &dyn Fn(f64)) -> Result<(), String> {
         if let Some(s) = done {
             break s;
         }
-        progress((std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) as f64 / total).min(0.98));
+        progress((std::fs::metadata(part).map(|m| m.len()).unwrap_or(0) as f64 / total).min(0.98));
     };
     if let Ok(mut d) = DOWNLOAD.lock() {
         *d = None;
     }
-    if !status.success() {
-        let _ = std::fs::remove_file(&part);
-        return Err("the download didn't finish (check your connection, or it was cancelled)".into());
-    }
-    if it.single_file {
-        let dir = root.join(it.dir);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let name = it.url.rsplit('/').next().unwrap_or("model.onnx");
-        std::fs::rename(&part, dir.join(name)).map_err(|e| e.to_string())?;
+    if status.success() || status.code() == Some(CURL_RANGE_ERROR) {
+        Ok(())
     } else {
-        let ok = std::process::Command::new("tar.exe")
-            .arg("-xjf")
-            .arg(&part)
-            .arg("-C")
-            .arg(&root)
-            .creation_flags(NO_WINDOW)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let _ = std::fs::remove_file(&part);
-        if !ok {
-            return Err("couldn't unpack the model".into());
+        Err(format!("the connection dropped (curl exit {})", status.code().map_or("?".into(), |c| c.to_string())))
+    }
+}
+
+/// Unpacks a .tar.bz2 in-process (a GNU tar first on PATH misreads "C:\..." paths).
+fn unpack(archive: &std::path::Path, into: &std::path::Path) -> Result<(), String> {
+    let file = std::fs::File::open(archive).map_err(|e| format!("couldn't open the download: {e}"))?;
+    let reader = bzip2_rs::DecoderReader::new(std::io::BufReader::new(file));
+    tar::Archive::new(reader).unpack(into).map_err(|e| format!("the download was damaged: {e}"))
+}
+
+/// Downloads and unpacks one item, retrying with a growing pause and resuming partial
+/// downloads. `progress` gets 0.0..=1.0.
+pub fn download(id: &str, progress: &dyn Fn(f64)) -> Result<(), String> {
+    let it = item(id).ok_or("unknown model")?;
+    let root = root();
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let part = root.join("download.part");
+    let _ = std::fs::remove_file(&part);
+    CANCELLED.store(false, Ordering::SeqCst);
+    let url = url_of(it);
+    let total = remote_size(&url).max(it.mb as u64 * 1_000_000 / 2) as f64;
+    let mut last = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            // Sleep in short steps so Cancel is felt at once.
+            for _ in 0..(BACKOFF_BASE_SECS << (attempt - 1)) * 4 {
+                if CANCELLED.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        if CANCELLED.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&part);
+            return Err("cancelled".into());
+        }
+        if let Err(e) = fetch_once(&url, &part, total, progress) {
+            last = e;
+            continue;
+        }
+        if CANCELLED.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&part);
+            return Err("cancelled".into());
+        }
+        let placed = if it.single_file {
+            let dir = root.join(it.dir);
+            let name = it.url.rsplit('/').next().unwrap_or("model.onnx");
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::copy(&part, dir.join(name)).map(|_| ()))
+                .map_err(|e| e.to_string())
+        } else {
+            unpack(&part, &root)
+        };
+        match placed {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&part);
+                progress(1.0);
+                return Ok(());
+            }
+            Err(e) => {
+                // A bad file can't be resumed: start it again from zero.
+                let _ = std::fs::remove_file(&part);
+                last = e;
+            }
         }
     }
-    progress(1.0);
-    Ok(())
+    let _ = std::fs::remove_file(&part);
+    Err(format!("couldn't download this model after {ATTEMPTS} tries ({last}). Check your connection and press Download again."))
 }

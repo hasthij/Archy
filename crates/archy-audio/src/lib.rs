@@ -19,10 +19,10 @@ use std::sync::mpsc::{sync_channel, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-pub use aac::AacInfo;
+pub use aac::{silence, AacInfo};
 pub use denoise::{Filter, MicFilter, GATE_OFF};
 pub use pcm::{listen_microphone, monitor_microphone};
-pub use process::{app_icon_png, cache_icon, cached_icon, find_chat_app, find_process_matching, find_root_process, is_chat_app, playing_apps, save_icon};
+pub use process::{app_icon_png, cache_icon, cached_icon, find_chat_app, find_process_matching, game_audio_root, find_root_process, is_chat_app, playing_apps, save_icon};
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::E_FAIL;
 
@@ -135,12 +135,14 @@ pub struct AudioPacket<'a> {
 /// A dead track retries every ~250 ms, so one that fell with a device reset is back the moment Windows has the device again.
 const RETRY_STEPS: u32 = 5;
 const RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+/// An app's track is rebound this many times without delivering a packet before it gives up (~5 s).
+const APP_RETRIES: u32 = 20;
 
 /// Waits a moment before a dead device track is restarted on whatever Windows now offers.
 /// True when the track should give up instead: it was asked to stop, or it follows one app
-/// (an app that closed won't come back under the same process id).
-fn retry_gone_device(source: &Source, stop: &AtomicBool) -> bool {
-    if matches!(source, Source::Process { .. }) {
+/// that keeps failing (an app that closed won't come back under the same process id).
+fn retry_gone_device(source: &Source, stop: &AtomicBool, failures_in_a_row: u32) -> bool {
+    if matches!(source, Source::Process { .. }) && failures_in_a_row >= APP_RETRIES {
         return true;
     }
     for _ in 0..RETRY_STEPS {
@@ -210,6 +212,7 @@ impl AudioCapture {
         let thread = std::thread::Builder::new()
             .name("archy-audio".into())
             .spawn(move || {
+                let mut failures = 0u32;
                 loop {
                     let result = match source.clone() {
                         Source::Mix { output, mic } => mix::run(
@@ -234,6 +237,10 @@ impl AudioCapture {
                     };
                     let Err(e) = result else { break };
                     let switched = e.code() == capture::DEFAULT_CHANGED;
+                    let e_code = e.code();
+                    if e_code == capture::STALLED {
+                        eprintln!("audio: {source:?} track stalled, restarting");
+                    }
                     // Disconnected = `start` already returned, so this track was running and died
                     // (the default mic or speakers changed, a headset was unplugged...).
                     // Otherwise it is a start-up failure, reported to `start`.
@@ -245,8 +252,12 @@ impl AudioCapture {
                     if switched {
                         continue;
                     }
-                    thread_health.died();
-                    if retry_gone_device(&source, &thread_stop) {
+                    // A stall restart is quiet, but does not skip the wait: it must not spin.
+                    failures = if thread_health.is_down() { failures + 1 } else { 1 };
+                    if e_code != capture::STALLED {
+                        thread_health.died();
+                    }
+                    if retry_gone_device(&source, &thread_stop, failures) {
                         break;
                     }
                 }

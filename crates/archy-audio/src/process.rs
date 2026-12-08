@@ -152,6 +152,32 @@ pub fn playing_apps(idle: bool) -> Vec<(u32, String)> {
     out
 }
 
+/// Walks up from `pid` through parents that run the same exe: the root of that tree.
+/// `procs` is (pid, parent pid, exe). Unknown pid: returned unchanged.
+fn same_exe_root(procs: &[(u32, u32, String)], pid: u32) -> u32 {
+    let Some(me) = procs.iter().find(|p| p.0 == pid) else { return pid };
+    let (mut root, mut parent) = (pid, me.1);
+    // Bounded: a recycled parent pid could in theory loop.
+    for _ in 0..16 {
+        match procs.iter().find(|p| p.0 == parent) {
+            Some(pp) if pp.2.eq_ignore_ascii_case(&me.2) && pp.0 != root => {
+                root = pp.0;
+                parent = pp.1;
+            }
+            _ => break,
+        }
+    }
+    root
+}
+
+/// The process whose tree to record for a game window's `pid`: games often play sound from
+/// a child of the window's process (or the window is a child of the real game process), so
+/// capturing the window pid alone misses it. Process loopback includes a whole tree, so the
+/// root of the same-named chain covers every helper.
+pub fn game_audio_root(pid: u32) -> u32 {
+    same_exe_root(&snapshot(), pid)
+}
+
 /// A running process whose exe name (letters and digits, lower case) contains ; the root of its tree.
 pub fn find_process_matching(key: &str) -> Option<u32> {
     let procs = snapshot();
@@ -318,5 +344,44 @@ mod tests {
         if let Some((pid, exe)) = find_chat_app() {
             assert!(pid != 0 && is_chat_app(&exe));
         }
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::same_exe_root;
+
+    fn procs() -> Vec<(u32, u32, String)> {
+        vec![
+            (1, 0, "launcher.exe".into()),
+            (10, 1, "game.exe".into()),
+            (11, 10, "game.exe".into()),
+            (12, 11, "GAME.EXE".into()),
+            (20, 1, "other.exe".into()),
+        ]
+    }
+
+    #[test]
+    fn climbs_to_top_of_same_named_chain() {
+        assert_eq!(same_exe_root(&procs(), 12), 10);
+        assert_eq!(same_exe_root(&procs(), 11), 10);
+    }
+
+    #[test]
+    fn stops_at_a_different_parent() {
+        assert_eq!(same_exe_root(&procs(), 10), 10);
+        assert_eq!(same_exe_root(&procs(), 20), 20);
+    }
+
+    #[test]
+    fn unknown_pid_is_unchanged() {
+        assert_eq!(same_exe_root(&procs(), 999), 999);
+    }
+
+    #[test]
+    fn parent_cycle_terminates() {
+        let looped = vec![(5, 6, "a.exe".to_string()), (6, 5, "a.exe".to_string())];
+        let r = same_exe_root(&looped, 5);
+        assert!(r == 5 || r == 6);
     }
 }
