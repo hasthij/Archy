@@ -8,10 +8,13 @@
 
 mod animfx;
 mod assets;
+mod bgkey;
+mod bgml;
 mod captions;
 mod editor;
 mod projects;
 mod timeline;
+mod tracker;
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -1200,6 +1203,32 @@ fn reveal_project(path: String) -> Result<(), String> {
     explorer(&format!("/select,\"{}\"", p.display()))
 }
 
+/// Opens the folder that holds the .archyproj files in Explorer.
+#[tauri::command]
+fn open_projects_folder() -> Result<(), String> {
+    let folder = projects::dir(&save_folder());
+    std::fs::create_dir_all(&folder).map_err(|e| format!("couldn't create the projects folder: {e}"))?;
+    explorer(&format!("\"{}\"", folder.display()))
+}
+
+/// Renames a project (its name and its file).
+#[tauri::command]
+async fn rename_project(path: String, name: String) -> Result<projects::ProjectEntry, String> {
+    let p = project_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || projects::rename(&save_folder(), &p, &name))
+        .await
+        .map_err(|_| "couldn't rename the project".to_string())?
+}
+
+/// Duplicates a project ("<name> copy").
+#[tauri::command]
+async fn copy_project(path: String) -> Result<projects::ProjectEntry, String> {
+    let p = project_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || projects::copy(&save_folder(), &p))
+        .await
+        .map_err(|_| "couldn't copy the project".to_string())?
+}
+
 /// Moves a project to the Recycle Bin (recoverable).
 #[tauri::command]
 async fn recycle_project(path: String) -> Result<(), String> {
@@ -1223,6 +1252,24 @@ async fn finish_media(path: String, start: f64, end: f64) -> Result<editor::Medi
     tauri::async_runtime::spawn_blocking(move || editor::finish_media(&path, start, end))
         .await
         .map_err(|_| "couldn't add it".to_string())?
+}
+
+/// Makes the background of a video or GIF from the media bay see-through; the result is a new bay video.
+#[tauri::command]
+async fn remove_video_bg(app: AppHandle, path: String, color: Option<[u8; 3]>, tol: f64, soft: f64, shrink: u32, smooth: u32, holes: bool, smart: Option<bool>, fix: Option<String>, fix_w: Option<usize>, fix_h: Option<usize>) -> Result<editor::MediaInfo, String> {
+    let fix = match (fix, fix_w, fix_h) {
+        (Some(b64), Some(w), Some(h)) if w > 0 && h > 0 => {
+            let data = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).map_err(|_| "the touch-ups were damaged".to_string())?;
+            if data.len() != w * h * 2 {
+                return Err("the touch-ups were damaged".into());
+            }
+            Some(bgkey::Fix { w, h, data })
+        }
+        _ => None,
+    };
+    tauri::async_runtime::spawn_blocking(move || editor::remove_video_bg(&path, color, tol, soft, shrink, smooth, holes, smart.unwrap_or(false), fix.as_ref(), &|p| { let _ = app.emit("bg-progress", p); }))
+        .await
+        .map_err(|_| "couldn't clear the background".to_string())?
 }
 
 /// Undoes the page's encodeURIComponent (file names can have any characters).
@@ -1266,6 +1313,38 @@ async fn clip_thumb(app: AppHandle, path: String) -> Result<String, String> {
 #[tauri::command]
 fn cancel_export() {
     editor::CANCEL.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Follows the box drawn at media time `anchor` through `[from, to]` of the
+/// clip and returns the path (see tracker.rs). `cancel_track` stops it.
+#[tauri::command]
+async fn track_object(
+    path: String,
+    from: f64,
+    to: f64,
+    anchor: f64,
+    rect: tracker::BoxFrac,
+    progress: tauri::ipc::Channel<serde_json::Value>,
+) -> Result<tracker::Tracked, String> {
+    let src = edit_path(&path)?;
+    let unit = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+    if !(unit(rect.x) && unit(rect.y) && unit(rect.w) && unit(rect.h)) {
+        return Err("the box is outside the picture".into());
+    }
+    tracker::CANCEL.store(false, std::sync::atomic::Ordering::Release);
+    let _ = progress.send(serde_json::json!({ "stage": "reading" }));
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = editor::info(&src)?;
+        tracker::track(&src, info.width, info.height, from, to, anchor, rect, &tracker::cancelled)
+    })
+    .await
+    .map_err(|_| "the tracker stopped".to_string())?
+}
+
+/// Stops the running tracker.
+#[tauri::command]
+fn cancel_track() {
+    tracker::CANCEL.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Programs with a visible window right now, for "add from running apps".
@@ -1564,6 +1643,7 @@ fn captions_status() -> serde_json::Value {
         "engine": captions::engine_present(),
         "tiny": captions::installed("tiny"), "base": captions::installed("base"), "small": captions::installed("small"), "parakeet": captions::installed("parakeet"), "parakeet110": captions::installed("parakeet110"),
         "speakers": captions::installed("speaker_seg") && captions::installed("speaker_emb"),
+        "bgcut": captions::installed("bgcut"),
         "mb": { "tiny": 100, "base": 200, "small": 600, "speakers": 45 },
     })
 }
@@ -1587,6 +1667,63 @@ async fn captions_download(id: String, progress: tauri::ipc::Channel<serde_json:
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The subject of a picture by the cut-out net. Body: width (u32 LE), height (u32 LE), then w*h*4 RGBA bytes.
+/// Answers w*h bytes, 0 = background, 255 = subject.
+#[tauri::command]
+async fn bg_matte(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("no picture was sent".into()) };
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (head, rgba) = bytes.split_at_checked(8).ok_or("the picture is too short")?;
+        let w = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let h = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if w == 0 || h == 0 || rgba.len() != w * h * 4 {
+            return Err("the picture doesn't match its size".to_string());
+        }
+        if !bgml::installed() {
+            return Err("the cut-out model isn't downloaded yet".to_string());
+        }
+        let matte = bgml::Matter::load(&bgml::model_path())?.matte(rgba, w, h)?;
+        Ok(tauri::ipc::Response::new(matte))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Models Archy needs for what the user has switched on, fetched in the background after an update or first start:
+/// the picture cut-out net (a few MB) and, when the voice detector is set to use it, the Parakeet model. Each step is
+/// announced with a "model-download" event so the app can say what is happening. Only with automatic updates on.
+fn ensure_models(app: AppHandle) {
+    let settings = Settings::load().0;
+    if !settings.auto_update {
+        return;
+    }
+    let mut wanted: Vec<(&str, &str)> = vec![("bgcut", "the background cut-out model")];
+    if settings.voice_engine != "spotter" {
+        wanted.push(("parakeet110", "the Parakeet voice model"));
+    }
+    for (id, label) in wanted {
+        if captions::installed(id) {
+            continue;
+        }
+        let say = |step: &str, frac: f64, error: Option<String>| {
+            let _ = app.emit("model-download", serde_json::json!({ "id": id, "label": label, "step": step, "frac": frac, "error": error }));
+        };
+        say("start", 0.0, None);
+        let last = std::cell::Cell::new(-1.0);
+        let result = captions::download(id, &|p| {
+            if p - last.get() >= 0.05 {
+                last.set(p);
+                say("progress", p, None);
+            }
+        });
+        match result {
+            Ok(()) => say("done", 1.0, None),
+            Err(e) => say("error", 0.0, Some(e)),
+        }
+    }
 }
 
 /// Stops a model download or a running caption job.
@@ -1694,6 +1831,14 @@ fn main() {
                     let _ = handle.emit("clips-recovered", back.len());
                 }
             });
+            // New or missing models come down quietly (and announce themselves), never while a game is being recorded.
+            let models = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                if !recorder_may_be_recording() {
+                    ensure_models(models);
+                }
+            });
             // Opening Archy from the Start menu also makes sure the recorder is running.
             if !get_status().running {
                 let _ = start_recorder();
@@ -1742,16 +1887,22 @@ fn main() {
             compress_clip,
             choose_export_path,
             cancel_export,
+            track_object,
+            cancel_track,
             app_version,
             clip_thumb,
             stage_media,
             trim_preview,
             finish_media,
+            remove_video_bg,
             save_project,
             list_projects,
             open_project,
             import_project,
             reveal_project,
+            rename_project,
+            copy_project,
+            open_projects_folder,
             recycle_project,
             audio_devices,
             playing_apps,
@@ -1763,6 +1914,7 @@ fn main() {
             test_voice,
             captions_status,
             captions_download,
+            bg_matte,
             captions_cancel,
             captions_generate,
             save_srt,

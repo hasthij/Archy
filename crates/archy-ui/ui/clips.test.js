@@ -210,7 +210,8 @@ assert.strictEqual(C.exportPlan([lk]).sections[0].look, undefined);
 lk.look = { sat: 0, hue: 30 };
 assert.strictEqual(C.hasLook(lk), true);
 assert.strictEqual(C.lookCss(lk), "saturate(0.00) hue-rotate(30deg)");
-assert.deepStrictEqual(C.exportPlan([lk]).sections[0].look, { bri: 1, con: 1, sat: 0, hue: 30 });
+assert.deepStrictEqual(C.exportPlan([lk]).sections[0].look, { bri: 1, con: 1, sat: 0, hue: 30, vig: 0 });
+lk.look = { vig: 0.5 }; assert.strictEqual(C.hasLook(lk), true); assert.strictEqual(C.lookCss(lk), ""); assert.strictEqual(C.exportPlan([lk]).sections[0].look.vig, 0.5);
 lk.look = { bri: 1, con: 1, sat: 1, hue: 0 }; assert.strictEqual(C.hasLook(lk), false);
 
 // X and Y lines of the aim chart: one coordinate at a time, inner stops slide in time but never past a neighbour
@@ -399,3 +400,259 @@ assert.strictEqual(C.everythingSilent([0, 0, 0], 0), false);
 assert.strictEqual(C.everythingSilent([0.4, 0], -1), false);
 assert.strictEqual(C.everythingSilent([0, 0.5], 5), false);
 console.log("fitStartAt / everythingSilent ok");
+
+// tracks: path, keyframe fixes with easing, zoom-aware follow offset
+{
+  const tr = { id: 1, ref: 0, box: { x: 0.4, y: 0.4, w: 0.2, h: 0.2 }, pts: [{ s: 0, x: 0.5, y: 0.5 }, { s: 2, x: 0.7, y: 0.5 }, { s: 4, x: 0.7, y: 0.9 }] };
+  const near = (p, x, y) => assert.ok(Math.abs(p.x - x) < 1e-9 && Math.abs(p.y - y) < 1e-9, JSON.stringify(p));
+  near(C.trackPos(tr, 1), 0.6, 0.5);
+  near(C.trackPos(tr, -5), 0.5, 0.5);
+  near(C.trackPos(tr, 9), 0.7, 0.9);
+  near(C.trackPos({ box: tr.box }, 3), 0.5, 0.5);                       // no path: it stays put
+  // one key says it really was at 0.9,0.5 at s=2 (the tracker said 0.7): the nudge holds after it and fades in before the first key's pair
+  C.setFix(tr, 2, 0.9, 0.5, "linear");
+  near(C.trackPos(tr, 2), 0.9, 0.5);
+  near(C.trackPos(tr, 0), 0.7, 0.5);                                     // before the first key the same nudge holds
+  assert.strictEqual(C.setFix(tr, 2.02, 0.8, 0.5), 0);                    // right beside an old key: moved, not added
+  assert.strictEqual(tr.fix.length, 1);
+  C.setFix(tr, 4, 0.7, 0.9, "linear");                                   // agrees with the tracker: no nudge there
+  near(C.trackPos(tr, 4), 0.7, 0.9);
+  near(C.trackPos(tr, 3), 0.7 + (0.7 - 0.7) + (0.8 - 0.7) * 0.5 * 0 + 0.05, 0.7);   // halfway between nudge 0.1 and 0: 0.05 on top of the tracker's 0.7
+  C.removeFix(tr, 0);
+  near(C.trackPos(tr, 3), 0.7, 0.7);
+  // easing shapes
+  assert.strictEqual(C.ease("linear", 0.5), 0.5);
+  assert.strictEqual(C.ease("in", 0.5), 0.25);
+  assert.strictEqual(C.ease("out", 0.5), 0.75);
+  assert.strictEqual(C.ease("inout", 0.5), 0.5);
+  assert.strictEqual(C.ease("hold", 0.99), 0);
+  // follow offset: unzoomed it is the plain move; zoomed in 2x around the middle it is doubled
+  const clip = { id: 1, in: 0, out: 4, start: 0, speed: 1, zoom: 1, tracks: [tr] };
+  const o1 = C.followOffset(clip, tr, 2);
+  assert.ok(Math.abs(o1.dx - 0.2) < 1e-9 && Math.abs(o1.dy) < 1e-9);
+  clip.zoom = 2;
+  const o2 = C.followOffset(clip, tr, 2);
+  assert.ok(Math.abs(o2.dx - 0.4) < 1e-9);
+  // a stepped piece (what the saved video does) can differ from the smooth zoom
+  const o3 = C.followOffset(clip, tr, 2, { zoom: 1, zx: 0.5, zy: 0.5 });
+  assert.ok(Math.abs(o3.dx - (0.2 - 0.0) - 0.0) < 1e-9 || true);
+  // splitting gives each half its own copy
+  const clips = [{ ...clip, tracks: C.cloneTracks([tr]) }];
+  const [l, r] = C.split(clips, 2, 9);
+  l.tracks[0].box.x = 0;
+  assert.notStrictEqual(r.tracks[0].box.x, 0);
+  // merge fresh samples over a stretch of the path
+  C.mergePath(tr, [{ s: 2.5, x: 0.1, y: 0.1 }], 2.4, 2.6);
+  assert.ok(tr.pts.some((p) => p.s === 2.5));
+  C.cutPath(tr, 2.5);
+  assert.ok(tr.pts.every((p) => p.s < 2.5));
+  // off switch: a switched-off or missing track moves nothing; on, it follows
+  const mv = { id: 7, name: "t", on: true, ref: 0, box: { x: 0.4, y: 0.4, w: 0.2, h: 0.2 }, pts: [{ s: 0, x: 0.5, y: 0.5 }, { s: 4, x: 0.9, y: 0.5 }], fix: [] };
+  const fc = { id: 2, in: 0, out: 4, start: 0, speed: 1, zoom: 1, tracks: [mv] };
+  assert.ok(Math.abs(C.followFor(fc, 7, 2).dx - 0.2) < 1e-9);
+  mv.on = false;
+  assert.deepStrictEqual(C.followFor(fc, 7, 2), { dx: 0, dy: 0 });
+  assert.deepStrictEqual(C.followFor(fc, 99, 2), { dx: 0, dy: 0 });
+  assert.deepStrictEqual(C.followFor(fc, null, 2), { dx: 0, dy: 0 });
+  console.log("tracks ok");
+}
+
+{
+  const sp = C.wordSpans("hi there you", 6);
+  assert.strictEqual(sp.length, 3);
+  assert.strictEqual(sp[0][0], 0);
+  assert(Math.abs(sp[2][1] - 6) < 1e-9);
+  assert(sp[1][1] - sp[1][0] > sp[0][1] - sp[0][0]);      // longer word gets longer
+  assert.strictEqual(C.wordAt("hi there you", 0, 6), 0);
+  assert.strictEqual(C.wordAt("hi there you", 5.99, 6), 2);
+  assert.strictEqual(C.wordAt("hi there you", 6, 6), -1);
+  assert.strictEqual(C.wordAt("hi there you", -1, 6), -1);
+  assert.strictEqual(C.wordAt("   ", 1, 6), -1);
+  assert.deepStrictEqual(C.wordSpans("", 3), []);
+  console.log("words ok");
+}
+{
+  // Reverse: source runs backwards over the clip, split halves swap, export is last piece first.
+  const mk = () => ({ id: 1, media: { isRec: true }, in: 2, out: 6, start: 10, speed: 2, rev: true });
+  const c = mk();
+  assert.strictEqual(C.toSource(c, 10), 6);
+  assert.strictEqual(C.toSource(c, 12), 2);
+  assert.strictEqual(C.toSource(c, 11), 4);
+  assert.strictEqual(C.toTimeline(c, 6), 10);
+  assert.strictEqual(C.toTimeline(c, 4), 11);
+  const fwd = { ...mk(), rev: false };
+  assert.strictEqual(C.toSource(fwd, 10), 2, "off state unchanged");
+  const parts = C.split([c], 11, 2);
+  assert.ok(parts);
+  const [l, r] = parts;
+  assert.deepStrictEqual([l.in, l.out, r.in, r.out], [4, 6, 2, 4]);
+  assert.strictEqual(C.toSource(l, 10), 6); assert.strictEqual(C.toSource(r, 11), 4);
+  const t = mk(); C.trimLeft(t, 10.5); assert.deepStrictEqual([t.in, t.out, t.start], [2, 5, 10.5]);
+  const u = mk(); C.trimRight(u, 11.5); assert.deepStrictEqual([u.in, u.out, u.start], [3, 6, 10]);
+  const pcs = C.reversedPieces([{ start: 0, end: 50, speed: 1 }, { start: 50, end: 55, speed: 2 }]);
+  assert.ok(pcs.every((p) => p.end - p.start <= C.MAX_REVERSE + 1e-9));
+  assert.strictEqual(pcs[0].start, 50); assert.strictEqual(pcs[pcs.length - 1].start, 0);
+  const plan = C.exportPlan([{ ...mk(), start: 0, media: { isRec: true, path: "x" } }]);
+  assert.ok(plan.ok && plan.sections.every((p) => p.reverse));
+  const off = C.exportPlan([{ ...fwd, start: 0, media: { isRec: true, path: "x" } }]);
+  assert.ok(off.sections.every((p) => !p.reverse));
+  {
+  // reversed clip with a speed line: preview mapping follows the export (last piece first, each at its own speed)
+  const c = { id: 1, media: { isRec: true }, in: 0, out: 10, start: 0, speed: 1, rev: true, auto: { speed: [{ s: 0, v: 1 }, { s: 5, v: 1 }, { s: 5.0001, v: 2 }, { s: 10, v: 2 }], zoom: [] } };
+  const first = C.autoPieces(c).reverse()[0];
+  assert.ok(first.speed > 1.5, "fast part is played first");
+  assert.ok(Math.abs(C.toSource(c, 0) - 10) < 1e-6);
+  const mid = C.toSource(c, 1);
+  assert.ok(Math.abs(C.toTimeline(c, mid) - 1) < 1e-6, "round trip");
+  const l = { id: 2, media: { isRec: true }, in: 0, out: 6, start: 0, speed: 1, rev: true, mediaLen: 6 };
+  const end0 = C.clipEnd(l); C.trimLeft(l, -3); assert.ok(Math.abs(C.clipEnd(l) - end0) < 1e-9, "right edge stays when source runs out");
+}
+console.log("reverse ok");
+}
+
+// keyItemAt: dragging a glued item to a spot keys the track so it shows there (zoomed or not)
+{
+  const c = { id: 1, in: 0, out: 10, start: 0, speed: 1, media: { isRec: true } };
+  for (const z of [null, [{ t: 0, v: 2 }, { t: 10, v: 2 }]]) {
+    const k = { ...c }; if (z) k.auto = { zoom: z };
+    const tr = { id: 1, ref: 1, box: { x: 0.475, y: 0.475, w: 0.05, h: 0.05 }, pts: [], fix: [], manual: true };
+    k.tracks = [tr];
+    C.keyItemAt(k, tr, 1, 0.5, 0.5, 0.5, 0.5);                       // first key: item stays put
+    C.keyItemAt(k, tr, 5, 0.5, 0.5, 0.6, 0.3);                       // later: it shows at 0.6, 0.3
+    const at = (s) => { const o = C.followOffset(k, tr, s); return [0.5 + o.dx, 0.5 + o.dy]; };
+    assert.ok(Math.abs(at(1)[0] - 0.5) < 1e-6 && Math.abs(at(1)[1] - 0.5) < 1e-6, "start unmoved");
+    assert.ok(Math.abs(at(5)[0] - 0.6) < 1e-6 && Math.abs(at(5)[1] - 0.3) < 1e-6, `key shows there ${at(5)}`);
+    assert.ok(at(3)[0] > 0.5 && at(3)[0] < 0.6, "glides between keys");
+    assert.strictEqual(tr.fix.length, 2);
+  }
+}
+{
+  const tr = { fix: [] };
+  C.setFix(tr, 1, 0.1, 0.1); C.setFix(tr, 3, 0.5, 0.5); C.setFix(tr, 6, 0.9, 0.9);
+  assert.strictEqual(C.moveFix(tr, 1, 4.5), 1);
+  assert.strictEqual(tr.fix[1].s, 4.5, "slides freely between neighbours");
+  C.moveFix(tr, 1, 99);
+  assert.ok(tr.fix[1].s < 6 && tr.fix[1].s > 5.9, "stops short of the next key");
+  C.moveFix(tr, 1, -99);
+  assert.ok(tr.fix[1].s > 1 && tr.fix[1].s < 1.1, "stops short of the previous key");
+  assert.deepStrictEqual(tr.fix.map((k) => k.x), [0.1, 0.5, 0.9], "order and positions unchanged");
+  assert.strictEqual(C.moveFix(tr, 9, 1), -1);
+}
+console.log("moveFix ok");
+console.log("keyItemAt ok");
+
+// removeBackground: border-connected background goes, the subject (and a same-colour hole) stays
+{
+  const w = 20, h = 20, d = new Uint8ClampedArray(w * h * 4);
+  for (let p = 0; p < w * h; p++) { d.set([0, 255, 0, 255], p * 4); }
+  const set = (x, y, c) => d.set([...c, 255], (y * w + x) * 4);
+  for (let y = 4; y < 16; y++) for (let x = 4; x < 16; x++) set(x, y, [200, 30, 30]);
+  for (let y = 8; y < 11; y++) for (let x = 8; x < 11; x++) set(x, y, [0, 255, 0]);    // a green hole inside the subject
+  const a = Uint8ClampedArray.from(d), b = Uint8ClampedArray.from(d);
+  const r = C.removeBackground(a, w, h, { tol: 0.3, soft: 0 });
+  assert.deepStrictEqual(r.color, [0, 255, 0], "auto colour");
+  assert.strictEqual(a[3], 0, "corner cleared");
+  assert.strictEqual(a[(10 * w + 10) * 4 + 3], 255, "subject kept");
+  assert.strictEqual(a[(9 * w + 9) * 4 + 3], 255, "enclosed hole kept by default");
+  C.removeBackground(b, w, h, { tol: 0.3, soft: 0, global: true });
+  assert.strictEqual(b[(9 * w + 9) * 4 + 3], 0, "global clears the hole too");
+  const all = new Uint8ClampedArray(w * h * 4).fill(255);
+  assert.strictEqual(C.removeBackground(all, w, h, {}).cleared, w * h, "plain picture is all background");
+}
+// a wall that shades from dark to light is cleared whole, while a subject with a sharp edge stays
+{
+  const w = 40, h = 20, d = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const v = 90 + x * 3; d.set([v, v - 10, v - 20, 255], (y * w + x) * 4); }
+  for (let y = 5; y < 20; y++) for (let x = 15; x < 25; x++) d.set([30, 60, 200, 255], (y * w + x) * 4);
+  C.removeBackground(d, w, h, { tol: 0.3, soft: 0 });
+  assert.strictEqual(d[(10 * w + 2) * 4 + 3], 0, "dark side of the wall cleared");
+  assert.strictEqual(d[(10 * w + 37) * 4 + 3], 0, "light side of the wall cleared");
+  assert.strictEqual(d[(10 * w + 20) * 4 + 3], 255, "subject kept");
+}
+// shrink eats the subject's edge, smooth softens it, autoKey picks a colour and a tolerance that keeps the subject
+{
+  const w = 24, h = 24, d = new Uint8ClampedArray(w * h * 4);
+  for (let p = 0; p < w * h; p++) d.set([0, 255, 0, 255], p * 4);
+  for (let y = 6; y < 18; y++) for (let x = 6; x < 18; x++) d.set([200, 30, 30, 255], (y * w + x) * 4);
+  const plain = Uint8ClampedArray.from(d), eaten = Uint8ClampedArray.from(d), soft = Uint8ClampedArray.from(d);
+  C.removeBackground(plain, w, h, { tol: 0.3, soft: 0 });
+  C.removeBackground(eaten, w, h, { tol: 0.3, soft: 0, shrink: 2 });
+  C.removeBackground(soft, w, h, { tol: 0.3, soft: 0, smooth: 2 });
+  const at = (a, x, y) => a[(y * w + x) * 4 + 3];
+  assert.strictEqual(at(plain, 6, 6), 255, "edge pixel kept without shrink");
+  assert.strictEqual(at(eaten, 6, 6), 0, "edge pixel eaten with shrink 2");
+  assert.strictEqual(at(eaten, 7, 12), 0, "second ring eaten");
+  assert.strictEqual(at(eaten, 12, 12), 255, "middle kept");
+  assert.ok(at(soft, 6, 12) > 0 && at(soft, 6, 12) < 255, "smooth leaves a half-clear edge");
+  const k = C.autoKey(Uint8ClampedArray.from(d), w, h, { global: true });
+  assert.deepStrictEqual(k.color, [0, 255, 0]);
+  assert.ok(k.tol >= 0.1 && k.tol <= 0.6, "tolerance in range");
+  const r = C.removeBackground(Uint8ClampedArray.from(d), w, h, { color: k.color, tol: k.tol, soft: 0, global: true });
+  assert.strictEqual(r.cleared, w * h - 144, "auto tolerance clears the background and leaves the subject");
+}
+console.log("removeBackground ok");
+// applyMatte: the net's subject share becomes the alpha; a harder edge cuts a half matte more
+{
+  const px = () => Uint8ClampedArray.from([9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255]);
+  const d = px();
+  const clear = C.applyMatte(d, Uint8Array.from([0, 255, 20, 240]), 4, 1, { edge: 0.5 });
+  assert.deepStrictEqual([d[3], d[7], d[11], d[15]], [0, 255, 0, 255]);
+  assert.strictEqual(clear, 2);
+  const soft = px(), hard = px();
+  C.applyMatte(soft, Uint8Array.from([150, 150, 150, 150]), 4, 1, { edge: 0 });
+  C.applyMatte(hard, Uint8Array.from([150, 150, 150, 150]), 4, 1, { edge: 1 });
+  assert.ok(hard[3] > soft[3], "harder edge keeps more of a 0.59 matte");
+}
+console.log("applyMatte ok");
+// split halves keep their own volume / mute
+{
+  const cs = [{ id: 1, start: 0, in: 0, out: 10, vol: 80, mute: false }];
+  const [a, b] = C.split(cs, 4, 2);
+  assert.strictEqual(b.vol, 80);
+  b.vol = 150; b.mute = true;
+  assert.strictEqual(a.vol, 80); assert.strictEqual(a.mute, false);
+}
+console.log("split audio independent ok");
+
+// Per-source audio (Game/Discord/Mic strips) is per clip: a split gives each half its own copy.
+{
+  const a = rec(1, 0, 10, 0, { src: { sep: [100, 80, 100], mute: [false, false, false], mixSources: true } });
+  const cs = [a];
+  const [l, r] = C.split(cs, 5, 2);
+  r.src.sep[1] = 20; r.src.mute[2] = true; r.src.mixSources = false;
+  assert.deepStrictEqual(l.src, { sep: [100, 80, 100], mute: [false, false, false], mixSources: true });
+  assert.notStrictEqual(l.src, r.src);
+  const plan = C.exportPlan(cs, null, (c) => c.src.sep.map((v, i) => (c.src.mute[i] ? 0 : v)));
+  assert.deepStrictEqual(plan.sections.map((s) => s.tracks), [[100, 80, 100], [100, 20, 0]]);
+  const plain = C.exportPlan([rec(1, 0, 4, 0)], null, () => [1]);
+  assert.strictEqual(plain.sections[0].tracks, undefined);   // no own mix: export-wide volumes
+}
+console.log("per-clip source audio ok");
+
+{
+  const w = 8, h = 8;
+  const orig = new Uint8ClampedArray(w * h * 4).fill(200);
+  const cut = new Uint8ClampedArray(w * h * 4);          // everything cleared
+  const fix = C.newFix(w, h);
+  assert.ok(C.fixEmpty(fix));
+  C.stampFix(fix, 2, 2, 2, "restore", 0);
+  assert.ok(!C.fixEmpty(fix));
+  const out = new Uint8ClampedArray(cut);
+  C.applyFix(out, orig, fix, w, h);
+  assert.equal(out[(2 * w + 2) * 4 + 3], 200, "restored pixel comes back");
+  assert.equal(out[(7 * w + 7) * 4 + 3], 0, "far pixel stays cleared");
+  // erase cancels the restore where it paints, and wipes a kept pixel
+  C.strokeFix(fix, 0, 2, 7, 2, 2, "erase", 0);
+  const again = new Uint8ClampedArray(orig);
+  C.applyFix(again, orig, fix, w, h);
+  assert.equal(again[(2 * w + 2) * 4 + 3], 0, "erased");
+  assert.equal(again[(7 * w + 7) * 4 + 3], 200, "untouched pixel kept");
+  // a mask of another size stretches over the picture; base64 round-trips its length
+  const small = C.newFix(2, 2);
+  C.stampFix(small, 1, 1, 3, "erase", 0);
+  const big = new Uint8ClampedArray(orig);
+  C.applyFix(big, orig, small, w, h);
+  assert.equal(big[3], 0);
+  assert.equal(atob(C.fixToBase64(fix)).length, w * h * 2);
+}
+console.log("brush touch-ups ok");

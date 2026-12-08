@@ -793,7 +793,7 @@ html:root[data-theme="dark"][data-oled="1"] {
 .ed-tile-box i.chip { inset: auto; left: 50%; top: 50%; width: 30px; height: 22px; margin: -11px 0 0 -15px; background: var(--accent); color: var(--on-accent, #0A0C11); font-size: 12px; }
 
 /* ---- animation timing bar ---- */
-.ed-anseg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 4px 0 8px; }
+.ed-anseg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; margin: 4px 0 8px; }
 .ed-anseg button { padding: 6px 2px; font-size: 12px; border: 1px solid var(--line-strong); border-radius: 0; background: var(--surface-2); color: var(--text); cursor: pointer; }
 .ed-anseg button.on { background: var(--accent-soft, #4D8DFF26); border-color: var(--accent); color: var(--accent); }
 .ed-antl-wrap { margin: 4px 0 8px; }
@@ -982,6 +982,7 @@ html:root[data-theme="dark"][data-oled="1"] {
 .ed-right-tabs .ed-tab { border-radius: 0 !important; }
 
 /* ---------- Selected clip: big, bright trim handles that sit above their neighbours so a crowded timeline is still easy to trim ---------- */
+.ed-main-track, .ed-lane-track { z-index: 1; } /* own stacking context: a selected clip can never paint over the sticky lane labels (z 6) */
 .ed-main-track .ed-sec.on { z-index: 6; box-shadow: 0 0 0 2px #fff, 0 0 18px hsl(var(--h,215) 90% 65% / .55); }
 .ed-sec.on .ed-trimh { width: 34px; max-width: none; top: -8px; bottom: -8px; z-index: 7; }
 .ed-sec.on .ed-trimh.l { left: -17px; }
@@ -1016,3 +1017,96 @@ input[type="checkbox"]:active { transform: scale(.92); }
 input[type="checkbox"]:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 input[type="checkbox"]:disabled { opacity: .4; cursor: not-allowed; transform: none; }
 @media (prefers-reduced-motion: reduce) { input[type="checkbox"], input[type="checkbox"]::after { transition: none; } }
+
+/* ---------- Automate: tracking boxes on the preview, and the tab's cards (not in the lab; built from the aim-over and aim-row looks) ---------- */
+.ed-trkover { position: absolute; inset: 0; z-index: 7; touch-action: none; overflow: hidden; }
+.ed-trkover[hidden] { display: none; }
+.ed-trkover.draw { cursor: crosshair; background: rgba(10,12,17,.35); }
+.ed-trkover.run { background: rgba(10,12,17,.45); cursor: progress; }
+.ed-trkover.edit { pointer-events: none; }
+.ed-trkover .msg { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 14px; border-radius: 8px; background: #0A0C11e6; border: 1px solid var(--accent, #4D8DFF); color: #fff; font-size: 13px; text-align: center; pointer-events: none; }
+.ed-trkover .msg small { color: #9AA3B5; font-size: 11px; }
+.ed-trkover .msg button { pointer-events: auto; margin-top: 6px; cursor: pointer; }
+.ed-trkover .msg .row { display: flex; gap: 6px; }
+.ed-trkover .trk-box { position: absolute; border: 2px solid var(--accent, #4D8DFF); background: rgba(77,141,255,.12); pointer-events: none; box-sizing: border-box; }
+.ed-trkover .trk-box.live { border-style: dashed; }
+.ed-trkover .trk-dot { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: var(--accent, #4D8DFF); border: 2px solid #fff; box-shadow: 0 0 0 2px #0A0C11, 0 2px 8px #0008; pointer-events: auto; cursor: grab; }
+.ed-trkover .trk-dot:active { cursor: grabbing; }
+.ed-trkover .trk-dot[hidden], .ed-trkover .trk-box[hidden] { display: none; }
+.ed-auto { display: flex; flex-direction: column; gap: 10px; }
+.ed-auto-head { display: flex; align-items: center; gap: 10px; }
+.ed-auto-head small, .ed-trkedit small { color: #9AA3B5; font-size: 11px; }
+.ed-trkcard { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line-strong, #2A3040); border-radius: 6px; }
+.ed-trkcard.on { border-color: var(--accent, #4D8DFF); }
+.ed-trkcard .ed-aimrow { border: 0; padding: 0; cursor: default; grid-template-columns: 1fr auto auto; }
+.ed-trkcard .ed-aimrow:hover { background: none; }
+.ed-trkcard .ed-aimname { min-width: 0; width: 100%; }
+.ed-trkcard .chips, .ed-trkcard .row, .ed-trkedit .row { display: flex; flex-wrap: wrap; gap: 6px; }
+.ed-trkedit { display: flex; flex-direction: column; gap: 6px; }
+.ed-trkkeys { display: flex; flex-direction: column; gap: 4px; }
+.ed-trkkey { display: grid; grid-template-columns: 56px 1fr auto; gap: 6px; align-items: center; }
+
+/* Cover-ups (blur, mosaic, spotlight): boxes over the picture and under the text, so they follow the zoom. */
+.ed-covers { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.ed-stage.cropped > .ed-covers { inset: auto; left: var(--cl); top: var(--ct); width: var(--cw); height: var(--ch); }
+.ed-cover { position: absolute; box-sizing: border-box; }
+.ed-cover.mosaic { background-image: linear-gradient(rgba(255,255,255,.18) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.18) 1px, transparent 1px); background-size: var(--cell, 24px) var(--cell, 24px); }
+.ed-item.cover { background: color-mix(in srgb, #9AA3B5 30%, var(--p2)); border-color: #9AA3B5; }
+.ed-item.cover.on { background: #9AA3B5; }
+
+/* Dark corners from the Look tab: drawn over the picture, under covers and text. Opacity 0 = nothing drawn. */
+.ed-vig { position: absolute; inset: 0; pointer-events: none; opacity: 0; background: radial-gradient(ellipse at center, transparent 45%, rgba(0,0,0,.85) 120%); }
+.ed-stage.cropped > .ed-vig { inset: auto; left: var(--cl); top: var(--ct); width: var(--cw); height: var(--ch); }
+
+.ed-savedlook { display: inline-flex; gap: 2px; }
+
+.ed-autopanel { display: flex; flex-direction: column; gap: 8px; }
+.ed-autocard { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 10px; border: 1px solid var(--line-strong, #2A3040); border-radius: 6px; }
+.ed-autocard small, .ed-autopanel > small { color: #9AA3B5; font-size: 11px; line-height: 1.4; }
+.ed-autohead.col { flex-direction: column; align-items: stretch; }
+.ed-autohead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ed-autopanel .row { display: flex; flex-wrap: wrap; gap: 6px; }
+.ed-steps { margin: 0; padding-left: 18px; color: #9AA3B5; font-size: 12px; line-height: 1.5; }
+.ed-trkkey.on .ed-aimname { color: var(--accent, #4D8DFF); }
+
+/* Hide things: solid black box preview, key strip, path on the video */
+.ed-cover.box { background: #000; }
+.ed-strip-wrap { display: flex; flex-direction: column; gap: 2px; }
+.ed-strip { position: relative; height: 34px; margin: 0 8px; border: 1px solid var(--line-strong, #2A3040); background: var(--p2, #11151d); cursor: pointer; }
+.ed-strip-head { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: #fff; pointer-events: none; }
+.ed-strip-key { position: absolute; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; padding: 0; transform: rotate(45deg) scale(.8); border: 1.5px solid #fff; background: var(--accent, #4D8DFF); cursor: pointer; }
+.ed-strip-key.on { transform: rotate(45deg) scale(1.05); background: #fff; }
+.ed-strip-key:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.ed-strip-ends { display: flex; justify-content: space-between; color: #9AA3B5; font-size: 10px; }
+.ed-pathover { position: absolute; inset: 0; z-index: 6; pointer-events: none; overflow: hidden; }
+.ed-pathover[hidden] { display: none; }
+.ed-pathover svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ed-path-line { fill: none; stroke: var(--accent, #4D8DFF); stroke-width: 2; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; }
+.ed-path-dot { position: absolute; width: 20px; height: 20px; margin: -10px 0 0 -10px; padding: 0; border-radius: 50%; border: 2px solid #fff; background: var(--accent, #4D8DFF); color: #fff; font: 700 11px/16px var(--ui, sans-serif); text-align: center; box-shadow: 0 0 0 2px #0A0C11, 0 2px 8px #0008; pointer-events: auto; cursor: pointer; }
+.ed-path-dot.on { background: #fff; color: #0A0C11; }
+.ed-path-dot:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* keyframe diamonds on a timeline bar */
+.ed-item.keyed { overflow: visible; }
+.ed-bar-key { position: absolute; top: 50%; width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; transform: rotate(45deg); border: 1.5px solid #fff; background: var(--accent, #4D8DFF); cursor: ew-resize; z-index: 3; }
+.ed-bar-key:hover { background: #fff; }
+.ed-strip-key { cursor: ew-resize; touch-action: none; }
+.ed-strip-key, .ed-bar-key { touch-action: none; }
+
+.ed-trkover .msg .attach { display: flex; flex-direction: column; align-items: center; gap: 4px; margin-top: 6px; max-width: 420px; }
+.ed-trkover .msg .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; max-height: 76px; overflow-y: auto; }
+.ed-trkover .msg .chip { pointer-events: auto; margin: 0; padding: 3px 9px; border-radius: 12px; border: 1px solid #3a4150; background: #151922; color: #cfd6e4; font-size: 11px; cursor: pointer; }
+.ed-trkover .msg .chip:hover { border-color: var(--accent, #4D8DFF); }
+.ed-trkover .msg .chip.on { background: var(--accent, #4D8DFF); border-color: var(--accent, #4D8DFF); color: #fff; }
+.ed-trkover .msg .chip:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.ed-trkover.edit .msg { pointer-events: none; }
+.ed-trkover .msg { top: auto; bottom: 8px; }
+.ed-trkover.edit .msg { flex-direction: row; flex-wrap: wrap; justify-content: center; max-width: 94%; width: max-content; gap: 4px 10px; padding: 5px 10px; font-size: 12px; }
+.ed-trkover.edit .msg > small { display: none; }
+.ed-trkover.edit .msg .attach { flex-direction: row; margin-top: 0; max-width: none; }
+.ed-trkover.edit .msg button.btn { margin-top: 0; }
+.ed-trkover.edit .msg .row { margin: 0; }
+
+/* a wide invisible grab area around each strip / bar diamond */
+.ed-strip-key::after, .ed-bar-key::after { content: ""; position: absolute; inset: -9px; }
+.ed-strip-key:active { cursor: grabbing; }

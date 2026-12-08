@@ -72,7 +72,7 @@ pub(crate) fn io_text(e: &std::io::Error) -> String {
 /// With `replace` set, that bundle is overwritten instead of making a new one.
 ///
 /// Fail-safes: the bundle is written beside the old one and checked by reading it back
-/// before it takes the old one's place, and the previous good bundle is kept as `.bak`.
+/// before it takes the old one's place, and the old bundle is only removed once the new one is in place (no `.bak` is left behind).
 /// The main clip (file 0) must exist; an added file that has gone missing is stored empty
 /// and reported in `missing`, so one lost file never costs the whole edit.
 pub fn save(save_folder: &Path, name: &str, state: &str, files: &[String], replace: Option<&str>) -> Result<ProjectEntry, String> {
@@ -130,6 +130,9 @@ pub fn save(save_folder: &Path, name: &str, state: &str, files: &[String], repla
         let _ = std::fs::remove_file(&tmp);
         return Err(io_text(&e));
     }
+    // The new bundle was verified before it went live, so the old copy is no longer needed:
+    // one project, one file.
+    let _ = std::fs::remove_file(&bak);
     let mut e = entry(&target).ok_or_else(|| "saved, but couldn't read it back".to_string())?;
     e.missing = missing;
     Ok(e)
@@ -195,6 +198,70 @@ fn entry(path: &Path) -> Option<ProjectEntry> {
         files,
         missing: Vec::new(),
     })
+}
+
+/// Gives a project a new name: the name inside it and its file name. The bundle is copied entry by entry without
+/// recompressing (video doesn't shrink anyway), checked, then it takes the old one's place.
+pub fn rename(save_folder: &Path, path: &Path, new_name: &str) -> Result<ProjectEntry, String> {
+    rewrite(save_folder, path, new_name, false)
+}
+
+/// Duplicates a project under "<name> copy" (a free file name); the original is untouched.
+pub fn copy(save_folder: &Path, path: &Path) -> Result<ProjectEntry, String> {
+    let current = entry(&readable(path)).map(|e| e.name).ok_or_else(|| "that project file is damaged".to_string())?;
+    rewrite(save_folder, path, &format!("{current} copy"), true)
+}
+
+/// Writes the bundle again under `new_name`; `keep` leaves the original in place (a copy) instead of replacing it (a rename).
+fn rewrite(save_folder: &Path, path: &Path, new_name: &str, keep: bool) -> Result<ProjectEntry, String> {
+    let root = dir(save_folder);
+    if !is_bundle(path, &root) {
+        return Err("that isn't one of your Archy projects".into());
+    }
+    let name = new_name.trim();
+    if name.is_empty() {
+        return Err("type a name for the project".into());
+    }
+    let name: String = name.chars().take(80).collect();
+    let src = readable(path);
+    let mut zin = ZipArchive::new(File::open(&src).map_err(|e| io_text(&e))?).map_err(|_| "that project file is damaged".to_string())?;
+    let mut json = String::new();
+    zin.by_name(STATE).map_err(|_| "that project file is damaged".to_string())?.read_to_string(&mut json).map_err(|e| io_text(&e))?;
+    let mut v: serde_json::Value = serde_json::from_str(&json).map_err(|_| "that project file is damaged".to_string())?;
+    v["name"] = serde_json::Value::String(name.clone());
+    let state = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+    let same_stem = path.file_stem().is_some_and(|s| s.to_string_lossy() == clean(&name));
+    let target = if same_stem && !keep { path.to_path_buf() } else { unique(&root, &clean(&name)) };
+    let tmp = target.with_extension("partial");
+    let result = (|| -> Result<(), String> {
+        let mut zout = ZipWriter::new(File::create(&tmp).map_err(|e| io_text(&e))?);
+        for i in 0..zin.len() {
+            let f = zin.by_index_raw(i).map_err(|e| e.to_string())?;
+            if f.name() == STATE {
+                drop(f);
+                let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                zout.start_file(STATE, opts).map_err(|e| e.to_string())?;
+                zout.write_all(state.as_bytes()).map_err(|e| io_text(&e))?;
+            } else {
+                zout.raw_copy_file(f).map_err(|e| e.to_string())?;
+            }
+        }
+        zout.finish().map_err(|e| io_text(&e.into()))?;
+        entry(&tmp).map(|_| ()).ok_or_else(|| "couldn't write the renamed project".to_string())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io_text(&e)
+    })?;
+    if target != path && !keep {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("bak"));
+    }
+    entry(&target).ok_or_else(|| "renamed, but couldn't read it back".to_string())
 }
 
 pub fn list(save_folder: &Path) -> Vec<ProjectEntry> {
@@ -331,18 +398,51 @@ mod tests {
     }
 
     #[test]
-    fn replacing_keeps_the_previous_bundle_as_backup() {
+    fn rename_changes_name_and_file_and_keeps_everything_inside() {
+        let root = scratch("ren");
+        let a = root.join("clip.mp4");
+        std::fs::write(&a, b"MAIN").unwrap();
+        let e = save(&root, "Old", r#"{"name":"Old","duration":3.0}"#, &[a.to_string_lossy().into()], None).unwrap();
+        let r = rename(&root, Path::new(&e.path), "  New name  ").unwrap();
+        assert_eq!((r.name.as_str(), r.files, r.duration), ("New name", 1, 3.0));
+        assert!(!Path::new(&e.path).exists() && Path::new(&r.path).exists());
+        assert_eq!(list(&root).len(), 1);
+        let o = open(Path::new(&r.path), &root, &root.join("m"), 5).unwrap();
+        assert_eq!(std::fs::read(&o.files[0]).unwrap(), b"MAIN");
+        assert!(rename(&root, Path::new(&r.path), "   ").is_err());
+        let outside = root.join("x.archyproj");
+        assert!(rename(&root, &outside, "Nope").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_makes_a_second_project_and_keeps_the_first() {
+        let root = scratch("cpy");
+        let a = root.join("clip.mp4");
+        std::fs::write(&a, b"MAIN").unwrap();
+        let e = save(&root, "Edit", r#"{"name":"Edit","duration":4.0}"#, &[a.to_string_lossy().into()], None).unwrap();
+        let c = copy(&root, Path::new(&e.path)).unwrap();
+        assert_eq!((c.name.as_str(), c.files, c.duration), ("Edit copy", 1, 4.0));
+        assert!(Path::new(&e.path).exists() && Path::new(&c.path).exists());
+        let c2 = copy(&root, Path::new(&e.path)).unwrap();
+        assert_ne!(c2.path, c.path, "a second copy gets its own file");
+        assert_eq!(list(&root).len(), 3);
+        let o = open(Path::new(&c.path), &root, &root.join("m"), 5).unwrap();
+        assert_eq!(std::fs::read(&o.files[0]).unwrap(), b"MAIN");
+        assert!(copy(&root, &root.join("x.archyproj")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replacing_leaves_one_file_and_no_backup() {
         let root = scratch("bak");
         let a = root.join("clip.mp4");
         std::fs::write(&a, b"MAIN").unwrap();
         let e = save(&root, "Edit", r#"{"v":1}"#, &[a.to_string_lossy().into()], None).unwrap();
         let e2 = save(&root, "Edit", r#"{"v":2}"#, &[a.to_string_lossy().into()], Some(&e.path)).unwrap();
-        let bak = Path::new(&e2.path).with_extension("bak");
-        assert!(bak.exists());
-        // Damage the live bundle: opening falls back to the backup (v1).
-        std::fs::write(&e2.path, b"garbage").unwrap();
+        assert!(!Path::new(&e2.path).with_extension("bak").exists(), "one project, one file");
         let o = open(Path::new(&e2.path), &root, &root.join("m"), 1).unwrap();
-        assert_eq!(o.state, r#"{"v":1}"#);
+        assert_eq!(o.state, r#"{"v":2}"#);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -210,8 +210,317 @@
   }
   const aimAtIs = (c, s, v) => { const a = aimAt(c, s); return Math.abs(a.x - v.x) < 1e-6 && Math.abs(a.y - v.y) < 1e-6; };
 
-  // Picture look: c.look = { bri, con, sat, hue } (1 = unchanged, hue in degrees). Same maths as CSS filters and the saved video.
-  const LOOK_NEUTRAL = { bri: 1, con: 1, sat: 1, hue: 0 };
+  // Tracks (the Automate tab): c.tracks = [{ id, name, on, ref, box:{x,y,w,h}, pts:[{s,x,y}], fix:[{s,x,y,e}], lost, manual }].
+  // Everything is in the clip's media seconds and fractions (0..1) of the picture. `box` is the thing's box at `ref`; `pts` is the path the
+  // tracker found (the box centre, straight between samples, held before the first and after the last; empty = it stays put).
+  // `fix` are the user's keyframes: places the thing really was. Between two of them the path is nudged by the gap between where they say
+  // it was and where the tracker said, easing like the later key (`e`); before the first and after the last the nudge holds.
+  const EASES = ["linear", "in", "out", "inout", "hold"];
+  function ease(kind, f) {
+    const x = clamp(f, 0, 1);
+    if (kind === "in") return x * x;
+    if (kind === "out") return 1 - (1 - x) * (1 - x);
+    if (kind === "inout") return smooth(x);
+    if (kind === "hold") return x >= 1 ? 1 : 0;
+    return x;
+  }
+  const FIX_JOIN = 0.05;                // a new key this close (media s) to an old one moves that one instead
+  function lerpPts(pts, s) {
+    if (s <= pts[0].s) return { x: pts[0].x, y: pts[0].y };
+    const last = pts[pts.length - 1];
+    if (s >= last.s) return { x: last.x, y: last.y };
+    let lo = 0, hi = pts.length - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pts[mid].s <= s) lo = mid; else hi = mid; }
+    const a = pts[lo], b = pts[hi], f = b.s === a.s ? 1 : (s - a.s) / (b.s - a.s);
+    return { x: a.x + f * (b.x - a.x), y: a.y + f * (b.y - a.y) };
+  }
+  const boxCentre = (tr) => ({ x: tr.box.x + tr.box.w / 2, y: tr.box.y + tr.box.h / 2 });
+  /// Where the tracker alone puts the thing at media time s.
+  const trackBase = (tr, s) => (tr.pts && tr.pts.length ? lerpPts(tr.pts, s) : boxCentre(tr));
+  /// Where the item "starts": the spot it sits at with no move applied. A hand-keyed track measures from its own box (it never changes), so the
+  /// first key can move the item too; a followed thing measures from where it was at its first frame (keys included).
+  const trackHome = (tr) => (tr.manual && !(tr.pts && tr.pts.length) ? boxCentre(tr) : trackPos(tr, tr.ref));
+  /// Where the thing is at media time s, keyframes included.
+  function trackPos(tr, s) {
+    const b = trackBase(tr, s), fx = tr.fix;
+    if (!fx || !fx.length) return b;
+    const d = (k) => { const q = trackBase(tr, k.s); return { x: k.x - q.x, y: k.y - q.y }; };
+    let c;
+    if (s <= fx[0].s) c = d(fx[0]);
+    else if (s >= fx[fx.length - 1].s) c = d(fx[fx.length - 1]);
+    else {
+      let i = 1;
+      while (fx[i].s < s) i++;
+      const a = fx[i - 1], k = fx[i], da = d(a), dk = d(k), f = ease(k.e, (s - a.s) / (k.s - a.s));
+      c = { x: da.x + f * (dk.x - da.x), y: da.y + f * (dk.y - da.y) };
+    }
+    return { x: b.x + c.x, y: b.y + c.y };
+  }
+  /// Set the thing's place at media time s as a keyframe (adds one, or moves one right beside it). Returns its index.
+  function setFix(tr, s, x, y, e) {
+    tr.fix ??= [];
+    const q = { s, x: clamp(x, 0, 1), y: clamp(y, 0, 1), e: e || "inout" };
+    const near = tr.fix.findIndex((k) => Math.abs(k.s - s) < FIX_JOIN);
+    if (near >= 0) { q.s = tr.fix[near].s; q.e = e || tr.fix[near].e; tr.fix[near] = q; } else tr.fix.push(q);
+    tr.fix = sortPts(tr.fix);
+    return tr.fix.indexOf(q);
+  }
+  /// Slide key i to media time s (it stops short of its neighbours, so keys never merge). Returns its new index.
+  function moveFix(tr, i, s) {
+    const fix = tr.fix || [], k = fix[i];
+    if (!k) return -1;
+    const lo = i > 0 ? fix[i - 1].s + FIX_JOIN : -Infinity, hi = i < fix.length - 1 ? fix[i + 1].s - FIX_JOIN : Infinity;
+    k.s = Math.min(hi, Math.max(lo, s));
+    return i;
+  }
+  /// Key the track so an item whose own place is (ix, iy) SHOWS at (wx, wy) at media time s (what dragging it there means), zoom included.
+  function keyItemAt(c, tr, s, ix, iy, wx, wy) {
+    const then = screenOf(c, trackHome(tr), tr.ref), z = zoomAt(c, s), a = aimAt(c, s);
+    const sx = then.x + (wx - ix), sy = then.y + (wy - iy);
+    return setFix(tr, s, a.x + (sx - a.x) / z, a.y + (sy - a.y) / z);
+  }
+  /// The colour most of the picture's border has (per-channel median of the 1px frame): the background to remove.
+  function borderColor(data, w, h) {
+    const px = [];
+    const take = (x, y) => { const i = (y * w + x) * 4; if (data[i + 3] > 8) px.push([data[i], data[i + 1], data[i + 2]]); };
+    for (let x = 0; x < w; x++) { take(x, 0); take(x, h - 1); }
+    for (let y = 1; y < h - 1; y++) { take(0, y); take(w - 1, y); }
+    if (!px.length) return [0, 0, 0];
+    return [0, 1, 2].map((c) => { const v = px.map((p) => p[c]).sort((a, b) => a - b); return v[v.length >> 1]; });
+  }
+
+  /// Tidies the see-through edge in place: `shrink` eats that many pixels off the subject's edge (kills the coloured fringe),
+  /// `smooth` then blurs the edge by that many pixels so it isn't jagged.
+  function refineAlpha(data, w, h, shrink, smooth) {
+    const n = w * h;
+    let a = new Uint8Array(n);
+    for (let p = 0; p < n; p++) a[p] = data[p * 4 + 3];
+    const pass = (src, grow) => {
+      const out = new Uint8Array(n);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let v = src[y * w + x];
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const q = src[yy * w + xx];
+          if (grow ? q > v : q < v) v = q;
+        }
+        out[y * w + x] = v;
+      }
+      return out;
+    };
+    for (let i = 0; i < Math.round(shrink); i++) a = pass(a, false);
+    const r = Math.round(smooth);
+    if (r > 0) {
+      const tmp = new Float32Array(n), out = new Uint8Array(n), win = 2 * r + 1;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let t = 0;
+        for (let k = -r; k <= r; k++) t += a[y * w + clamp(x + k, 0, w - 1)];
+        tmp[y * w + x] = t / win;
+      }
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let t = 0;
+        for (let k = -r; k <= r; k++) t += tmp[clamp(y + k, 0, h - 1) * w + x];
+        out[y * w + x] = Math.round(t / win);
+      }
+      a = out;
+    }
+    for (let p = 0; p < n; p++) data[p * 4 + 3] = Math.min(data[p * 4 + 3], a[p]);
+  }
+
+  /// Clears the background of RGBA pixels in place. `tol` 0-1 = how different from the background colour still counts as
+  /// background; `soft` 0-1 = width of the half-clear fringe at the edge; `global` also clears matching colour inside the
+  /// subject (holes), not only what touches the border; `shrink` / `smooth` (pixels) tidy the edge afterwards.
+  /// Returns { color, cleared }.
+  function removeBackground(data, w, h, opt = {}) {
+    const color = opt.color || borderColor(data, w, h);
+    const palette = opt.color ? [opt.color] : borderPalette(data, w, h, color);
+    const tol = Math.min(1, Math.max(0, opt.tol ?? 0.3)), soft = Math.min(1, Math.max(0, opt.soft ?? 0.3));
+    const limit = tol * 0.6, band = Math.max(0.0001, soft * 0.25);
+    // A lit wall shades from one side to the other: a pixel that is a small step from a cleared neighbour is background too,
+    // as long as it is not far from the wall colours. A real edge (hair, a shoulder) is a big step, so it stops there.
+    const stepLimit = 0.012 + tol * 0.05, reach = limit * 2.2;
+    const dist = (i) => { let m = 9; for (const c of palette) m = Math.min(m, Math.hypot(data[i] - c[0], data[i + 1] - c[1], data[i + 2] - c[2]) / 441.673); return m; };
+    const step = (i, j) => Math.hypot(data[i] - data[j], data[i + 1] - data[j + 1], data[i + 2] - data[j + 2]) / 441.673;
+    const seen = new Uint8Array(w * h);
+    const queue = new Int32Array(w * h);
+    let head = 0, tail = 0, cleared = 0;
+    const visit = (p, from) => {
+      if (seen[p]) return;
+      const i = p * 4, d = dist(i);
+      const slope = from >= 0 && d <= reach && step(i, from * 4) <= stepLimit;
+      if (d > limit + band && !slope) return;
+      seen[p] = 1;
+      if (d <= limit || slope) { data[i + 3] = 0; queue[tail++] = p; }
+      else data[i + 3] = Math.min(data[i + 3], Math.round(((d - limit) / band) * 255));   // fringe: stays a seam, not spread
+      cleared++;
+    };
+    if (opt.global) for (let p = 0; p < w * h; p++) visit(p, -1);
+    else {
+      for (let x = 0; x < w; x++) { visit(x, -1); visit((h - 1) * w + x, -1); }
+      for (let y = 0; y < h; y++) { visit(y * w, -1); visit(y * w + w - 1, -1); }
+      while (head < tail) {
+        const p = queue[head++], x = p % w, y = (p / w) | 0;
+        if (x > 0) visit(p - 1, p);
+        if (x < w - 1) visit(p + 1, p);
+        if (y > 0) visit(p - w, p);
+        if (y < h - 1) visit(p + w, p);
+      }
+    }
+    if (opt.shrink || opt.smooth) refineAlpha(data, w, h, opt.shrink || 0, opt.smooth || 0);
+    return { color, cleared };
+  }
+  /// Writes the subject share of the cut-out net (`matte`, 0 = background .. 255 = subject, one byte per pixel) into the alpha of
+  /// RGBA `data`. `edge` 0-1 is how hard the edge is (0 keeps the net's soft edge, 1 is nearly a straight cut); `shrink` / `smooth`
+  /// tidy it like `removeBackground`. The same maths as `bgml::apply` in the saved video. Returns how many pixels are fully clear.
+  function applyMatte(data, matte, w, h, opt = {}) {
+    const e = Math.min(1, Math.max(0, opt.edge ?? 0.5)), half = 0.05 + 0.4 * (1 - e), lo = 0.5 - half, hi = 0.5 + half;
+    let clear = 0;
+    for (let p = 0; p < w * h; p++) {
+      const t = Math.min(1, Math.max(0, (matte[p] / 255 - lo) / (hi - lo)));
+      const a = Math.round(t * t * (3 - 2 * t) * 255);
+      data[p * 4 + 3] = Math.min(data[p * 4 + 3], a);
+      if (data[p * 4 + 3] === 0) clear++;
+    }
+    if (opt.shrink || opt.smooth) refineAlpha(data, w, h, opt.shrink || 0, opt.smooth || 0);
+    return clear;
+  }
+  /// ---- hand touch-ups of a cut-out: a brush brings parts back ("restore") or wipes them out ("erase") ----
+  /// A touch-up mask is { w, h, data } with data = [restore, erase] bytes per pixel (0-255), at the preview's size.
+  const newFix = (w, h) => ({ w, h, data: new Uint8Array(w * h * 2) });
+  const fixEmpty = (fix) => !fix || !fix.data.some((v) => v > 0);
+  /// Paints one round dab centred at (cx, cy) in mask pixels: `mode` "restore" or "erase", `soft` 0-1 fades the rim.
+  /// A pixel keeps the stronger dab, and one mode cancels the other there.
+  function stampFix(fix, cx, cy, radius, mode, soft = 0.4) {
+    const [mine, other] = mode === "erase" ? [1, 0] : [0, 1];
+    const x0 = Math.max(0, Math.floor(cx - radius)), x1 = Math.min(fix.w - 1, Math.ceil(cx + radius));
+    const y0 = Math.max(0, Math.floor(cy - radius)), y1 = Math.min(fix.h - 1, Math.ceil(cy + radius));
+    const core = radius * (1 - Math.min(1, Math.max(0, soft)));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+        if (d > radius) continue;
+        const k = d <= core ? 255 : Math.round(255 * (1 - (d - core) / (radius - core || 1)));
+        const i = (y * fix.w + x) * 2;
+        if (k > fix.data[i + mine]) fix.data[i + mine] = k;
+        fix.data[i + other] = Math.max(0, fix.data[i + other] - k);
+      }
+    }
+  }
+  /// Strokes a line of dabs from (x0, y0) to (x1, y1).
+  function strokeFix(fix, x0, y0, x1, y1, radius, mode, soft) {
+    const n = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / Math.max(1, radius / 3)));
+    for (let k = 0; k <= n; k++) stampFix(fix, x0 + ((x1 - x0) * k) / n, y0 + ((y1 - y0) * k) / n, radius, mode, soft);
+  }
+  /// Puts the touch-ups on a cleared picture `data` (RGBA, w x h): restore brings the pixel of `orig` back, erase makes it see-through.
+  /// The mask may be a different size from the picture (it is stretched over it). The same maths as `bgkey::apply_fix` in the saved video.
+  function applyFix(data, orig, fix, w, h) {
+    if (fixEmpty(fix)) return;
+    const get = (x, y, c) => fix.data[(y * fix.w + x) * 2 + c];
+    for (let y = 0; y < h; y++) {
+      const fy = Math.min(fix.h - 1, Math.max(0, ((y + 0.5) / h) * fix.h - 0.5)), y0 = Math.floor(fy), y1 = Math.min(fix.h - 1, y0 + 1), ty = fy - y0;
+      for (let x = 0; x < w; x++) {
+        const fx = Math.min(fix.w - 1, Math.max(0, ((x + 0.5) / w) * fix.w - 0.5)), x0 = Math.floor(fx), x1 = Math.min(fix.w - 1, x0 + 1), tx = fx - x0;
+        const mix = (c) => {
+          const top = get(x0, y0, c) + (get(x1, y0, c) - get(x0, y0, c)) * tx, bot = get(x0, y1, c) + (get(x1, y1, c) - get(x0, y1, c)) * tx;
+          return (top + (bot - top) * ty) / 255;
+        };
+        const r = mix(0), e = mix(1);
+        if (r <= 0 && e <= 0) continue;
+        const i = (y * w + x) * 4;
+        let a = data[i + 3];
+        if (r > 0) {
+          for (let c = 0; c < 3; c++) data[i + c] = Math.round(data[i + c] + (orig[i + c] - data[i + c]) * r);
+          a += (orig[i + 3] - a) * r;
+        }
+        data[i + 3] = Math.round(Math.min(255, Math.max(0, a * (1 - e))));
+      }
+    }
+  }
+  /// The mask as base64 (for the saved video).
+  function fixToBase64(fix) {
+    let bin = "";
+    for (let i = 0; i < fix.data.length; i += 0x8000) bin += String.fromCharCode.apply(null, fix.data.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  /// Up to three colours the border has (dark / middle / light thirds of it, a median each): a wall lit unevenly has more than one.
+  function borderPalette(data, w, h, main) {
+    const px = [];
+    const take = (x, y) => { const i = (y * w + x) * 4; if (data[i + 3] > 8) px.push([data[i], data[i + 1], data[i + 2]]); };
+    for (let x = 0; x < w; x++) { take(x, 0); take(x, h - 1); }
+    for (let y = 1; y < h - 1; y++) { take(0, y); take(w - 1, y); }
+    if (px.length < 30) return [main];
+    const lum = (p) => p[0] * 0.3 + p[1] * 0.59 + p[2] * 0.11;
+    px.sort((a, b) => lum(a) - lum(b));
+    const third = Math.floor(px.length / 3), out = [main];
+    for (let k = 0; k < 3; k++) {
+      const g = px.slice(k * third, k === 2 ? px.length : (k + 1) * third);
+      out.push([0, 1, 2].map((c) => { const v = g.map((p) => p[c]).sort((a, b) => a - b); return v[v.length >> 1]; }));
+    }
+    // A colour far from the main one is the subject touching the edge (a shirt at the bottom), not the wall: leave it out.
+    return out.filter((c) => Math.hypot(c[0] - main[0], c[1] - main[1], c[2] - main[2]) / 441.673 < 0.16);
+  }
+  /// Finds the background colour and a good "how much counts as background" by itself: the biggest amount that still
+  /// leaves the subject alone (no sudden jump in what gets cleared, and, when `global`, no holes punched into the subject).
+  /// Returns { color, tol, soft }.
+  function autoKey(data, w, h, opt = {}) {
+    const color = borderColor(data, w, h), total = w * h;
+    const share = (tol, global) => removeBackground(new Uint8ClampedArray(data), w, h, { color, tol, soft: 0, global }).cleared / total;
+    let best = 0.1, prev = share(0.1, false);
+    for (let t = 0.15; t <= 0.6001; t += 0.05) {
+      const s = share(t, false);
+      const leak = s - prev > 0.08 || s > 0.97;
+      const holes = opt.global ? share(t, true) - s > 0.004 : false;
+      if (leak || holes) break;
+      best = t; prev = s;
+    }
+    return { color, tol: Math.round(best * 100) / 100, soft: 0.3 };
+  }
+
+  const removeFix = (tr, i) => { if (tr.fix && tr.fix[i]) tr.fix.splice(i, 1); };
+  /// Throw away the tracker's path from media time s on (keyframes after it stay), e.g. before tracking again from there.
+  const cutPath = (tr, s) => { tr.pts = (tr.pts || []).filter((p) => p.s < s - 1e-6); tr.lost = null; };
+  /// Join newly tracked samples (from s0 on, or up to s0 going backwards) into the path.
+  function mergePath(tr, fresh, from, to) {
+    const keep = (tr.pts || []).filter((p) => p.s < from - 1e-6 || p.s > to + 1e-6);
+    tr.pts = sortPts([...keep, ...fresh]);
+  }
+  const cloneTracks = (t) => (t ? t.map((x) => ({ ...x, box: { ...x.box }, pts: (x.pts || []).map((p) => ({ ...p })), fix: (x.fix || []).map((k) => ({ ...k })) })) : undefined);
+  /// The picture position (fractions of the frame) a point of the source lands on, given the clip's zoom and its aim at media time s.
+  /// `piece` (optional) is the saved video's steady piece holding s: the export zooms in steps, so the follower must follow the steps.
+  function screenOf(c, p, s, piece) {
+    const z = piece ? piece.zoom : zoomAt(c, s), a = piece ? { x: piece.zx, y: piece.zy } : aimAt(c, s);
+    return { x: a.x + z * (p.x - a.x), y: a.y + z * (p.y - a.y) };
+  }
+  /// How far a thing glued to the track has moved on screen since the track's `ref` frame, at media time s (fractions of the picture).
+  function followOffset(c, tr, s, piece) {
+    const now = screenOf(c, trackPos(tr, s), s, piece), then = screenOf(c, trackHome(tr), tr.ref);
+    return { dx: now.x - then.x, dy: now.y - then.y };
+  }
+  /// followOffset for the track with this id, zero when the track is missing or switched off (its off switch).
+  function followFor(c, id, s, piece) {
+    const tr = id != null && c && c.tracks ? c.tracks.find((x) => x.id === id && x.on !== false) : null;
+    return tr ? followOffset(c, tr, s, piece) : { dx: 0, dy: 0 };
+  }
+  const pieceAt = (pieces, s) => pieces.find((p) => s >= p.start && s < p.end) || pieces[pieces.length - 1];
+
+  // Picture look: c.look = { bri, con, sat, hue, vig } (1 = unchanged, hue in degrees, vig = dark corners 0-1, drawn as an overlay in the preview). Same maths as CSS filters and the saved video.
+  const LOOK_NEUTRAL = { bri: 1, con: 1, sat: 1, hue: 0, vig: 0 };
+  /// When each word of a caption is said, spread over `len` seconds by its letter count (no per-word times exist, so this is an estimate).
+  /// Returns one [from, to] per word, back to back.
+  const wordSpans = (text, len) => {
+    const words = String(text || "").match(/\S+/g) || [];
+    const total = words.reduce((a, w) => a + w.length + 1, 0);
+    let at = 0;
+    return words.map((w) => { const from = at; at += ((w.length + 1) / total) * len; return [from, at]; });
+  };
+  /// Index of the word being said `lt` seconds in (-1 when there are no words or `lt` is outside 0..len).
+  const wordAt = (text, lt, len) => {
+    if (!(lt >= 0 && lt < len)) return -1;
+    const sp = wordSpans(text, len);
+    const i = sp.findIndex(([, b]) => lt < b - 1e-9);
+    return i < 0 ? sp.length - 1 : i;
+  };
   const lookOf = (c) => ({ ...LOOK_NEUTRAL, ...(c.look || {}) });
   const hasLook = (c) => { const l = lookOf(c); return Object.keys(LOOK_NEUTRAL).some((k) => Math.abs(l[k] - LOOK_NEUTRAL[k]) > 1e-6); };
   /// CSS filter text for a look ("" when nothing changes).
@@ -247,7 +556,40 @@
   }
 
   /// Timeline time -> time inside the clip's media, and back.
+  /// A reversed clip plays its source range backwards: the mapping is the forward one mirrored inside [in, out].
+  const mirror = (c, s) => c.in + c.out - s;
+  /// With a speed line, the export plays the steady pieces last first (each keeps its own speed), so the preview walks them the same way.
+  const revWalk = (c) => c.rev && !c.freeze && hasAuto(c, "speed");
+  function revSource(c, t) {
+    let left = t - c.start;
+    if (left <= 0) return c.out;
+    const ps = autoPieces(c).reverse();
+    for (const p of ps) {
+      const d = (p.end - p.start) / p.speed;
+      if (left <= d) return p.end - (p.end - p.start) * (left / d);
+      left -= d;
+    }
+    return c.in - left * (ps.length ? ps[ps.length - 1].speed : 1);
+  }
+  function revTimeline(c, s) {
+    let t = c.start;
+    const ps = autoPieces(c).reverse();
+    for (const p of ps) {
+      if (s >= p.start - 1e-9) return t + (p.end - s) / p.speed;
+      t += (p.end - p.start) / p.speed;
+    }
+    return t + (c.in - s) / (ps.length ? ps[ps.length - 1].speed : 1);
+  }
   function toSource(c, t) {
+    if (revWalk(c)) return revSource(c, t);
+    const s = fwdSource(c, t);
+    return c.rev && !c.freeze ? mirror(c, s) : s;
+  }
+  function toTimeline(c, s) {
+    if (revWalk(c)) return revTimeline(c, s);
+    return fwdTimeline(c, c.rev && !c.freeze ? mirror(c, s) : s);
+  }
+  function fwdSource(c, t) {
     if (!hasAuto(c, "speed")) return c.in + (t - c.start) * (c.speed || 1);
     let left = t - c.start;
     if (left <= 0) return c.in + left * speedAt(c, c.in);
@@ -258,7 +600,7 @@
     }
     return c.out + left * speedAt(c, c.out);
   }
-  function toTimeline(c, s) {
+  function fwdTimeline(c, s) {
     if (!hasAuto(c, "speed")) return c.start + (s - c.in) / (c.speed || 1);
     if (s <= c.in) return c.start + (s - c.in) / speedAt(c, c.in);
     let t = c.start;
@@ -342,13 +684,26 @@
 
   /// Split the clip under t into two real clips; the new right one gets `newId`, copies of the
   /// volume/mute arrays and no transition. Returns [left, right] or null when t is too close to an edge.
+  /// Per-source audio settings are the clip's own: a split half gets a copy, not a shared reference.
+  function cloneSrc(c) { return c.src ? { src: { sep: [...c.src.sep], mute: [...c.src.mute], mixSources: c.src.mixSources } } : {}; }
+
   function split(clips, t, newId) {
     const c = clipAt(clips, t);
     if (!c) return null;
     const d = t - c.start;
     if (d <= MIN_SPLIT || clipLen(c) - d <= MIN_SPLIT) return null;
     const s = toSource(c, t);
-    const right = { ...c, id: newId, in: s, start: t, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, auto: cloneAuto(c.auto), regions: cloneRegions(c.regions) };
+    if (c.rev && !c.freeze) {   // backwards: the left half plays the later source, the right half the earlier
+      const right = { ...c, id: newId, out: s, start: t, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, auto: cloneAuto(c.auto), regions: cloneRegions(c.regions), tracks: cloneTracks(c.tracks), ...cloneSrc(c) };
+      if (c.name) right.name = c.name.replace(/ \(\d+\)$/, "") + " (2)";
+      if (c.an) { right.an = { ...c.an, in: "none" }; c.an = { ...c.an, out: "none" }; }
+      trimAuto(right, right.in, s);
+      trimAuto(c, s, c.out);
+      c.in = s;
+      clips.push(right);
+      return [c, right];
+    }
+    const right = { ...c, id: newId, in: s, start: t, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, auto: cloneAuto(c.auto), regions: cloneRegions(c.regions), tracks: cloneTracks(c.tracks), ...cloneSrc(c) };
     if (c.name) right.name = c.name.replace(/ \(\d+\)$/, "") + " (2)";
     // The start animation stays on the left half, the end animation moves to the right half.
     if (c.an) { right.an = { ...c.an, in: "none" }; c.an = { ...c.an, out: "none" }; }
@@ -362,6 +717,17 @@
   // Freeze frame: c.freeze = true, c.fz = the picture's time in c.media. The clip's own in/out count seconds of the hold (0..MAX_FREEZE),
   // so trimming, splitting and moving work like any clip; mediaLen caps how far it can be stretched.
   const MAX_FREEZE = 60, FREEZE_DEFAULT = 5;
+  /// Longest piece of source the backend reverses at once (it holds every frame in memory). Keep in step with MAX_REVERSE in editor.rs.
+  const MAX_REVERSE = 8;
+  /// `parts` (steady pieces in source order) as a backwards playback: last piece first, long pieces cut so none passes MAX_REVERSE.
+  function reversedPieces(parts) {
+    const out = [];
+    for (const p of parts) {
+      const n = Math.max(1, Math.ceil((p.end - p.start) / MAX_REVERSE - 1e-9)), w = (p.end - p.start) / n;
+      for (let i = 0; i < n; i++) out.push({ ...p, start: p.start + i * w, end: i === n - 1 ? p.end : p.start + (i + 1) * w });
+    }
+    return out.reverse();
+  }
   /// The media time to show at timeline time t: a freeze clip always shows its one frame.
   const srcTime = (c, t) => (c.freeze ? c.fz : toSource(c, t));
   /// Hold the picture at timeline time t as a `dur`-second clip, splitting the clip under t and pushing everything after it later.
@@ -383,6 +749,12 @@
   /// Left edge dragged to timeline time t: the media start moves, the clip start follows.
   function trimLeft(c, t) {
     const sp = c.speed || 1;
+    if (c.rev && !c.freeze) {   // backwards: the left edge is the end of the source range
+      const end = clipEnd(c), start = Math.max(0, Math.min(t, end - MIN_CLIP));
+      c.out = clamp(toSource(c, start), c.in + MIN_CLIP * sp, c.mediaLen ?? Infinity);
+      c.start = Math.max(0, end - clipLen(c));   // the right edge stays put even when the source ran out
+      return;
+    }
     const maxIn = c.out - MIN_CLIP * sp;
     const s = clamp(toSource(c, t), 0, Math.max(0, maxIn));
     // never earlier than the timeline start
@@ -395,6 +767,7 @@
   /// Right edge dragged to timeline time t.
   function trimRight(c, t) {
     const sp = c.speed || 1;
+    if (c.rev && !c.freeze) { c.in = clamp(toSource(c, t), 0, c.out - MIN_CLIP * sp); return; }
     c.out = clamp(toSource(c, t), c.in + MIN_CLIP * sp, c.mediaLen ?? Infinity);
   }
 
@@ -473,7 +846,7 @@
   /// What the saved video can be made of: recording clips (gaps are black + silent), then added videos
   /// (gaps between those are black + silent too). Returns the export request parts, or { ok:false, error }.
   /// `fxKeys(clip, secondsIntoClip, seconds)` (optional) gives the animation/transition samples of a part.
-  function exportPlan(clips, fxKeys) {
+  function exportPlan(clips, fxKeys, trackVols) {
     const by = byStart(clips), recs = by.filter((c) => c.media?.isRec), imps = by.filter((c) => !c.media?.isRec);
     const no = (error) => ({ ok: false, error });
     if (!recs.length) return no("Keep at least one clip of your recording on the timeline");
@@ -482,13 +855,17 @@
     const sections = recs.flatMap((c, i) => {
       const gap = c.start - (i ? clipEnd(recs[i - 1]) : 0);
       const volume = c.mute ? 0 : (c.vol ?? 100) / 100;
+      const tv = c.src && trackVols ? trackVols(c) : null;   // only a clip with its own source mix carries per-track volumes
+      const own = tv ? { tracks: tv } : {};
       // A clip with a speed or zoom line becomes several steady pieces; only the first carries the gap before the clip.
       if (c.freeze) return [{ start: c.fz, end: c.fz + (c.out - c.in), speed: 1, zoom: 1, zx: 0.5, zy: 0.5, volume: 0, freeze: true, gap: gap > GAP ? gap : 0 }];
       const parts = hasAuto(c, "speed") || hasAuto(c, "zoom") || hasAuto(c, "aim") ? autoPieces(c) : [{ start: c.in, end: c.out, speed: c.speed || 1, zoom: c.zoom || 1, ...aimXY(c, c.in) }];
-      return parts.map((p, k) => {
+      // A reversed clip is played last piece first, each piece backwards (and cut into pieces the backend can hold in memory).
+      const ordered = c.rev ? reversedPieces(parts) : parts;
+      return ordered.map((p, k) => {
         const look = lookOf(c), lk = hasLook(c) ? { look } : {};
-        const tl0 = toTimeline(c, p.start) - c.start, keys = fxKeys ? fxKeys(c, tl0, (p.end - p.start) / p.speed) : [];
-        return { ...p, ...lk, volume, gap: k === 0 && gap > GAP ? gap : 0, ...(keys.length ? { fx: { keys } } : {}) };
+        const tl0 = Math.min(toTimeline(c, p.start), toTimeline(c, p.end)) - c.start, keys = fxKeys ? fxKeys(c, tl0, (p.end - p.start) / p.speed) : [];
+        return { ...p, ...lk, ...own, ...(c.rev ? { reverse: true } : {}), volume, gap: k === 0 && gap > GAP ? gap : 0, ...(keys.length ? { fx: { keys } } : {}) };
       });
     });
     const extras = [];
@@ -515,6 +892,6 @@
     return peaks[ev] < SILENT_PEAK && peaks.some((p, i) => i !== ev && p >= SILENT_PEAK);
   }
 
-  const api = { fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
+  const api = { EASES, ease, trackBase, trackPos, setFix, moveFix, keyItemAt, borderColor, refineAlpha, removeBackground, applyMatte, newFix, fixEmpty, stampFix, strokeFix, applyFix, fixToBase64, autoKey, removeFix, cutPath, mergePath, cloneTracks, screenOf, followOffset, followFor, pieceAt, boxCentre, fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, MAX_REVERSE, reversedPieces, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, wordSpans, wordAt, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, cloneSrc, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

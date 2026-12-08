@@ -29,6 +29,7 @@ impl Drop for BusyGuard {
     }
 }
 
+use crate::{bgkey, bgml};
 use serde::{Deserialize, Serialize};
 
 
@@ -51,7 +52,7 @@ pub fn tools_dir() -> Option<PathBuf> {
 /// must not take CPU from the game (it just takes a little longer).
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
-fn tool(name: &str) -> Result<Command, String> {
+pub(crate) fn tool(name: &str) -> Result<Command, String> {
     let dir = tools_dir().ok_or(MISSING)?;
     let mut c = Command::new(dir.join(name));
     c.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS).stdin(Stdio::null());
@@ -292,8 +293,8 @@ pub fn thumbnail(clip: &Path) -> Result<PathBuf, String> {
 
 /// Safety bound for a video or GIF; the window limits it to the length of the clip being edited.
 pub const MAX_MEDIA_SECONDS: f64 = 600.0;
-/// Longest sound (music, an effect) that can be put on a clip.
-pub const MAX_AUDIO_SECONDS: f64 = 600.0;
+/// Safety bound for one sound (music, an effect): four hours, far past any clip.
+pub const MAX_AUDIO_SECONDS: f64 = 14_400.0;
 
 /// Where imported media (and its preview copies) is kept.
 pub fn media_dir() -> PathBuf {
@@ -457,7 +458,7 @@ pub fn finish_media(path: &str, start: f64, end: f64) -> Result<MediaInfo, Strin
     } else {
         let p = file.with_extension("preview.webm");
         let mut cmd = tool("ffmpeg.exe")?;
-        cmd.args(["-y", "-v", "error", "-i"]).arg(&file);
+        cmd.args(["-y", "-v", "error"]).args(decode_opts(&file)).arg("-i").arg(&file);
         cmd.args(["-vf", "scale='min(640,iw)':-2,format=yuva420p", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "1M"]);
         if staged.has_audio && kind != "gif" {
             cmd.args(["-c:a", "libopus", "-b:a", "96k"]);
@@ -479,6 +480,169 @@ pub fn finish_media(path: &str, start: f64, end: f64) -> Result<MediaInfo, Strin
         height: staged.height,
         has_audio: staged.has_audio && kind != "gif",
     })
+}
+
+/// Input options that keep a WebM's see-through background: FFmpeg's own VP9 decoder drops it, libvpx's keeps it.
+fn decode_opts(path: &Path) -> Vec<&'static str> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("webm")) {
+        return Vec::new();
+    }
+    let codec = tool("ffprobe.exe").ok().and_then(|mut c| {
+        c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]).arg(path).output().ok()
+    });
+    match codec {
+        Some(o) if String::from_utf8_lossy(&o.stdout).trim() == "vp9" => vec!["-c:v", "libvpx-vp9"],
+        _ => Vec::new(),
+    }
+}
+
+/// The longest side a see-through video is made at, and its top frame rate: the clearing runs on every frame, so a
+/// bigger or faster picture would take far longer for little gain on a cut-out laid over another video.
+const BG_MAX_SIDE: f64 = 1280.0;
+const BG_MAX_FPS: f64 = 30.0;
+/// The window's preview is at most this wide; "trim" and "smooth" pixels are in preview pixels and scale up to the video.
+const BG_PREVIEW_SIDE: f64 = 560.0;
+const BG_EDGE_MAX: f64 = 12.0;
+
+/// Makes the background of a video or GIF in the media folder see-through and stores it as a new file the editor can
+/// use like any other added video. Every frame is cleared like the picture in the window (a wall shading from dark to light
+/// goes whole, a real edge stays). `color` None = the colours along the first frame's border.
+///
+/// With `smart` the cut-out net (`bgml`) finds the subject frame by frame instead (`soft` then sets how hard the edge is);
+/// it fails with a plain message when the model is not downloaded yet. `progress` gets 0-1.
+pub fn remove_video_bg(path: &str, color: Option<[u8; 3]>, tol: f64, soft: f64, shrink: u32, smooth: u32, holes: bool, smart: bool, fix: Option<&bgkey::Fix>, progress: &dyn Fn(f64)) -> Result<MediaInfo, String> {
+    let src = in_media_dir(path)?;
+    let staged = probe_staged(&src)?;
+    if staged.kind == "audio" {
+        return Err("a sound has no picture to clear".into());
+    }
+    let ci = info(&src)?;
+    let (sw, sh) = (staged.width.max(2) as f64, staged.height.max(2) as f64);
+    let k = (BG_MAX_SIDE / sw.max(sh)).min(1.0);
+    let even = |v: f64| ((v * k / 2.0).round() as usize * 2).max(2);
+    let (w, h) = (even(sw), even(sh));
+    let fps = if ci.fps.is_finite() && ci.fps > 0.5 { ci.fps.min(BG_MAX_FPS) } else { BG_MAX_FPS };
+    let edge = (w.max(h) as f64 / BG_PREVIEW_SIDE).max(1.0);
+    let scaled = |px: u32| (f64::from(px) * edge).round().min(BG_EDGE_MAX) as u32;
+    let key = bgkey::Key { tol: tol as f32, soft: soft as f32, global: holes, shrink: scaled(shrink), smooth: scaled(smooth) };
+    let matter = if smart {
+        if !bgml::installed() {
+            return Err("the cut-out model isn't downloaded yet".into());
+        }
+        Some(bgml::Matter::load(&bgml::model_path())?)
+    } else {
+        None
+    };
+    let expected = (staged.duration * fps).max(1.0);
+    let mut last_matte: Option<Vec<u8>> = None;
+
+    let file = src.with_file_name(format!("{}.bgless.webm", stamp()));
+    let with_audio = staged.has_audio && staged.kind != "gif";
+    let mut dec = tool("ffmpeg.exe")?;
+    dec.args(["-v", "error"]).args(decode_opts(&src)).arg("-i").arg(&src);
+    dec.args(["-vf", &format!("fps={fps:.3},scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+    let mut dec = dec.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+    let mut enc = tool("ffmpeg.exe")?;
+    enc.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-framerate", &format!("{fps:.3}"), "-i", "-"]);
+    if with_audio {
+        enc.arg("-i").arg(&src);
+    }
+    enc.args(["-map", "0:v"]);
+    if with_audio {
+        enc.args(["-map", "1:a:0", "-c:a", "libopus", "-b:a", "128k", "-shortest"]);
+    } else {
+        enc.arg("-an");
+    }
+    enc.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "30", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-auto-alt-ref", "0"]);
+    let mut enc = enc.arg(&file).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+    let fail = |dec: &mut std::process::Child, enc: &mut std::process::Child, why: String| {
+        let _ = dec.kill();
+        let _ = enc.kill();
+        let _ = dec.wait();
+        let _ = enc.wait();
+        let _ = std::fs::remove_file(&file);
+        Err(why)
+    };
+
+    let mut input = dec.stdout.take().ok_or("couldn't read the video")?;
+    let mut output = enc.stdin.take().ok_or("couldn't save the video")?;
+    let mut frame = vec![0u8; w * h * 4];
+    let mut original: Vec<u8> = Vec::new();
+    let mut palette: Option<Vec<[u8; 3]>> = None;
+    let mut frames = 0usize;
+    loop {
+        match read_frame(&mut input, &mut frame) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => return fail(&mut dec, &mut enc, format!("couldn't read the video: {e}")),
+        }
+        if let Some(f) = fix {
+            if f.data.iter().any(|v| *v > 0) {
+                original.clear();
+                original.extend_from_slice(&frame);
+            }
+        }
+        if let Some(m) = &matter {
+            let mut matte = match m.matte(&frame, w, h) {
+                Ok(v) => v,
+                Err(e) => return fail(&mut dec, &mut enc, e),
+            };
+            // Blend with the last frame's matte so the edge doesn't shimmer from one frame to the next.
+            if let Some(prev) = &last_matte {
+                for (a, b) in matte.iter_mut().zip(prev) {
+                    *a = ((u16::from(*a) * 3 + u16::from(*b) * 2) / 5) as u8;
+                }
+            }
+            bgml::apply(&mut frame, &matte, 1.0 - key.soft);
+            if key.shrink > 0 || key.smooth > 0 {
+                bgkey::refine_alpha(&mut frame, w, h, key.shrink, key.smooth);
+            }
+            last_matte = Some(matte);
+        } else {
+            let pal = palette.get_or_insert_with(|| color.map(|c| vec![c]).unwrap_or_else(|| bgkey::border_palette(&frame, w, h)));
+            bgkey::key_frame(&mut frame, w, h, pal, &key);
+        }
+        if let (Some(f), false) = (fix, original.is_empty()) {
+            bgkey::apply_fix(&mut frame, &original, w, h, f);
+        }
+        if let Err(e) = std::io::Write::write_all(&mut output, &frame) {
+            let said = enc.stderr.take().map(|mut s| { let mut t = String::new(); let _ = s.read_to_string(&mut t); t }).unwrap_or_default();
+            return fail(&mut dec, &mut enc, format!("couldn't save the video: {e} {}", said.lines().last().unwrap_or("")));
+        }
+        frames += 1;
+        progress((frames as f64 / expected).min(0.99));
+    }
+    drop(output);
+    let _ = dec.wait();
+    let said = enc.stderr.take().map(|mut s| { let mut t = String::new(); let _ = s.read_to_string(&mut t); t }).unwrap_or_default();
+    let ok = enc.wait().map(|s| s.success()).unwrap_or(false);
+    if !ok || frames == 0 {
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("couldn't clear the background: {}", said.lines().last().unwrap_or("no picture found")));
+    }
+    let name = file.to_string_lossy().into_owned();
+    Ok(MediaInfo {
+        path: name.clone(),
+        proxy: name,
+        kind: "video".into(),
+        duration: staged.duration,
+        width: w as u32,
+        height: h as u32,
+        has_audio: with_audio,
+    })
+}
+
+/// Fills `buf` with the next picture; false when the video has ended.
+fn read_frame(input: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = input.read(&mut buf[got..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        got += n;
+    }
+    Ok(true)
 }
 
 /// What a file in the media folder is: video, GIF or sound, how long, how big.
@@ -541,6 +705,26 @@ pub struct MediaOverlay {
     /// Picture opacity 0-1 (`None` = solid).
     #[serde(default)]
     pub opacity: Option<f64>,
+    /// Where it glides while it shows (glued to a tracked spot): [seconds, x shift, y shift] with shifts as
+    /// fractions of the picture size, seconds in the clip like `start`. Empty = stays put.
+    #[serde(default)]
+    pub glide: Vec<[f64; 3]>,
+    /// Its start / end animation as keys (same as a picture's); the glide is then folded into the keys.
+    #[serde(default)]
+    pub fx: crate::animfx::Fx,
+}
+
+/// The overlay's x / y: fixed numbers, or time expressions when the item follows a tracked spot.
+fn follow_exprs(path: &[[f64; 3]], x: i64, y: i64, cw: u32, ch: u32) -> (String, String) {
+    if path.is_empty() {
+        return (x.to_string(), y.to_string());
+    }
+    let ex: Vec<(f64, f64)> = path.iter().map(|p| (p[0], x as f64 + p[1] * cw as f64)).collect();
+    let ey: Vec<(f64, f64)> = path.iter().map(|p| (p[0], y as f64 + p[2] * ch as f64)).collect();
+    (
+        format!("'{}'", crate::animfx::line_expr(&ex, "t")),
+        format!("'{}'", crate::animfx::line_expr(&ey, "t")),
+    )
 }
 
 #[derive(Deserialize)]
@@ -592,6 +776,80 @@ pub struct ExportRequest {
     /// one is black + silence). Empty: the export ends with the clip.
     #[serde(default)]
     pub extras: Vec<Extra>,
+    /// Blur / mosaic / spotlight patches over the picture (under text, images and videos), each for a while.
+    #[serde(default)]
+    pub censors: Vec<Censor>,
+}
+
+/// A patch of the picture that is blurred, pixelated, or lit while the rest is dimmed.
+#[derive(Deserialize, Debug, Clone)]
+pub struct Censor {
+    /// "blur", "mosaic" or "spotlight".
+    pub mode: String,
+    /// Seconds into the (edited) clip, like overlays.
+    pub start: f64,
+    pub end: f64,
+    /// Centre and size as fractions of the picture's width / height.
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// 0-1, how strong (blur radius, mosaic block size, how dark the rest gets).
+    #[serde(default = "Censor::default_amount")]
+    pub amount: f64,
+    /// Where the patch glides while it shows, like `MediaOverlay::glide`.
+    #[serde(default)]
+    pub glide: Vec<[f64; 3]>,
+}
+
+impl Censor {
+    fn default_amount() -> f64 {
+        0.6
+    }
+}
+
+/// The graph pieces that put one censor patch on `last` (label without brackets) as `next`.
+fn censor_filters(c: &Censor, k: usize, last: &str, next: &str, cw: u32, ch: u32) -> Result<Vec<String>, String> {
+    if !matches!(c.mode.as_str(), "blur" | "mosaic" | "spotlight" | "box") {
+        return Err(format!("unknown cover-up type '{}'", c.mode));
+    }
+    let amount = c.amount.clamp(0.0, 1.0);
+    let w = ((c.w.clamp(0.01, 1.0) * cw as f64).round() as u32).clamp(2, cw) & !1;
+    let h = ((c.h.clamp(0.01, 1.0) * ch as f64).round() as u32).clamp(2, ch) & !1;
+    let max_x = (cw - w) as f64;
+    let max_y = (ch - h) as f64;
+    // Top-left corner, kept inside the picture even when the glide takes it near an edge.
+    let corner = |centre: f64, size: u32, span: f64, total: u32, pick: usize| -> Vec<(f64, f64)> {
+        let at = |shift: f64| (((centre + shift) * total as f64 - size as f64 / 2.0).clamp(0.0, span)).round();
+        if c.glide.is_empty() { vec![(0.0, at(0.0))] } else { c.glide.iter().map(|g| (g[0], at(g[pick]))).collect() }
+    };
+    let xe = crate::animfx::line_expr(&corner(c.x, w, max_x, cw, 1), "t");
+    let ye = crate::animfx::line_expr(&corner(c.y, h, max_y, ch, 2), "t");
+    let on = format!("between(t,{:.3},{:.3})", c.start.max(0.0), c.end.max(0.0));
+    let (a, b, p) = (format!("cb{k}a"), format!("cb{k}b"), format!("cp{k}"));
+    let patch = match c.mode.as_str() {
+        "blur" => {
+            let r = (4.0 + amount * 36.0) as u32;
+            format!("[{b}]crop={w}:{h}:x='{xe}':y='{ye}',gblur=sigma={r}:steps=2,format=yuv420p[{p}]")
+        }
+        "mosaic" => {
+            let cell = (6.0 + amount * 42.0) as u32;
+            format!("[{b}]crop={w}:{h}:x='{xe}':y='{ye}',scale={}:{},scale={w}:{h}:flags=neighbor,format=yuv420p[{p}]", (w / cell).max(2), (h / cell).max(2))
+        }
+        "box" => format!("[{b}]crop={w}:{h}:x='{xe}':y='{ye}',drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill,format=yuv420p[{p}]"),
+        _ => format!("[{b}]crop={w}:{h}:x='{xe}':y='{ye}',format=yuv420p[{p}]"),
+    };
+    let base = if c.mode == "spotlight" {
+        format!("[{a}]eq=brightness={:.3}:enable='{on}'[{a}d]", -0.15 - amount * 0.6)
+    } else {
+        format!("[{a}]null[{a}d]")
+    };
+    Ok(vec![
+        format!("[{last}]split[{a}][{b}]"),
+        base,
+        patch,
+        format!("[{a}d][{p}]overlay=x='{xe}':y='{ye}':enable='{on}'[{next}]"),
+    ])
 }
 
 /// A video added after the clip (from `import_media`, so inside the media folder).
@@ -647,6 +905,19 @@ fn extras_filters(extras: &[Extra], first_input: usize, video: &str, audio: Opti
     });
     f.push("[mv][ma][vtl][atl]concat=n=2:v=1:a=1[vx][ax]".to_string());
     (f, body + tail)
+}
+
+/// A short name for an import inside `work` (a hard link, so nothing is copied), so
+/// hundreds of inputs stay under the Windows command-line limit. Falls back to the full path.
+fn short_name(work: &Path, n: usize, path: &Path) -> PathBuf {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    let name = format!("m{n}.{ext}");
+    let link = work.join(&name);
+    if std::fs::hard_link(path, &link).is_ok() {
+        PathBuf::from(name)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Longest filter graph passed on the command line (Windows allows ~32 000 characters in all).
@@ -717,10 +988,19 @@ pub struct Section {
     /// A freeze frame: the picture at `start` held for `end - start` seconds, in silence.
     #[serde(default)]
     pub freeze: bool,
+    /// Play this part backwards (picture and sound). Needs the whole part in memory, so it is capped at `MAX_REVERSE`.
+    #[serde(default)]
+    pub reverse: bool,
+    /// This part's own per-track volumes (percent, one per sound track) when its clip has its own source mix;
+    /// None: the export-wide `volumes`.
+    #[serde(default)]
+    pub tracks: Option<Vec<i32>>,
 }
 
 /// Longest freeze frame, seconds.
 const MAX_FREEZE: f64 = 60.0;
+/// Longest part that can be reversed, seconds: ffmpeg's `reverse` holds every frame of the part in memory.
+const MAX_REVERSE: f64 = 8.0;
 
 fn unit_volume() -> f64 { 1.0 }
 fn half() -> f64 { 0.5 }
@@ -737,6 +1017,9 @@ pub struct Look {
     pub sat: f64,
     #[serde(default)]
     pub hue: f64,
+    /// Dark corners, 0 (none) to 1 (strong).
+    #[serde(default)]
+    pub vig: f64,
 }
 
 impl Look {
@@ -753,6 +1036,12 @@ impl Look {
         }
         if h.abs() > 0.5 {
             f.push_str(&format!(",hue=h={h:.1}"));
+        }
+        let v = self.vig.clamp(0.0, 1.0);
+        if v > 1e-3 {
+            // ffmpeg's lens angle: smaller = darker corners. 1.0 -> PI/8, tiny -> near PI/2.
+            let angle = std::f64::consts::FRAC_PI_2 - v * (std::f64::consts::FRAC_PI_2 - std::f64::consts::FRAC_PI_8);
+            f.push_str(&format!(",vignette=a={angle:.4}:eval=init"));
         }
         if !f.is_empty() {
             f.push_str(",format=yuv420p");
@@ -789,6 +1078,8 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
             let start = (c.start - req.start).clamp(0.0, length);
             // A freeze frame keeps its own length; it is not cut off at the end of the clip.
             let end = if c.freeze { start + (c.end - c.start).clamp(0.0, MAX_FREEZE) } else { (c.end - req.start).clamp(0.0, length) };
+            let reverse = c.reverse && !c.freeze;
+            let end = if reverse { end.min(start + MAX_REVERSE) } else { end };
             Section {
             start,
             end,
@@ -801,6 +1092,8 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
             zy: c.zy.clamp(0.0, 1.0),
             look: c.look,
             freeze: c.freeze,
+            reverse,
+            tracks: c.tracks.as_ref().map(|t| t.iter().map(|v| (*v).clamp(-200, 200)).collect()),
             }
         })
         .filter(|c| c.end - c.start > 0.05)
@@ -814,13 +1107,56 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
         && v[0].gap < 0.05
         && v[0].fx.keys.is_empty()
         && v[0].look.is_none()
-        && !v[0].freeze;
+        && !v[0].freeze
+        && !v[0].reverse
+        && v[0].tracks.is_none();
     if v.is_empty() || plain { None } else { Some(v) }
 }
 
 /// Filters that cut `video` (and `audio`) into the sections, apply speed and
 /// zoom, and join them. Returns the filters and the new video/audio labels.
 fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u32, ch: u32, fps: u32) -> (Vec<String>, String, Option<String>) {
+    section_filters_with(sections, video, audio, None, cw, ch, fps)
+}
+
+/// Per-section sound mixes from the raw tracks, for parts whose clips each have their own source volumes.
+/// Returns the graph lines and one output label per section (`sa0`, `sa1`, ...). A part with every track off
+/// still gets a (silent) stream so its picture keeps its length.
+fn section_mixes(sections: &[Section], global: &[i32], track_count: usize) -> (Vec<String>, Vec<String>) {
+    let active: Vec<Vec<(usize, i32)>> = sections
+        .iter()
+        .map(|c| {
+            let vols = c.tracks.as_deref().unwrap_or(global);
+            let on: Vec<(usize, i32)> = vols.iter().enumerate().filter(|(i, v)| **v != 0 && *i < track_count).map(|(i, v)| (i, *v)).collect();
+            if on.is_empty() { vec![(0, 0)] } else { on }
+        })
+        .collect();
+    let mut f = Vec::new();
+    let mut taken = vec![0usize; track_count];
+    for i in 0..track_count {
+        let users = active.iter().filter(|a| a.iter().any(|(t, _)| *t == i)).count();
+        if users > 1 {
+            f.push(format!("[0:a:{i}]asplit={users}{}", (0..users).map(|k| format!("[t{i}_{k}]")).collect::<String>()));
+        }
+    }
+    let mut outs = Vec::new();
+    for (s, on) in active.iter().enumerate() {
+        let mut labels = String::new();
+        for (i, v) in on {
+            let users = active.iter().filter(|a| a.iter().any(|(t, _)| t == i)).count();
+            let src = if users > 1 { let k = taken[*i]; taken[*i] += 1; format!("t{i}_{k}") } else { format!("0:a:{i}") };
+            f.push(format!("[{src}]volume={:.2}[s{s}t{i}]", *v as f32 / 100.0));
+            labels.push_str(&format!("[s{s}t{i}]"));
+        }
+        let loud = on.len() > 1 || on.iter().any(|(_, v)| v.abs() > 100);
+        let mix = if on.len() > 1 { format!("{labels}amix=inputs={}:normalize=0:duration=longest", on.len()) } else { format!("{labels}anull") };
+        f.push(format!("{mix}{}[sa{s}]", if loud { ",alimiter=limit=0.97:level=false" } else { "" }));
+        outs.push(format!("sa{s}"));
+    }
+    (f, outs)
+}
+
+fn section_filters_with(sections: &[Section], video: &str, audio: Option<&str>, per: Option<&[String]>, cw: u32, ch: u32, fps: u32) -> (Vec<String>, String, Option<String>) {
     let n = sections.len();
     let mut f = Vec::new();
     let vin: Vec<String> = if n == 1 {
@@ -829,14 +1165,14 @@ fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u
         f.push(format!("[{video}]split={n}{}", (0..n).map(|i| format!("[sv{i}]")).collect::<String>()));
         (0..n).map(|i| format!("sv{i}")).collect()
     };
-    let ain: Option<Vec<String>> = audio.map(|a| {
+    let ain: Option<Vec<String>> = if let Some(p) = per { Some(p.to_vec()) } else { audio.map(|a| {
         if n == 1 {
             vec![a.to_string()]
         } else {
             f.push(format!("[{a}]asplit={n}{}", (0..n).map(|i| format!("[sa{i}]")).collect::<String>()));
             (0..n).map(|i| format!("sa{i}")).collect()
         }
-    });
+    }) };
     let mut joined = String::new();
     let any_gap = sections.iter().any(|c| c.gap >= 0.05 || c.freeze);
     let segs = n + sections.iter().filter(|c| c.gap >= 0.05).count();
@@ -866,8 +1202,9 @@ fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u
             ));
         } else {
             f.push(format!(
-                "[{}]trim=start={:.3}:end={:.3},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1{look}{}[pv{i}]",
-                vin[i], c.start, c.end, c.speed, crate::animfx::fx_filter(&c.fx, cw, ch, fps)
+                "[{}]trim=start={:.3}:end={:.3}{rev},setpts=(PTS-STARTPTS)/{:.4}{zoom},setsar=1{look}{}[pv{i}]",
+                vin[i], c.start, c.end, c.speed, crate::animfx::fx_filter(&c.fx, cw, ch, fps),
+                rev = if c.reverse { ",reverse" } else { "" }
             ));
         }
         joined.push_str(&format!("[pv{i}]"));
@@ -881,6 +1218,7 @@ fn section_filters(sections: &[Section], video: &str, audio: Option<&str>, cw: u
         } else if let Some(ain) = &ain {
             let tempo = tempo_chain(c.speed);
             let tempo = if tempo.is_empty() { String::new() } else { format!(",{tempo}") };
+            let tempo = if c.reverse { format!(",areverse{tempo}") } else { tempo };
             let tempo = if (c.volume - 1.0).abs() > 1e-6 { format!("{tempo},volume={:.3}", c.volume) } else { tempo };
             let tempo = if any_gap { format!("{tempo},aresample=48000,aformat=channel_layouts=stereo") } else { tempo };
             f.push(format!("[{}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS{tempo}[pa{i}]", ain[i], c.start, c.end));
@@ -1122,6 +1460,7 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
     let mut graph = vec!["[0:v]setpts=PTS-STARTPTS[v0]".to_string()];
     let mut last = "v0".to_string();
     let mut layer = 0;
+    let ofps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
     let mut media_audio: Vec<String> = Vec::new();
     let (cw, ch) = clip_size(src)?;
     let media_root = media_dir().canonicalize().ok();
@@ -1136,7 +1475,10 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
         .map(|(i, v)| (i, (*v).clamp(-200, 200)))
         .collect();
     let mut audio_out: Option<String> = None;
-    if !gif && !active.is_empty() {
+    let kept = kept_sections(req, length);
+    // Clips with their own source volumes: each part is mixed from the raw tracks instead of cutting one global mix.
+    let own = !gif && track_count > 0 && kept.as_ref().is_some_and(|s| s.iter().any(|c| c.tracks.is_some()));
+    if !gif && !active.is_empty() && !own {
         let mut labels = String::new();
         for (i, v) in &active {
             graph.push(format!("[0:a:{i}]volume={:.2}[a{i}]", *v as f32 / 100.0));
@@ -1158,14 +1500,33 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
     // this (videos, text, images, sounds) is placed in the finished timeline,
     // exactly where the editor shows it.
     let mut out_length = length;
-    if let Some(secs) = kept_sections(req, length) {
+    if let Some(secs) = kept {
         out_length = secs.iter().map(|c| (c.end - c.start) / c.speed + c.gap).sum::<f64>().max(0.1);
-        let (filters, v, a) = section_filters(&secs, &last, audio_out.as_deref(), cw, ch, info(src)?.fps.round().clamp(1.0, 120.0) as u32);
+        let fps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
+        // Clips with their own source volumes: each part is mixed from the raw tracks instead of cutting the one global mix.
+        let (filters, v, a) = if own {
+            let (mix, outs) = section_mixes(&secs, &req.volumes, track_count);
+            graph.extend(mix);
+            section_filters_with(&secs, &last, None, Some(&outs), cw, ch, fps)
+        } else {
+            section_filters(&secs, &last, audio_out.as_deref(), cw, ch, fps)
+        };
         graph.extend(filters);
         last = v;
         if a.is_some() {
             audio_out = a;
         }
+    }
+
+    // Cover-ups (blur, mosaic, spotlight) sit right on the picture, under everything laid on top.
+    for (k, c) in req.censors.iter().enumerate() {
+        if c.end <= 0.0 || c.start >= out_length {
+            continue;
+        }
+        layer += 1;
+        let next = format!("v{layer}");
+        graph.extend(censor_filters(c, k, &last, &next, cw, ch)?);
+        last = next;
     }
 
     // Videos, GIFs, text and images, back to front by their place in the stack (ties: videos under the rest).
@@ -1179,27 +1540,28 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
             let png = base64::engine::general_purpose::STANDARD
                 .decode(c.png.as_bytes())
                 .map_err(|_| "a caption image was damaged")?;
-            let file = work.join(format!("caption{i}.png"));
+            let name = format!("caption{i}.png");
+            let file = work.join(&name);
             std::fs::write(&file, png).map_err(|e| e.to_string())?;
             let (a, b) = (c.start.max(0.0), c.end.max(0.0));
-            let ofps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
             let moving = crate::animfx::overlay_filter(&c.fx, cw, ch, ofps);
-            // A moving picture is a looped still that lasts as long as it is shown.
-            let opts = if moving.is_some() {
-                ["-loop", "1", "-framerate", &ofps.to_string(), "-t", &format!("{:.3}", (b - a).max(0.04))].map(String::from).to_vec()
-            } else {
-                Vec::new()
-            };
-            inputs.push((opts, file));
-            let k = inputs.len();
             layer += 1;
             let next = format!("v{layer}");
             let src_label = match moving {
                 Some(chain) => {
+                    // A moving picture is a looped still that lasts as long as it is shown.
+                    let opts = ["-loop", "1", "-framerate", &ofps.to_string(), "-t", &format!("{:.3}", (b - a).max(0.04))].map(String::from).to_vec();
+                    inputs.push((opts, PathBuf::from(&name)));
+                    let k = inputs.len();
                     graph.push(format!("[{k}:v]{chain},setpts=PTS-STARTPTS+{a:.3}/TB[ov{k}]"));
                     format!("[ov{k}]")
                 }
-                None => format!("[{k}:v]"),
+                None => {
+                    // Still pictures are read by the graph itself (the file name is relative to `work`),
+                    // so any number of them adds nothing to the command line.
+                    graph.push(format!("movie={name}[cp{i}]"));
+                    format!("[cp{i}]")
+                }
             };
             graph.push(format!("[{last}]{src_label}overlay=0:0:enable='between(t,{a:.3},{b:.3})'[{next}]"));
             last = next;
@@ -1228,7 +1590,8 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
             opts.extend(["-ss".into(), format!("{:.3}", m.offset)]);
         }
         opts.extend(["-t".into(), format!("{span:.3}")]);
-        inputs.push((opts, path));
+        opts.extend(decode_opts(&path).into_iter().map(String::from));
+        inputs.push((opts, short_name(&work, inputs.len(), &path)));
         let k = inputs.len();
         let w = ((m.w * cw as f64).round() as u32).max(2) & !1;
         let h = ((w as f64 / m.aspect.max(0.01)).round() as u32).max(2) & !1;
@@ -1238,9 +1601,16 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
             layer += 1;
             let next = format!("v{layer}");
             let alpha = m.opacity.filter(|o| *o < 0.999).map(|o| format!(",colorchannelmixer=aa={:.3}", o.clamp(0.0, 1.0))).unwrap_or_default();
-            graph.push(format!("[{k}:v]scale={w}:{h},format=rgba{alpha},setpts=PTS-STARTPTS+{a:.3}/TB[m{k}]"));
+            // An animated video sits on a see-through canvas the size of the picture, so the same move and fade as a picture's applies.
+            let moving = crate::animfx::overlay_filter(&crate::animfx::Fx { keys: m.fx.keys.clone(), pivot: Some([m.x, m.y]) }, cw, ch, ofps);
+            let (x, y, glide) = if moving.is_some() { (0, 0, &[][..]) } else { (x, y, &m.glide[..]) };
+            match &moving {
+                Some(chain) => graph.push(format!("[{k}:v]scale={w}:{h},format=rgba{alpha},pad={cw}:{ch}:{}:{}:color=black@0,{chain},setpts=PTS-STARTPTS+{a:.3}/TB[m{k}]", (m.x * cw as f64 - w as f64 / 2.0).round() as i64, (m.y * ch as f64 - h as f64 / 2.0).round() as i64)),
+                None => graph.push(format!("[{k}:v]scale={w}:{h},format=rgba{alpha},setpts=PTS-STARTPTS+{a:.3}/TB[m{k}]")),
+            }
+            let (xe, ye) = follow_exprs(glide, x, y, cw, ch);
             graph.push(format!(
-                "[{last}][m{k}]overlay=x={x}:y={y}:eof_action=pass:enable='between(t,{:.3},{b:.3})'[{next}]",
+                "[{last}][m{k}]overlay=x={xe}:y={ye}:eof_action=pass:enable='between(t,{:.3},{b:.3})'[{next}]",
                 a.max(0.0)
             ));
             last = next;
@@ -1275,7 +1645,7 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
             if !inside {
                 return Err("a video added to the timeline couldn't be found; add it again".into());
             }
-            inputs.push((Vec::new(), path));
+            inputs.push((Vec::new(), short_name(&work, inputs.len(), &path)));
         }
         let fps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
         let first = inputs.len() - req.extras.len() + 1; // +1: the clip itself is input 0
@@ -1326,8 +1696,11 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
     let kind = if gif { "gif" } else if mp3 { "mp3" } else { "mp4" };
     for enc in encoders {
         let mut cmd = tool("ffmpeg.exe")?;
+        // Short relative input names and `movie=` pictures keep the command line small
+        // however many items are on the timeline; they resolve against `work`.
+        cmd.current_dir(&work);
         cmd.args(["-y", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1"]);
-        cmd.args(["-ss", &format!("{:.3}", req.start), "-t", &format!("{length:.3}"), "-i"]).arg(src);
+        cmd.args(["-ss", &format!("{:.3}", req.start), "-t", &format!("{length:.3}"), "-i"]).arg(std::path::absolute(src).unwrap_or_else(|_| src.to_path_buf()));
         for (opts, path) in &inputs {
             cmd.args(opts).arg("-i").arg(path);
         }
@@ -1348,7 +1721,7 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
             }
             cmd.args(["-movflags", "+faststart"]);
         }
-        cmd.arg(&partial);
+        cmd.arg(std::path::absolute(&partial).unwrap_or_else(|_| partial.clone()));
         if mp3 {
             // The picture graph still has to end somewhere; nothing is encoded from it.
             cmd.args(["-t", &format!("{out_length:.3}"), "-map", "[vout]", "-f", "null", "-"]);
@@ -1806,6 +2179,74 @@ pub fn repair(src: &Path) -> Result<Repaired, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn censor_graph_names_each_mode_and_rejects_unknown_ones() {
+        use super::{censor_filters, Censor};
+        let mk = |mode: &str| Censor { mode: mode.into(), start: 1.0, end: 2.0, x: 0.5, y: 0.5, w: 0.2, h: 0.2, amount: 0.5, glide: vec![] };
+        let blur = censor_filters(&mk("blur"), 0, "v0", "v1", 1280, 720).unwrap().join(";");
+        assert!(blur.contains("gblur") && blur.contains("[v1]") && blur.contains("between(t,1.000,2.000)"), "{blur}");
+        let mosaic = censor_filters(&mk("mosaic"), 1, "v0", "v1", 1280, 720).unwrap().join(";");
+        assert!(mosaic.contains("flags=neighbor"), "{mosaic}");
+        let spot = censor_filters(&mk("spotlight"), 2, "v0", "v1", 1280, 720).unwrap().join(";");
+        assert!(spot.contains("eq=brightness=-"), "{spot}");
+        let boxed = censor_filters(&mk("box"), 3, "v0", "v1", 1280, 720).unwrap().join(";");
+        assert!(boxed.contains("drawbox=") && boxed.contains("color=black") && boxed.contains("[v1]"), "{boxed}");
+        assert!(censor_filters(&mk("zap"), 0, "v0", "v1", 1280, 720).is_err());
+        // The patch is 256 x 144 centred: top left at (512, 288), kept inside the picture.
+        assert!(blur.contains("crop=256:144:x='(512.00000)':y='(288.00000)'"), "{blur}");
+        let mut edge = mk("blur");
+        edge.x = 0.99;
+        let e = censor_filters(&edge, 0, "v0", "v1", 1280, 720).unwrap().join(";");
+        assert!(e.contains("x='(1024.00000)'"), "kept inside the picture: {e}");
+    }
+
+    /// Runs each cover-up graph through the real FFmpeg: inside the patch the picture changes, outside it does not
+    /// (a spotlight is the other way round), and a gliding patch moves.
+    #[test]
+    fn censors_change_only_their_patch_in_a_real_render() {
+        use super::{censor_filters, tool, Censor};
+        let raw = |graph: &str, at: f64| -> Vec<u8> {
+            let out = tool("ffmpeg.exe").unwrap()
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=2", "-filter_complex", graph])
+                .args(["-map", "[out]", "-ss", &format!("{at}"), "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+                .output().expect("ffmpeg runs");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            out.stdout
+        };
+        let plain = raw("[0:v]null[out]", 1.0);
+        let diff = |a: &[u8], b: &[u8], x0: usize, x1: usize| -> usize {
+            (45..135).flat_map(|y| (x0..x1).map(move |x| y * 320 + x)).filter(|&i| a[i].abs_diff(b[i]) > 12).count()
+        };
+        for mode in ["blur", "mosaic", "spotlight", "box"] {
+            let c = Censor { mode: mode.into(), start: 0.0, end: 2.0, x: 0.25, y: 0.5, w: 0.25, h: 0.5, amount: 0.8, glide: vec![] };
+            let mut g = censor_filters(&c, 0, "v0", "v1", 320, 180).unwrap();
+            g.insert(0, "[0:v]null[v0]".into());
+            let shot = raw(&format!("{};[v1]null[out]", g.join(";")), 1.0);
+            let (inside, outside) = (diff(&plain, &shot, 40, 120), diff(&plain, &shot, 200, 320));
+            if mode == "spotlight" {
+                assert!(outside > 1000 && inside < 200, "{mode}: inside {inside}, outside {outside}");
+            } else {
+                assert!(inside > 300 && outside == 0, "{mode}: inside {inside}, outside {outside}");
+            }
+        }
+        // Glide: the patch starts left and ends right.
+        let c = Censor { mode: "blur".into(), start: 0.0, end: 2.0, x: 0.25, y: 0.5, w: 0.25, h: 0.5, amount: 0.8, glide: vec![[0.0, 0.0, 0.0], [2.0, 0.5, 0.0]] };
+        let mut g = censor_filters(&c, 0, "v0", "v1", 320, 180).unwrap();
+        g.insert(0, "[0:v]null[v0]".into());
+        let g = format!("{};[v1]null[out]", g.join(";"));
+        let late = raw(&g, 1.9);
+        let plain_late = raw("[0:v]null[out]", 1.9);
+        assert!(diff(&plain_late, &late, 200, 280) > 300 && diff(&plain_late, &late, 0, 100) == 0, "the patch should be on the right by 1.9 s");
+    }
+
+    #[test]
+    fn glide_exprs_move_with_time_and_stay_put_without_a_path() {
+        use super::follow_exprs;
+        assert_eq!(follow_exprs(&[], 10, 20, 1000, 500), ("10".to_string(), "20".to_string()));
+        let (x, y) = follow_exprs(&[[0.0, 0.0, 0.0], [2.0, 0.1, 0.0]], 10, 20, 1000, 500);
+        assert!(x.starts_with("'if(lt(t,") && x.contains("110.00000"), "{x}");
+        assert_eq!(y, "'(20.00000)'");
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("archy-repair-{name}-{}", std::process::id()));
@@ -1996,8 +2437,8 @@ mod tests {
     #[test]
     fn sections_split_slow_and_zoom() {
         let secs = [
-            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
-            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
+            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
         ];
         let (f, v, a) = super::section_filters(&secs, "v3", Some("aout"), 1920, 1080, 30);
         assert_eq!((v.as_str(), a.as_deref()), ("vsec", Some("asec")));
@@ -2015,9 +2456,9 @@ mod tests {
     #[test]
     fn a_freeze_frame_holds_one_picture_in_silence() {
         let secs = [
-            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
-            Section { start: 2.0, end: 7.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, look: None },
-            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
+            Section { start: 2.0, end: 7.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, reverse: false, look: None, tracks: None },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1920, 1080, 30);
         let hold = f.iter().find(|l| l.contains("tpad=stop_mode=clone")).expect("freeze filter");
@@ -2030,30 +2471,59 @@ mod tests {
     #[test]
     fn a_freeze_frame_keeps_its_length_past_the_end_of_the_clip() {
         let req = ExportRequest {
-            sections: vec![Section { start: 9.0, end: 14.0, speed: 3.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, look: None }],
+            sections: vec![Section { start: 9.0, end: 14.0, speed: 3.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, reverse: false, look: None, tracks: None }],
             path: String::new(), start: 0.0, end: 10.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
-            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, extras: Vec::new(),
+            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, extras: Vec::new(), censors: Vec::new(),
         };
         let v = super::kept_sections(&req, 10.0).expect("a freeze is never plain");
         assert!((v[0].end - v[0].start - 5.0).abs() < 1e-9 && (v[0].speed - 1.0).abs() < 1e-9);
     }
 
     #[test]
+    fn a_reversed_part_reverses_picture_and_sound_and_is_capped() {
+        let sec = |end: f64, reverse: bool| Section { start: 0.0, end, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse, look: None, tracks: None };
+        let (f, _, _) = super::section_filters(&[sec(3.0, true)], "v0", Some("a0"), 1920, 1080, 30);
+        let v = f.iter().find(|l| l.ends_with("[pv0]")).unwrap();
+        assert!(v.contains("end=3.000,reverse,setpts=(PTS-STARTPTS)/2.0000"));
+        assert!(f.iter().any(|l| l.ends_with("[pa0]") && l.contains("areverse,atempo=2.0000") ));
+        let (f, _, _) = super::section_filters(&[sec(3.0, false)], "v0", Some("a0"), 1920, 1080, 30);
+        assert!(!f.iter().any(|l| l.contains("reverse")), "off state adds nothing");
+        let req = ExportRequest {
+            sections: vec![sec(60.0, true)],
+            path: String::new(), start: 0.0, end: 100.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
+            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, extras: Vec::new(), censors: Vec::new(),
+        };
+        let kept = super::kept_sections(&req, 100.0).unwrap();
+        assert!((kept[0].end - 8.0).abs() < 1e-9 && kept[0].reverse);
+    }
+
+    #[test]
+    fn vignette_only_appears_when_set_and_gets_darker_with_more() {
+        let none = super::Look { bri: 1.0, con: 1.0, sat: 1.0, hue: 0.0, vig: 0.0 }.filter();
+        assert!(!none.contains("vignette"));
+        let soft = super::Look { bri: 1.0, con: 1.0, sat: 1.0, hue: 0.0, vig: 0.2 }.filter();
+        let hard = super::Look { bri: 1.0, con: 1.0, sat: 1.0, hue: 0.0, vig: 1.0 }.filter();
+        assert!(soft.contains(",vignette=a=") && soft.ends_with(",format=yuv420p"));
+        let angle = |s: &str| s.split("vignette=a=").nth(1).unwrap().split(':').next().unwrap().parse::<f64>().unwrap();
+        assert!(angle(&hard) < angle(&soft));
+    }
+
+    #[test]
     fn a_neutral_look_adds_no_filters_and_a_set_one_does() {
-        assert_eq!(super::Look { bri: 1.0, con: 1.0, sat: 1.0, hue: 0.0 }.filter(), "");
-        let f = super::Look { bri: 1.0, con: 1.0, sat: 1.5, hue: 0.0 }.filter();
+        assert_eq!(super::Look { bri: 1.0, con: 1.0, sat: 1.0, hue: 0.0, vig: 0.0 }.filter(), "");
+        let f = super::Look { bri: 1.0, con: 1.0, sat: 1.5, hue: 0.0, vig: 0.0 }.filter();
         assert_eq!(f, ",format=yuv420p,eq=contrast=1.000:saturation=1.500,format=yuv420p");
-        let f = super::Look { bri: 0.8, con: 1.0, sat: 1.0, hue: 30.0 }.filter();
+        let f = super::Look { bri: 0.8, con: 1.0, sat: 1.0, hue: 30.0, vig: 0.0 }.filter();
         assert!(f.contains("colorchannelmixer=rr=0.800:gg=0.800:bb=0.800"));
         assert!(f.contains(",hue=h=30.0") && f.ends_with(",format=yuv420p"));
         // Out-of-range values are clamped.
-        assert!(super::Look { bri: 9.0, con: 1.0, sat: 1.0, hue: 0.0 }.filter().contains("rr=2.000"));
+        assert!(super::Look { bri: 9.0, con: 1.0, sat: 1.0, hue: 0.0, vig: 0.0 }.filter().contains("rr=2.000"));
     }
 
     #[test]
     fn zoom_target_moves_the_crop_and_a_look_reaches_the_section() {
         let secs = [
-            Section { start: 3.0, end: 5.0, speed: 1.0, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.0, zy: 1.0, freeze: false, look: Some(super::Look { bri: 1.0, con: 1.0, sat: 0.0, hue: 0.0 }) },
+            Section { start: 3.0, end: 5.0, speed: 1.0, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.0, zy: 1.0, freeze: false, reverse: false, look: Some(super::Look { bri: 1.0, con: 1.0, sat: 0.0, hue: 0.0, vig: 0.0 }), tracks: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v3", None, 1920, 1080, 30);
         let sec = f.iter().find(|l| l.contains("trim=start=3.000")).unwrap();
@@ -2064,8 +2534,8 @@ mod tests {
     #[test]
     fn a_gap_becomes_black_and_silence_before_its_section() {
         let secs = [
-            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
-            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v3", Some("aout"), 1280, 720, 30);
         assert!(f.iter().any(|x| x.starts_with("color=c=black:s=1280x720:r=30:d=1.500") && x.ends_with("[gv0]")));
@@ -2080,9 +2550,9 @@ mod tests {
     fn sections_keep_the_given_order_and_allow_repeats() {
         // Rearranged parts: later footage first, and one part used twice.
         let secs = [
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
-            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
+            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
         ];
         let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1280, 720, 30);
         assert!(f.iter().any(|l| l.contains("trim=start=4.000:end=6.000")));
@@ -2137,6 +2607,31 @@ mod tests {
 /// default: the newest one in the clips folder).
 #[cfg(test)]
 mod export_tests {
+    #[test]
+    fn per_clip_source_volumes_mix_each_part_from_the_raw_tracks() {
+        let sec = |tracks: Option<Vec<i32>>| Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks };
+        // part 0 hears Game only, part 1 hears Game at half and Mic; track 2 is off in both
+        let secs = [sec(Some(vec![100, 0, 0])), sec(Some(vec![50, 100, 0]))];
+        let (f, outs) = super::section_mixes(&secs, &[100, 100, 100], 3);
+        assert_eq!(outs, vec!["sa0", "sa1"]);
+        let g = f.join(";");
+        assert!(g.contains("[0:a:0]asplit=2[t0_0][t0_1]"), "{g}");
+        assert!(!g.contains("[0:a:2]"), "{g}");
+        assert!(g.contains("[t0_0]volume=1.00[s0t0]"), "{g}");
+        assert!(g.contains("[t0_1]volume=0.50[s1t0]"), "{g}");
+        assert!(g.contains("[0:a:1]volume=1.00[s1t1]"), "{g}");   // used by one part only: no split
+        // a part with no sound on still gets a stream so its picture keeps its length
+        let (f, outs) = super::section_mixes(&[sec(Some(vec![0, 0, 0]))], &[100, 100, 100], 3);
+        assert_eq!(outs, vec!["sa0"]);
+        assert!(f.join(";").contains("volume=0.00"));
+        // a part without its own tracks follows the export-wide volumes
+        let (f, _) = super::section_mixes(&[sec(None)], &[0, 100], 2);
+        assert!(f.join(";").contains("[0:a:1]volume=1.00[s0t1]"));
+        let per = vec!["sa0".to_string(), "sa1".to_string()];
+        let (fl, _, a) = super::section_filters_with(&secs, "v0", None, Some(&per), 640, 360, 30);
+        assert!(a.is_some() && fl.join(";").contains("[sa0]") && !fl.join(";").contains("asplit"));
+    }
+
     use super::*;
     use base64::Engine as _;
 
@@ -2196,10 +2691,10 @@ mod export_tests {
             .arg(&src)
             .status();
         if !ok.is_ok_and(|s| s.success()) { println!("skipped: FFmpeg could not make the test clip"); return }
-        let part = |start: f64, end: f64, freeze: bool| Section { start, end, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze, look: None };
+        let part = |start: f64, end: f64, freeze: bool| Section { start, end, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze, reverse: false, look: None, tracks: None };
         let req = ExportRequest {
             path: String::new(), start: 0.0, end: 6.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
-            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, extras: Vec::new(),
+            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, extras: Vec::new(), censors: Vec::new(),
             // 1 s as is, a 2 s hold of the picture at 1 s, then 1 s more: 4 s in all.
             sections: vec![part(0.0, 1.0, false), part(1.0, 3.0, true), part(1.0, 2.0, false)],
         };
@@ -2258,7 +2753,7 @@ mod export_tests {
         };
         let only = std::env::var("ARCHY_ANIM_ONLY").unwrap_or_default();
         let mut req = ExportRequest {
-            path: String::new(),
+            path: String::new(), censors: Vec::new(),
             start: 0.0,
             end: 8.0,
             volumes: vec![100],
@@ -2271,8 +2766,8 @@ mod export_tests {
             media: Vec::new(),
             crop: None,
             sections: vec![
-                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, look: None },
-                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, look: None },
+                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
+                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
             ],
             extras: vec![Extra {
                 path: imp,
@@ -2369,7 +2864,7 @@ mod export_tests {
             media: Vec::new(),
             crop: None,
             sections: Vec::new(),
-            extras: Vec::new(),
+            extras: Vec::new(), censors: Vec::new(),
         };
         let last = std::cell::Cell::new(0.0);
         let mp4 = export(&src, &req, &|p| last.set(p)).unwrap();
@@ -2390,8 +2885,8 @@ mod export_tests {
         // Split + slow motion + zoom: 1.5 s as is, then 2 s at half speed (4 s): 5.5 s.
         req.crop = None;
         req.sections = vec![
-            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
-            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, look: None },
+            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
+            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None },
         ];
         let cut = export(&src, &req, &|_| {}).unwrap();
         let c = info(&cut).unwrap();
@@ -2425,7 +2920,7 @@ mod export_tests {
         assert!(long.kind == "video" && long.duration > 24.0 && long.limit == MAX_MEDIA_SECONDS);
         let cut = finish_media(&long.path, 3.0, 13.0).unwrap();
         assert!((info(Path::new(&cut.path)).unwrap().duration - 10.0).abs() < 0.3);
-        // A song: an MP3 with cover art is still a sound, trimmed to 600 s at most.
+        // A song: an MP3 with cover art is still a sound, a 650 s song is fine whole (no per-sound cap beyond a 4 h safety bound).
         let song = work.join("song.mp3");
         let raw = work.join("raw.mp3");
         let cover = work.join("cover.jpg");
@@ -2435,7 +2930,7 @@ mod export_tests {
         let staged_song = stage_media("song.mp3", &std::fs::read(&song).unwrap()).unwrap();
         assert_eq!(staged_song.kind, "audio", "cover art must not make it a video");
         let whole = finish_media(&staged_song.path, 0.0, 650.0);
-        assert!(whole.as_ref().err().is_some_and(|e| e.contains("at most 600")), "duration {} -> {:?}", staged_song.duration, whole);
+        assert!(whole.is_ok(), "a 650 s song must be accepted: {:?}", whole.as_ref().err());
         let s = finish_media(&staged_song.path, 10.0, 40.0).unwrap();
         assert!(s.kind == "audio" && Path::new(&s.proxy).exists());
         let wav = work.join("beep.wav");
@@ -2447,10 +2942,10 @@ mod export_tests {
         assert_eq!(g.kind, "gif");
         assert!(v.has_audio && !g.has_audio && Path::new(&v.proxy).exists() && Path::new(&g.proxy).exists());
         req.media = vec![
-            MediaOverlay { kind: "video".into(), path: v.path.clone(), start: 2.5, end: 6.5, x: 0.25, y: 0.3, w: 0.3, aspect: 320.0 / 240.0, volume: 100, has_audio: true, offset: 0.5, rank: 0.0, opacity: None },
-            MediaOverlay { kind: "gif".into(), path: g.path.clone(), start: 3.0, end: 5.0, x: 0.75, y: 0.7, w: 0.2, aspect: 160.0 / 120.0, volume: 0, has_audio: false, offset: 0.0, rank: 0.0, opacity: None },
-            MediaOverlay { kind: "audio".into(), path: s.path.clone(), start: 2.0, end: 7.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 80, has_audio: true, offset: 4.0, rank: 0.0, opacity: None },
-            MediaOverlay { kind: "audio".into(), path: w.path.clone(), start: 4.0, end: 6.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 150, has_audio: true, offset: 0.0, rank: 0.0, opacity: None },
+            MediaOverlay { kind: "video".into(), path: v.path.clone(), start: 2.5, end: 6.5, x: 0.25, y: 0.3, w: 0.3, aspect: 320.0 / 240.0, volume: 100, has_audio: true, offset: 0.5, rank: 0.0, opacity: None, glide: vec![], fx: Default::default() },
+            MediaOverlay { kind: "gif".into(), path: g.path.clone(), start: 3.0, end: 5.0, x: 0.75, y: 0.7, w: 0.2, aspect: 160.0 / 120.0, volume: 0, has_audio: false, offset: 0.0, rank: 0.0, opacity: None, glide: vec![], fx: Default::default() },
+            MediaOverlay { kind: "audio".into(), path: s.path.clone(), start: 2.0, end: 7.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 80, has_audio: true, offset: 4.0, rank: 0.0, opacity: None, glide: vec![], fx: Default::default() },
+            MediaOverlay { kind: "audio".into(), path: w.path.clone(), start: 4.0, end: 6.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 150, has_audio: true, offset: 0.0, rank: 0.0, opacity: None, glide: vec![], fx: Default::default() },
         ];
         let with_media = export(&src, &req, &|_| {}).unwrap();
         let _ = std::fs::copy(&with_media, work.join("with-media.mp4"));
@@ -2526,5 +3021,73 @@ mod extras_tests {
         e.fit = "fill".into();
         let (f, _) = extras_filters(&[e], 1, "v0", Some("aout"), 2.0, 100, 100, 30);
         assert!(f[0].contains("crop=100:100"));
+    }
+
+    /// Real FFmpeg run: hundreds of captions and dozens of sounds export (no item cap, command line stays short).
+    #[test]
+    #[ignore]
+    fn exports_hundreds_of_items() {
+        use base64::Engine as _;
+        let work = std::env::temp_dir().join("archy-many-test");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let make = |args: &[&str], to: &Path| {
+            let ok = tool("ffmpeg.exe").unwrap().args(["-y", "-v", "error"]).args(args).arg(to).status().unwrap();
+            assert!(ok.success());
+        };
+        let src = work.join("src.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc2=duration=6:size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-shortest", "-pix_fmt", "yuv420p"], &src);
+        let png_file = work.join("cap.png");
+        make(&["-f", "lavfi", "-i", "color=c=red@0.6:s=40x20,format=rgba", "-frames:v", "1"], &png_file);
+        let png = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&png_file).unwrap());
+        let wav = work.join("beep.wav");
+        make(&["-f", "lavfi", "-i", "sine=frequency=880:duration=1"], &wav);
+        let staged = stage_media("beep.wav", &std::fs::read(&wav).unwrap()).unwrap();
+        let beep = finish_media(&staged.path, 0.0, staged.duration).unwrap();
+        let overlays: Vec<Overlay> = (0..800)
+            .map(|i| Overlay { png: png.clone(), start: (i % 50) as f64 * 0.1, end: (i % 50) as f64 * 0.1 + 1.0, fx: Default::default(), rank: i as f64 })
+            .collect();
+        let media: Vec<MediaOverlay> = (0..60)
+            .map(|i| MediaOverlay { kind: "audio".into(), path: beep.path.clone(), start: i as f64 * 0.09, end: i as f64 * 0.09 + 1.0, x: 0.5, y: 0.5, w: 0.1, aspect: 1.0, volume: 100, has_audio: true, offset: 0.0, rank: 0.0, opacity: None, glide: vec![], fx: Default::default() })
+            .collect();
+        let req = ExportRequest {
+            path: String::new(), start: 0.0, end: 6.0, volumes: vec![100], overlays, format: "mp4".into(),
+            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media, crop: None, extras: Vec::new(), censors: Vec::new(), sections: Vec::new(),
+        };
+        let out = export(&src, &req, &|_| {}).unwrap();
+        let o = info(&out).unwrap();
+        assert!((o.duration - 6.0).abs() < 0.3, "{}", o.duration);
+    }
+
+    #[test]
+    fn a_video_loses_its_wall_but_keeps_the_subject_and_its_sound() {
+        if tools_dir().is_none() {
+            return;
+        }
+        let work = temp_dir("bgless-test");
+        let _ = std::fs::create_dir_all(&work);
+        let src = work.join("wall.mp4");
+        let ok = tool("ffmpeg.exe")
+            .unwrap()
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x40a040:s=320x180:r=10:d=2,drawbox=x=100:y=50:w=120:h=80:color=red:t=fill", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let staged = stage_media("wall.mp4", &std::fs::read(&src).unwrap()).unwrap();
+        let out = remove_video_bg(&staged.path, None, 0.3, 0.1, 0, 0, false, false, None, &|_| {}).unwrap();
+        assert!(out.has_audio && (out.width, out.height) == (320, 180), "{out:?}");
+        let raw = tool("ffmpeg.exe")
+            .unwrap()
+            .args(["-v", "error", "-c:v", "libvpx-vp9", "-i"])
+            .arg(&out.path)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .output()
+            .unwrap()
+            .stdout;
+        let alpha = |x: usize, y: usize| raw[(y * 320 + x) * 4 + 3];
+        assert!(alpha(5, 5) < 40, "the wall is clear: {}", alpha(5, 5));
+        assert!(alpha(160, 90) > 215, "the subject stays: {}", alpha(160, 90));
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

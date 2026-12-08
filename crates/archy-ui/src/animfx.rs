@@ -79,6 +79,23 @@ fn channel(keys: &[Key], ch: usize, var: &str) -> String {
     )
 }
 
+/// A moving value as a straight-line-between-samples expression of `var` (held at the ends).
+/// Samples are (seconds, value); bad numbers are dropped and the rest sorted. A constant gives a plain number.
+pub fn line_expr(samples: &[(f64, f64)], var: &str) -> String {
+    let mut points: Vec<(f64, f64)> = samples.iter().copied().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    points.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-4);
+    let Some(&first) = points.first() else { return "(0)".into() };
+    let last = points[points.len() - 1];
+    if points.len() == 1 || points.iter().all(|p| (p.1 - first.1).abs() < 1e-6) {
+        return format!("({:.5})", first.1);
+    }
+    format!(
+        "if(lt({var},{:.4}),{:.5},if(gte({var},{:.4}),{:.5},{}))",
+        first.0, first.1, last.0, last.1, search(&points, 0, points.len() - 1, var)
+    )
+}
+
 /// True when every sample is the untouched picture.
 fn is_identity(keys: &[Key]) -> bool {
     keys.iter().all(|k| (1..17).all(|c| (k[c] - IDENTITY[c]).abs() < 1e-4))
@@ -214,8 +231,16 @@ pub fn overlay_filter(fx: &Fx, cw: u32, ch: u32, fps: u32) -> Option<String> {
     let fps = fps.max(1);
     let n = next_tag();
     let fade = channel(&keys, OP, "t");
+    // `eq` is not a plain multiply on this format, so brightness is a per-pixel multiply (colour only, alpha kept).
+    let bright = if keys.iter().any(|k| (k[BR] - 1.0).abs() > 1e-4) {
+        let b = channel(&keys, BR, "T");
+        let m = |c: &str| format!("{c}='min(255,{c}(X,Y)*{b})'");
+        format!(",geq={}:{}:{}:a='alpha(X,Y)'", m("r"), m("g"), m("b"))
+    } else {
+        String::new()
+    };
     Some(format!(
-        "fps={fps},format=gbrap,{},split[oc{n}][oa{n}];\
+        "fps={fps},format=gbrap,{}{bright},split[oc{n}][oa{n}];\
          [oa{n}]alphaextract,eq=contrast='{fade}':brightness='0.5*{fade}-0.5':eval=frame[om{n}];\
          [oc{n}][om{n}]alphamerge{}",
         geometry(&keys, cw, ch, fps, fx.pivot.unwrap_or([0.5, 0.5])),
@@ -225,6 +250,14 @@ pub fn overlay_filter(fx: &Fx, cw: u32, ch: u32, fps: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn line_expr_is_flat_for_constants_and_empty_and_ramps_otherwise() {
+        assert_eq!(super::line_expr(&[], "t"), "(0)");
+        assert_eq!(super::line_expr(&[(0.0, 5.0), (2.0, 5.0)], "t"), "(5.00000)");
+        let e = super::line_expr(&[(2.0, 7.0), (0.0, 1.0), (f64::NAN, 3.0)], "t");
+        assert!(e.starts_with("if(lt(t,0.0000),1.00000,if(gte(t,2.0000),7.00000,"), "{e}");
+    }
+
     use super::*;
 
     fn fx(keys: &[Key]) -> Fx {
@@ -325,6 +358,14 @@ mod tests {
         let (a, b) = (fx_filter(&fx(&keys), 640, 360, 30), fx_filter(&fx(&keys), 640, 360, 30));
         let tag = |s: &str| s.split("[xa").nth(1).and_then(|t| t.split(']').next()).map(str::to_string);
         assert_ne!(tag(&a), tag(&b));
+    }
+
+    #[test]
+    fn overlay_brightness_uses_geq_only_when_it_changes() {
+        let flat = overlay_filter(&fx(&[key(0.0, |k| k[OP] = 0.0), key(1.0, |_| {})]), 100, 100, 25).unwrap();
+        assert!(!flat.contains("geq"), "{flat}");
+        let lit = overlay_filter(&fx(&[key(0.0, |k| k[BR] = 2.0), key(1.0, |_| {})]), 100, 100, 25).unwrap();
+        assert!(lit.contains("geq=r='min(255,r(X,Y)*") && lit.contains("a='alpha(X,Y)'"), "{lit}");
     }
 
     #[test]

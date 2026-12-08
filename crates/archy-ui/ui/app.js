@@ -103,13 +103,44 @@ async function loadProjects() {
   $("#pj-empty").hidden = list.length > 0;
   $("#pj-list").replaceChildren(...list.map((p) => el("div", { class: "pj-row" },
     el("div", { class: "pj-info" },
-      el("div", { class: "pj-name", text: p.name }),
+      el("button", { class: "pj-name", type: "button", text: p.name, title: "Open this project",
+        style: "background:none;border:0;padding:0;color:inherit;font:inherit;text-align:left;cursor:pointer",
+        onclick: () => { show("editor"); window.openProject(p.path); } }),
       el("div", { class: "pj-sub", text: `${when(p.modified)} · ${p.files} clip${p.files === 1 ? "" : "s"} inside${p.duration ? ` · ${fmtLen(p.duration)}` : ""} · ${MB(p.bytes)}` })),
     el("div", { class: "pj-act" },
       el("button", { class: "btn primary", text: "Open", onclick: () => { show("editor"); window.openProject(p.path); } }),
+      el("button", { class: "btn", text: "Rename", title: "Give this project a new name", onclick: (e) => startProjectRename(e.currentTarget.closest(".pj-row").querySelector(".pj-name"), p) }),
+      el("button", { class: "btn", text: "Copy", title: "Make a duplicate of this project", onclick: async () => { try { const c = await invoke("copy_project", { path: p.path }); toast(`Copied as ${c.name}`); loadProjects(); } catch (x) { toast(String(x)); } } }),
       el("button", { class: "btn", text: "Show file", title: "Find the file to send to someone", onclick: () => invoke("reveal_project", { path: p.path }).catch((x) => toast(String(x))) }),
       el("button", { class: "btn", text: "Delete", onclick: () => askConfirm(`Delete ${p.name}?`, "The project file goes to the Recycle Bin. The clips in your library are not touched.", "Delete",
         async () => { try { await invoke("recycle_project", { path: p.path }); toast("Project deleted. It is in the Recycle Bin"); loadProjects(); } catch (x) { toast(String(x)); } }) })))));
+}
+/// Inline rename of a project on the Projects page. Enter saves, Escape cancels, blur saves.
+function startProjectRename(nameEl, p) {
+  if (nameEl.querySelector("input")) return;
+  const input = el("input", { class: "rename-input", value: p.name, "aria-label": "Project name", maxlength: "80", spellcheck: "false" });
+  nameEl.replaceChildren(input);
+  input.focus(); input.select();
+  let busy = false;
+  const cancel = () => { nameEl.textContent = p.name; };
+  const save = async () => {
+    if (busy) return;
+    const name = input.value.trim();
+    if (!name || name === p.name) return cancel();
+    busy = true;
+    try {
+      const e = await invoke("rename_project", { path: p.path, name });
+      window.projectRenamed?.(p.path, e);
+      toast("Renamed");
+      loadProjects();
+    } catch (x) { toast(String(x)); busy = false; input.focus(); }
+  };
+  input.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") save();
+    else if (e.key === "Escape") { busy = true; cancel(); }
+  });
+  input.addEventListener("blur", () => { if (!busy) save(); });
 }
 window.loadProjects = loadProjects;
 
@@ -125,16 +156,33 @@ function pjTab(name) {
 }
 document.querySelectorAll(".pj-tab").forEach((b) => b.addEventListener("click", () => pjTab(b.dataset.tab)));
 window.showAssets = () => { show("projects"); pjTab("assets"); };
-$("#pj-folder").addEventListener("click", () => invoke("open_clips_folder").catch((x) => toast(String(x))));
+$("#pj-folder").addEventListener("click", () => invoke("open_projects_folder").catch((x) => toast(String(x))));
 $("#pj-import").addEventListener("click", () => $("#pj-file").click());
-$("#pj-file").addEventListener("change", async (e) => {
-  const f = e.target.files[0]; e.target.value = "";
-  if (!f) return;
+/// Adds a .archyproj someone sent to the Projects folder; `openAfter` then opens it in the editor.
+let importOpens = false;
+async function importProject(f, openAfter) {
+  if (!/\.archyproj$/i.test(f.name)) { toast("That is not an Archy project file (.archyproj)"); return; }
   try {
     const p = await invoke("import_project", await f.arrayBuffer(), { headers: { "x-name": encodeURIComponent(f.name) } });
-    toast(`Added ${p.name}`); loadProjects();
+    toast(`Added ${p.name}`);
+    if (openAfter) { show("editor"); window.openProject(p.path); } else loadProjects();
   } catch (x) { toast(String(x)); }
+}
+$("#pj-file").addEventListener("change", (e) => {
+  const f = e.target.files[0]; e.target.value = "";
+  const openAfter = importOpens; importOpens = false;
+  if (f) importProject(f, openAfter);
 });
+$("#ed-import-proj").addEventListener("click", () => { importOpens = true; $("#pj-file").click(); });
+// Drop a .archyproj anywhere in the window: it is added and opened straight away.
+const hasFiles = (e) => e.dataTransfer?.types.includes("Files");
+document.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+document.addEventListener("drop", (e) => {
+  const f = [...(e.dataTransfer?.files || [])].find((x) => /\.archyproj$/i.test(x.name));
+  if (!f) return;
+  e.preventDefault(); e.stopPropagation();
+  importProject(f, true);
+}, true);
 
 // Icons (24x24 paths) shared by the new Hybrid UI.
 const ICO = {
@@ -1591,6 +1639,18 @@ function stopMonitor() {
   monitoring = false;
   invoke("stop_mic_monitor").catch(() => {});
 }
+// Models Archy fetches by itself (after an update, or the first time a feature needs one). `window.modelDl` holds the
+// ones in flight ({ id: 0-1 }); a `model-dl` document event tells open dialogs. Toasts say what is happening.
+window.modelDl = {};
+tauri?.event.listen("model-download", (e) => {
+  const { id, label, step, frac, error } = e.payload;
+  const say = (t) => { toast(t); clearTimeout(toastTimer); toastTimer = setTimeout(() => ($("#toast").hidden = true), step === "progress" ? 6000 : 4000); };
+  if (step === "start") { window.modelDl[id] = 0; say(`Downloading ${label}… 0 %`); }
+  else if (step === "progress") { window.modelDl[id] = frac; say(`Downloading ${label}… ${Math.round(frac * 100)} %`); }
+  else { delete window.modelDl[id]; say(step === "done" ? `${label} is ready` : `Couldn't download ${label}: ${error}. Archy will try again next time it opens, or open the feature and press Download`); }
+  document.dispatchEvent(new CustomEvent("model-dl", { detail: { id, step, frac, error } }));
+}).catch(() => {});
+
 tauri?.event.listen("mic-level", (e) => {
   const p = e.payload || {};
   if (p.error) { stopMonitor(); toast("Listening stopped: " + p.error); renderAll(); return; }
@@ -2727,3 +2787,14 @@ async function importVideo(f, label) {
   });
   sync();
 })();
+
+
+// Keep the window feeling like an app, not a web page: no developer tools, no page menu, no view-source, no reload.
+// (Text fields keep their own copy/paste menu.) Release builds ship without the developer tools as well.
+document.addEventListener("contextmenu", (e) => { if (!e.target.closest?.("input, textarea, [contenteditable]")) e.preventDefault(); });
+document.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase(), ctrl = e.ctrlKey || e.metaKey;
+  const devtools = k === "f12" || (ctrl && e.shiftKey && ["i", "j", "c"].includes(k));
+  const page = (ctrl && ["u", "p", "s", "r"].includes(k) && !e.shiftKey) || k === "f5" || (ctrl && e.shiftKey && k === "r");
+  if (devtools || page) e.preventDefault();
+}, true);
