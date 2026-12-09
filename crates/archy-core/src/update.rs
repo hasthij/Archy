@@ -196,6 +196,46 @@ pub fn download(update: &Update) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Where the version of the last silent install attempt is kept (inside the folder only this user can write).
+fn attempt_file(dir: &std::path::Path) -> PathBuf {
+    dir.join("silent-attempt.txt")
+}
+
+/// True when a silent install of `version` was already started. A silent install that leaves the
+/// old version in place (a bad installer) must not repeat forever: the second time it is only offered.
+fn attempted_in(dir: &std::path::Path, version: &str) -> bool {
+    std::fs::read_to_string(attempt_file(dir)).is_ok_and(|v| v.trim() == version)
+}
+
+fn mark_attempt_in(dir: &std::path::Path, version: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(attempt_file(dir), version);
+}
+
+/// Automatic update: downloads the installer, checks it, and starts it with `--silent` (no window; it
+/// closes Archy and starts it again). `recording` is asked after the download too, because a game may
+/// have started meanwhile. Each version is tried silently once; after that it is only offered.
+pub fn install_silently(update: &Update, recording: &dyn Fn() -> bool) -> Result<(), String> {
+    let dir = crate::settings::app_dir().join("update");
+    if attempted_in(&dir, &update.version) {
+        return Err("this version was already installed silently once; update it from the Updates dialog".into());
+    }
+    if recording() {
+        return Err("recording".into());
+    }
+    let path = download(update)?;
+    if recording() {
+        return Err("recording".into());
+    }
+    Command::new(&path)
+        .arg("--silent")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("couldn't start the installer: {e}"))?;
+    mark_attempt_in(&dir, &update.version);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -204,6 +244,17 @@ mod tests {
         assert_eq!(super::parse("0.10"), Some((0, 10, 0)));
         assert!(super::parse("v0.2.0") > super::parse("v0.1.9"));
         assert_eq!(super::parse("beta"), None);
+    }
+
+    #[test]
+    fn a_version_is_installed_silently_only_once() {
+        let dir = std::env::temp_dir().join(format!("archy-attempt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!super::attempted_in(&dir, "1.1.0"));
+        super::mark_attempt_in(&dir, "1.1.0");
+        assert!(super::attempted_in(&dir, "1.1.0"));
+        assert!(!super::attempted_in(&dir, "1.2.0"), "the next version gets its own try");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn release_at(tag: &str, published: &str) -> serde_json::Value {

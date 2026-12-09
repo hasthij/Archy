@@ -626,19 +626,10 @@ async fn auto_update_inner() -> Result<(), String> {
     if !Settings::load().0.auto_update {
         return Err("automatic updates are off".into());
     }
-    if recorder_may_be_recording() {
-        return Err("recording".into());
-    }
     let update = OFFERED.lock().ok().and_then(|o| o.clone()).ok_or("no update offered")?;
-    let path = tauri::async_runtime::spawn_blocking(move || archy_core::update::download(&update))
+    tauri::async_runtime::spawn_blocking(move || archy_core::update::install_silently(&update, &recorder_may_be_recording))
         .await
-        .map_err(|e| e.to_string())??;
-    // The state may have changed while downloading.
-    if recorder_may_be_recording() {
-        return Err("recording".into());
-    }
-    std::process::Command::new(&path).arg("--silent").spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
-    Ok(())
+        .map_err(|e| e.to_string())?
 }
 
 /// Pages the app may open in the browser: this project's GitHub pages and the credited projects (About section).

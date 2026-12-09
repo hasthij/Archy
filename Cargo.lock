@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "archy"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "archy-audio",
  "archy-core",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "archy-setup"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "archy-core",
  "bzip2-rs",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "archy-ui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "archy-audio",
  "archy-core",

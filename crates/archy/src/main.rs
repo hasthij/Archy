@@ -183,6 +183,14 @@ thread_local! {
 
 /// One dated line in archy.log; past 1 MB the log moves to archy.old.log (it
 /// used to grow forever, with times but no dates).
+/// True while this recorder is recording (or its status can't be read): never update mid-game.
+fn recording_now() -> bool {
+    match Status::read() {
+        Some(s) => s.state == "recording",
+        None => archy_core::status::path().exists(),
+    }
+}
+
 fn log(msg: &str) {
     let dir = settings::app_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -2214,6 +2222,22 @@ fn main() {
                 let s = Settings::load().0;
                 if s.check_updates {
                     if let Ok(Some(u)) = archy_core::update::check(env!("CARGO_PKG_VERSION")) {
+                        // Automatic updates live here, not in the window: the window is usually closed.
+                        if s.auto_update && u.version != s.skipped_version {
+                            match archy_core::update::install_silently(&u, &recording_now) {
+                                Ok(()) => {
+                                    log(&format!("automatic update to {} started", u.version));
+                                    std::thread::sleep(std::time::Duration::from_secs(6 * 60 * 60));
+                                    continue;
+                                }
+                                Err(e) if e == "recording" => {
+                                    // Not during a game: look again in 10 minutes instead of 6 hours.
+                                    std::thread::sleep(std::time::Duration::from_secs(10 * 60));
+                                    continue;
+                                }
+                                Err(e) => log(&format!("automatic update to {} didn't run: {e}", u.version)),
+                            }
+                        }
                         if u.version != s.skipped_version && u.version != told {
                             log(&format!("update available: {}", u.version));
                             notify(hwnd, &format!("Archy {} is available", u.version), "Click to see what's new and update (it asks first).", false);
