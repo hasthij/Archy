@@ -9,9 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Foundation::{E_FAIL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BOX,
     D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT,
 };
@@ -20,12 +20,13 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, IDXGISurface1,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
-use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ, HMONITOR};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, DeleteObject, HGDIOBJ, HMONITOR};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO,
+    DrawIconEx, GetClientRect, GetCursorInfo, GetIconInfo, IsIconic, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO,
 };
 
+use crate::grid::SlotGrid;
 use crate::Frame;
 
 /// Texture ring: one being filled, the rest possibly still read by the GPU.
@@ -45,10 +46,8 @@ struct Open {
 struct State {
     open: Option<Open>,
     next: usize,
-    last_time: i64,
-    /// Slot grid, the same rule the recorder's pacer uses: first frame's time, then one slot per interval.
-    origin: i64,
-    next_slot: i64,
+    /// Which frames get a copy; the recorder's pacer grid (see [`SlotGrid`]).
+    grid: SlotGrid,
     broken_since: Option<Instant>,
     /// Cursor handle and its hotspot, so GetIconInfo runs once per cursor shape.
     hotspot: (isize, i32, i32),
@@ -59,8 +58,8 @@ pub struct Dup {
     context: ID3D11DeviceContext,
     monitor: HMONITOR,
     cursor: bool,
-    /// Minimum gap between delivered frames, in 100 ns.
-    min_interval: i64,
+    /// Record just this window's area of the monitor, not the whole desktop around it.
+    window: Option<HWND>,
     freq: i64,
     state: RefCell<State>,
     closed: Cell<bool>,
@@ -121,10 +120,76 @@ fn to_100ns(ticks: i64, freq: i64) -> i64 {
     (ticks / freq) * 10_000_000 + (ticks % freq) * 10_000_000 / freq
 }
 
+/// The game window's client area as (left, top, width, height) in the monitor's own
+/// pixels, or `None` when it is gone, minimised, tiny, or fills the monitor anyway.
+fn window_area(hwnd: HWND, o: &Open) -> Option<(u32, u32, u32, u32)> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut c = RECT::default();
+        GetClientRect(hwnd, &mut c).ok()?;
+        let mut tl = POINT { x: 0, y: 0 };
+        if !ClientToScreen(hwnd, &mut tl).as_bool() {
+            return None;
+        }
+        crop_box((tl.x, tl.y), (c.right, c.bottom), o.origin, o.desktop, o.size)
+    }
+}
+
+/// `tl`: client area's top-left on the desktop, `client`: its size, `origin`/`desktop`: the
+/// monitor's place and size there, `size`: the monitor's real pixels.
+fn crop_box(tl: (i32, i32), client: (i32, i32), origin: (i32, i32), desktop: (i32, i32), size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let sx = size.0 as f32 / desktop.0 as f32;
+    let sy = size.1 as f32 / desktop.1 as f32;
+    let at = |v: i32, o: i32, k: f32, max: u32| (((v - o) as f32 * k).round() as i32).clamp(0, max as i32);
+    let (left, top) = (at(tl.0, origin.0, sx, size.0), at(tl.1, origin.1, sy, size.1));
+    let (right, bottom) = (at(tl.0 + client.0, origin.0, sx, size.0), at(tl.1 + client.1, origin.1, sy, size.1));
+    let (w, h) = ((right - left) as u32, (bottom - top) as u32);
+    // A fullscreen game: the whole monitor, no copy offset needed.
+    if w < 64 || h < 64 || (w == size.0 && h == size.1) {
+        return None;
+    }
+    Some((left as u32, top as u32, w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crop_box;
+
+    #[test]
+    fn windowed_game_is_cropped_to_its_area() {
+        let b = crop_box((320, 180), (1280, 720), (0, 0), (1920, 1080), (1920, 1080));
+        assert_eq!(b, Some((320, 180, 1280, 720)));
+    }
+
+    #[test]
+    fn fullscreen_or_tiny_windows_use_the_whole_monitor() {
+        assert_eq!(crop_box((0, 0), (1920, 1080), (0, 0), (1920, 1080), (1920, 1080)), None);
+        assert_eq!(crop_box((10, 10), (32, 32), (0, 0), (1920, 1080), (1920, 1080)), None);
+    }
+
+    #[test]
+    fn crop_follows_a_second_monitor_and_stays_inside_it() {
+        // Monitor at x=1920; window hangs 100 px off its right edge.
+        let b = crop_box((3340, 100), (600, 400), (1920, 0), (1920, 1080), (1920, 1080));
+        assert_eq!(b, Some((1420, 100, 500, 400)));
+    }
+
+    #[test]
+    fn dpi_scaled_desktop_maps_to_real_pixels() {
+        let b = crop_box((100, 100), (640, 360), (0, 0), (1280, 720), (1920, 1080));
+        assert_eq!(b, Some((150, 150, 960, 540)));
+    }
+}
+
+
 impl Dup {
-    pub fn start(device: &ID3D11Device, monitor: HMONITOR, cursor: bool, min_interval: Duration) -> Result<Self> {
+    pub fn start(device: &ID3D11Device, monitor: HMONITOR, cursor: bool, window: Option<HWND>, min_interval: Duration) -> Result<Self> {
         let o = open(device, monitor)?;
-        let (width, height) = o.size;
+        let (width, height) = window
+            .and_then(|w| window_area(w, &o))
+            .map_or(o.size, |(_, _, w, h)| (w, h));
         let mut freq = 0i64;
         unsafe { QueryPerformanceFrequency(&mut freq)? };
         let context = unsafe { device.GetImmediateContext()? };
@@ -133,14 +198,12 @@ impl Dup {
             context,
             monitor,
             cursor,
-            min_interval: (min_interval.as_nanos() / 100) as i64,
+            window,
             freq: freq.max(1),
             state: RefCell::new(State {
                 open: Some(o),
                 next: 0,
-                last_time: 0,
-                origin: 0,
-                next_slot: 0,
+                grid: SlotGrid::new((min_interval.as_nanos() / 100) as i64),
                 broken_since: None,
                 hotspot: (0, 0, 0),
             }),
@@ -152,6 +215,11 @@ impl Dup {
 
     pub fn is_closed(&self) -> bool {
         self.closed.get()
+    }
+
+    /// Moves the frame-slot grid onto the recorder's (see [`SlotGrid`]).
+    pub fn align_grid(&self, origin: i64, interval: i64) {
+        self.state.borrow_mut().grid.align(origin, interval);
     }
 
     pub fn latest(&self) -> Result<Option<Frame>> {
@@ -208,8 +276,7 @@ impl Dup {
             let cursor_only = info.LastPresentTime == 0;
             // On a fixed grid, not "gap since the last kept frame": that aliased a 144 Hz
             // game down to ~48 fps (every 3rd present) and made the clip judder.
-            let slot = if st.last_time == 0 { 0 } else { (t - st.origin + self.min_interval / 2).div_euclid(self.min_interval) };
-            let too_soon = st.last_time != 0 && slot < st.next_slot;
+            let too_soon = !st.grid.wants(t);
             if (cursor_only && !self.cursor) || too_soon {
                 unsafe { let _ = dupl.ReleaseFrame(); }
                 if Instant::now() >= deadline {
@@ -217,30 +284,37 @@ impl Dup {
                 }
                 continue;
             }
+            let mut area = (0u32, 0u32);
             let copied = (|| -> Result<(ID3D11Texture2D, u32, u32)> {
                 let tex: ID3D11Texture2D = res.ok_or_else(|| windows::core::Error::from(E_FAIL))?.cast()?;
                 let idx = st.next;
                 let o = st.open.as_ref().expect("opened above");
                 let dst = o.pool[idx].clone();
                 let (w, h) = o.size;
+                // Only the window's part of the screen, placed at the top-left: the
+                // converter already treats the top-left (width, height) as the picture.
+                if let Some((l, t, cw, ch)) = self.window.and_then(|win| window_area(win, o)) {
+                    let b = D3D11_BOX { left: l, top: t, front: 0, right: l + cw, bottom: t + ch, back: 1 };
+                    area = (l, t);
+                    unsafe { self.context.CopySubresourceRegion(&dst, 0, 0, 0, 0, &tex, 0, Some(&b)); self.context.Flush(); }
+                    return Ok((dst, cw, ch));
+                }
                 unsafe { self.context.CopyResource(&dst, &tex); self.context.Flush(); }
                 Ok((dst, w, h))
             })();
             unsafe { let _ = dupl.ReleaseFrame(); }
             let (dst, w, h) = copied?;
             st.next = (st.next + 1) % POOL;
-            if st.last_time == 0 { st.origin = t; }
-            st.next_slot = slot + 1;
-            st.last_time = t;
+            st.grid.take(t);
             if self.cursor {
-                self.draw_cursor(&mut st, &dst);
+                self.draw_cursor(&mut st, &dst, area);
             }
             return Ok(Some(Frame { _frame: None, texture: dst, time: t, content_width: w, content_height: h }));
         }
     }
 
     /// Draws the cursor (when Windows says it's showing) onto `dst`.
-    fn draw_cursor(&self, st: &mut State, dst: &ID3D11Texture2D) {
+    fn draw_cursor(&self, st: &mut State, dst: &ID3D11Texture2D, area: (u32, u32)) {
         unsafe {
             let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
             if GetCursorInfo(&mut ci).is_err() || ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
@@ -266,8 +340,8 @@ impl Dup {
             // The desktop rectangle can be DPI-virtualised; scale to the real pixels.
             let sx = o.size.0 as f32 / o.desktop.0 as f32;
             let sy = o.size.1 as f32 / o.desktop.1 as f32;
-            let x = ((ci.ptScreenPos.x - o.origin.0) as f32 * sx) as i32 - hx;
-            let y = ((ci.ptScreenPos.y - o.origin.1) as f32 * sy) as i32 - hy;
+            let x = ((ci.ptScreenPos.x - o.origin.0) as f32 * sx) as i32 - hx - area.0 as i32;
+            let y = ((ci.ptScreenPos.y - o.origin.1) as f32 * sy) as i32 - hy - area.1 as i32;
             let Ok(surface) = dst.cast::<IDXGISurface1>() else { return };
             if let Ok(hdc) = surface.GetDC(false) {
                 let _ = DrawIconEx(hdc, x, y, HICON(ci.hCursor.0), 0, 0, 0, None, DI_NORMAL);

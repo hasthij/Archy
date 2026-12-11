@@ -38,6 +38,7 @@ fn main() {
         avoid: Vec::new(),
         constant_rate: true,
         gpu_priority: 0,
+        smooth_capture: true,
     };
     let rec = Recorder::start(cfg).unwrap();
     println!("encoder: {} on {} | audio: {:?}", rec.info.encoder, rec.info.gpu, rec.audio_report);

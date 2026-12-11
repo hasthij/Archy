@@ -451,9 +451,12 @@ fn video_param(cfg: &Config, low_power: bool, icq: bool) -> mfxVideoParam {
             ..Default::default()
         },
         CodecId: codec_id(cfg.codec),
-        // Above 60 fps each frame gets less than half the time: the fastest
-        // preset (slightly softer at the same bitrate) keeps the encoder ahead.
-        TargetUsage: if cfg.fps > 60 { MFX_TARGETUSAGE_BEST_SPEED } else { MFX_TARGETUSAGE_BALANCED },
+        // From 60 fps up each frame gets under 17 ms: the fastest preset (slightly
+        // softer at the same bitrate) keeps the encoder ahead. On an integrated GPU
+        // that a game has saturated, the balanced preset fell behind (Minecraft on
+        // Intel UHD, 2026-12-09: tens of thousands of "encoder busy" frames, clips at
+        // 9-18 fps, one encoder stall).
+        TargetUsage: if cfg.fps >= 60 { MFX_TARGETUSAGE_BEST_SPEED } else { MFX_TARGETUSAGE_BALANCED },
         GopPicSize: cfg.gop as u16,
         // No B-frames: no reordering delay, less encoder work.
         GopRefDist: 1,
@@ -503,8 +506,12 @@ fn video_param(cfg: &Config, low_power: bool, icq: bool) -> mfxVideoParam {
 
 /// Frames encoding at once. Waiting for each frame (~12 ms on an iGPU) before
 /// submitting the next made bursts back up and drop; with a few in flight the
-/// GPU stays fed and packets are collected oldest-first, in order.
-const PIPELINE: usize = 3;
+/// GPU stays fed and packets are collected oldest-first, in order. Eight, not
+/// three: next to a game that saturates an Intel iGPU every frame waits ~35 ms
+/// for its GPU slot, and three in flight capped Quick Sync at ~22 fps; eight got
+/// ~26 and halved the sync wait (twelve gained nothing more). Must stay below
+/// the recorder's queue depth so a surface is never reused while encoding.
+const PIPELINE: usize = 8;
 
 /// Longest wanted gap between keyframes, 100 ns units.
 const KEY_AGE: i64 = 25_000_000;

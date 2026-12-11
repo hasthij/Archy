@@ -244,6 +244,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         avoid: Vec::new(),
         constant_rate: true,
         gpu_priority: 0,
+        smooth_capture: true,
     };
     let cpu0 = process_cpu();
     let wall0 = Instant::now();

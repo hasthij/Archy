@@ -25,6 +25,7 @@ fn config() -> RecorderConfig {
         avoid: Vec::new(),
         constant_rate: true,
         gpu_priority: 0,
+        smooth_capture: true,
     }
 }
 

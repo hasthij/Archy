@@ -54,6 +54,11 @@ impl Pacer {
         self.interval
     }
 
+    /// Capture time of slot 0, once the first frame has been placed.
+    pub fn origin(&self) -> Option<i64> {
+        self.origin
+    }
+
     /// Slots left empty (the loop was held up too long) since the last call:
     /// they are frames missing from the clip, so they count as skipped.
     pub fn take_lost(&mut self) -> u64 {
@@ -241,5 +246,57 @@ mod tests {
         assert!(next.repeat.is_empty());
         assert_eq!(next.at % 166_666, 0, "still on the grid");
         assert!((next.at - 50_000_000).abs() <= 83_333);
+    }
+
+    /// A screen of `hz` showing frames (each a hair off its time, like a real game),
+    /// thinned by Desktop Duplication's slot grid and then placed by the pacer.
+    /// Returns the clip slots that had to be repeated, per second.
+    fn repeats_per_second(hz: i64, fps: u32, smooth: bool) -> f64 {
+        use archy_capture::grid::SlotGrid;
+        let interval = 10_000_000 / fps as i64;
+        let step = 10_000_000 / hz;
+        let (t0, secs) = (50_000_000i64, 20i64);
+        let mut seed = 12345u64;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % 6_000) as i64 - 3_000 // +-0.3 ms
+        };
+        let mut grid = SlotGrid::new(if smooth { interval } else { interval * 9 / 10 });
+        let mut pacer = Pacer::new(fps);
+        let mut repeats = 0usize;
+        for n in 0..hz * secs {
+            let t = t0 + n * step + jitter();
+            if !grid.wants(t) {
+                continue;
+            }
+            grid.take(t);
+            if let Some(s) = pacer.frame(t, t) {
+                repeats += s.repeat.len();
+                if smooth {
+                    if let Some(o) = pacer.origin() {
+                        grid.align(o, pacer.interval());
+                    }
+                }
+            }
+        }
+        repeats as f64 / secs as f64
+    }
+
+    #[test]
+    fn smooth_capture_never_makes_more_repeats_than_the_old_grid() {
+        for fps in [30, 60] {
+            for hz in [30, 48, 60, 75, 90, 100, 120, 144, 165, 240] {
+                let (old, new) = (repeats_per_second(hz, fps, false), repeats_per_second(hz, fps, true));
+                println!("{hz:>3} Hz -> {fps} fps clip: {old:>5.1} repeats/s before, {new:>5.1} smooth");
+                assert!(new <= old + 0.5, "{hz} Hz -> {fps} fps: {new} vs {old}");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_capture_gives_a_fast_screen_a_full_clip() {
+        for hz in [120, 144, 165, 240] {
+            assert!(repeats_per_second(hz, 60, true) < 0.5, "{hz} Hz");
+        }
     }
 }

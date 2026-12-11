@@ -20,6 +20,7 @@ use archy_gpu::probe::Codec;
 use archy_gpu::SendPtr;
 use archy_mux::Mp4Writer;
 use windows::core::Result;
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -57,6 +58,8 @@ struct Args {
     gpu_priority: i32,
     eco: bool,
     backend: Option<Backend>,
+    /// Capture with DXGI Desktop Duplication (cropped to the window) instead of WGC.
+    dxgi: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -76,6 +79,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         gpu_priority: archy_gpu::device::RECORDER_GPU_PRIORITY,
         eco: true,
         backend: None,
+        dxgi: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -110,6 +114,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             }
             "--convert-only" => a.convert_only = true,
             "--discard" => a.discard = true,
+            "--dxgi" => a.dxgi = true,
             "--eco" => a.eco = true,
             "--no-eco" => a.eco = false,
             "--encoder" => {
@@ -221,7 +226,12 @@ fn run(args: Args) -> Result<()> {
         Some(title) => match find_window(title) {
             Some((hwnd, name)) => {
                 println!("Capturing window: {name}");
-                Target::Window(hwnd)
+                if args.dxgi {
+                    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    Target::Duplicate(mon, false, Some(hwnd))
+                } else {
+                    Target::Window(hwnd)
+                }
             }
             None => {
                 eprintln!("No visible window with \"{title}\" in its title.");

@@ -64,6 +64,10 @@ pub struct Settings {
     pub capture_method: String,
     /// Draw the mouse cursor into Desktop Duplication recordings.
     pub capture_cursor: bool,
+    /// Desktop Duplication only: copy exactly one frame per clip frame, on the recorder's
+    /// own timing grid. Smoother on fast screens (120/144/165 Hz) and busy GPUs; off keeps
+    /// the older looser grid that holds on to more frames from a game just above the clip rate.
+    pub capture_smooth: bool,
     /// GPU that records ("vvvv:dddd"); empty = automatic.
     pub encoder_gpu: String,
     /// Ask GitHub for a newer Archy when it starts (the only time it goes online).
@@ -279,6 +283,7 @@ impl Default for Settings {
             capture_monitor: String::new(),
             capture_method: "windows".into(),
             capture_cursor: true,
+            capture_smooth: true,
             encoder_gpu: String::new(),
             check_updates: true,
             auto_update: true,

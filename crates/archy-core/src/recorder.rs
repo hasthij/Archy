@@ -24,11 +24,11 @@ use crate::ring::{ReplayBuffer, StoredPacket};
 
 /// NV12 textures in rotation: more than can ever be in flight (QUEUE_DEPTH, plus
 /// one being written), so a texture is never reused while the encoder needs it.
-const NV12_POOL: usize = 12;
+const NV12_POOL: usize = 16;
 /// Frames allowed to wait for the encoder. Beyond this a frame is dropped, never queued.
 /// Six absorbs an encoder's occasional slow frame (Media Foundation encoders had
 /// ~1-2% drops with three, each a hole in the clip's constant frame rate).
-const QUEUE_DEPTH: usize = 6;
+const QUEUE_DEPTH: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct RecorderConfig {
@@ -62,6 +62,11 @@ pub struct RecorderConfig {
     pub constant_rate: bool,
     /// GPU thread priority of the recorder (0 = the game's own; see `Settings::gpu_priority`).
     pub gpu_priority: i32,
+    /// Desktop Duplication only: copy exactly the frames the pacer keeps (one per clip
+    /// frame), on the pacer's own grid. Off: copy up to 1.1x the clip rate on a grid of
+    /// its own, which keeps more frames from a game just above the clip's rate but
+    /// hands the pacer uneven pairs from a fast screen (see `Settings::capture_smooth`).
+    pub smooth_capture: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -924,7 +929,8 @@ fn capture_loop(
             // loses none, and the compositor copies fewer frames nobody uses (3/4
             // let through up to 1.33x, extra GPU work on a shared iGPU).
             // ARCHY_CAPTURE_PCT=75 restores the old value.
-            let pct: u32 = std::env::var("ARCHY_CAPTURE_PCT").ok().and_then(|v| v.parse().ok()).filter(|p| (25..=100).contains(p)).unwrap_or(90);
+            let smooth = cfg.smooth_capture && matches!(cfg.target, Target::Duplicate(..));
+            let pct: u32 = std::env::var("ARCHY_CAPTURE_PCT").ok().and_then(|v| v.parse().ok()).filter(|p| (25..=100).contains(p)).unwrap_or(if smooth { 100 } else { 90 });
             let capture = Capture::start(&gpu.device, cfg.target, interval * pct / 100)?;
             let (width, height) = fit_size(capture.width, capture.height, cfg.max_height);
             // Hardware encoders reject tiny frames (a minimized or collapsed window).
@@ -1037,6 +1043,8 @@ fn capture_loop(
     let _ = ready.send(Ok(info));
 
     let mut pacer = Pacer::new(cfg.fps);
+    let smooth_grid = cfg.smooth_capture && matches!(cfg.target, Target::Duplicate(..));
+    let mut grid_unaligned = true;
     // ARCHY_PACE_TRACE=1: timings of the first two seconds, for diagnosing start-up.
     let trace = std::env::var_os("ARCHY_PACE_TRACE").is_some();
     let t_start = Instant::now();
@@ -1134,6 +1142,13 @@ fn capture_loop(
         let lost = pacer.take_lost();
         if lost > 0 && constant {
             shared.dropped.fetch_add(lost, Ordering::Relaxed);
+        }
+        // Once the pacer has its grid, Desktop Duplication copies frames on that same one.
+        if grid_unaligned && smooth_grid {
+            if let Some(origin) = pacer.origin() {
+                capture.align_grid(origin, pacer.interval());
+                grid_unaligned = false;
+            }
         }
         let t_wait = Instant::now();
         let frame = match capture.next(wait) {

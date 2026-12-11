@@ -68,7 +68,7 @@ fn main() {
     std::thread::sleep(Duration::from_secs(2));
     let target = match mode.as_str() {
         "monitor" => Target::Monitor(mon),
-        "duplicate" => Target::Duplicate(mon, false),
+        "duplicate" => Target::Duplicate(mon, false, None),
         _ => Target::Window(hwnd),
     };
     println!("target: {mode}{}", if still { " (still page)" } else { "" });
@@ -89,6 +89,7 @@ fn main() {
         avoid: Vec::new(),
         constant_rate: false,
         gpu_priority: 0,
+        smooth_capture: true,
     };
     let rec = Recorder::start(cfg).unwrap();
     println!("encoder: {} | audio: {:?}", rec.info.encoder, rec.audio_report);

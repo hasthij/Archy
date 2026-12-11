@@ -6,6 +6,7 @@
 //! costs the same as one at 60.
 
 mod dup;
+pub mod grid;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -43,8 +44,9 @@ pub enum Target {
     Window(HWND),
     Monitor(HMONITOR),
     /// A monitor through DXGI Desktop Duplication (for exclusive fullscreen);
-    /// the bool draws the mouse cursor in.
-    Duplicate(HMONITOR, bool),
+    /// the bool draws the mouse cursor in; the window, if any, is the only part
+    /// of the monitor that is recorded.
+    Duplicate(HMONITOR, bool, Option<HWND>),
 }
 
 // Window and monitor handles are system-wide identifiers, usable from any thread.
@@ -110,8 +112,8 @@ impl Capture {
     /// `min_interval`: the compositor/duplication need not deliver faster than this.
     pub fn start(device: &ID3D11Device, target: Target, min_interval: Duration) -> Result<Self> {
         match target {
-            Target::Duplicate(mon, cursor) => {
-                let d = dup::Dup::start(device, mon, cursor, min_interval)?;
+            Target::Duplicate(mon, cursor, window) => {
+                let d = dup::Dup::start(device, mon, cursor, window, min_interval)?;
                 Ok(Self { width: d.width, height: d.height, inner: Inner::Dup(d) })
             }
             _ => {
@@ -134,6 +136,15 @@ impl Capture {
         match &self.inner {
             Inner::Wgc(c) => c.next(timeout),
             Inner::Dup(c) => c.next(timeout),
+        }
+    }
+
+    /// Tells Desktop Duplication which slot grid the recorder paces on (frame times, 100 ns
+    /// units), so the frames it copies are exactly the ones the recorder keeps. No effect
+    /// on Windows capture, which the OS paces itself.
+    pub fn align_grid(&self, origin: i64, interval: i64) {
+        if let Inner::Dup(c) = &self.inner {
+            c.align_grid(origin, interval);
         }
     }
 
@@ -186,7 +197,7 @@ impl Wgc {
         let item: GraphicsCaptureItem = unsafe {
             match target {
                 Target::Window(hwnd) => interop.CreateForWindow(hwnd)?,
-                Target::Monitor(mon) | Target::Duplicate(mon, _) => interop.CreateForMonitor(mon)?,
+                Target::Monitor(mon) | Target::Duplicate(mon, ..) => interop.CreateForMonitor(mon)?,
             }
         };
         let size = item.Size()?;

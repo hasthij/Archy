@@ -528,6 +528,7 @@ fn recorder_config(s: &Settings, target: Target, window_pid: u32, vols: &TrackVo
         audio_kbps,
         avoid: avoid.to_vec(),
         constant_rate: s.frame_timing == "constant",
+        smooth_capture: s.capture_smooth,
         gpu_priority: s.gpu_priority,
     }
 }
@@ -1038,7 +1039,7 @@ impl App {
         let window_wgc = Target::Window(fg.hwnd);
         let target = if duplicate {
             let m = if screen_mode { chosen() } else { unsafe { MonitorFromWindow(fg.hwnd, MONITOR_DEFAULTTONEAREST) } };
-            Target::Duplicate(m, self.settings.capture_cursor)
+            Target::Duplicate(m, self.settings.capture_cursor, (!screen_mode).then_some(fg.hwnd))
         } else if screen_mode {
             Target::Monitor(chosen())
         } else {
@@ -1815,6 +1816,7 @@ fn recording_changed(a: &Settings, b: &Settings) -> bool {
         || a.capture_monitor != b.capture_monitor
         || a.capture_method != b.capture_method
         || a.capture_cursor != b.capture_cursor
+        || a.capture_smooth != b.capture_smooth
         || a.encoder_gpu != b.encoder_gpu
         || a.buffer_seconds() != b.buffer_seconds()
         // So excluding the app being recorded stops it right away.

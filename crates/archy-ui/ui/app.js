@@ -353,7 +353,13 @@ function openCaptureMenu() {
     el("label", { class: "game-item", style: "flex-direction:row;gap:8px;align-items:center;cursor:pointer" },
       el("input", { type: "checkbox", checked: settings.capture_cursor !== false,
         onchange: (e) => save({ capture_cursor: e.target.checked }, e.target.checked ? "Cursor is drawn in Duplication clips" : "Cursor hidden in Duplication clips") }),
-      el("span", { text: "Show mouse cursor (Desktop Duplication)" })));
+      el("span", { text: "Show mouse cursor (Desktop Duplication)" })),
+    el("label", { class: "game-item", style: "flex-direction:column;gap:2px;align-items:flex-start;cursor:pointer" },
+      el("span", { style: "display:flex;gap:8px;align-items:center" },
+        el("input", { type: "checkbox", checked: settings.capture_smooth !== false,
+          onchange: (e) => save({ capture_smooth: e.target.checked }, e.target.checked ? "Smooth Duplication on" : "Smooth Duplication off") }),
+        el("b", { text: "Smooth motion (Desktop Duplication)" })),
+      el("span", { text: "Keeps exactly one frame per clip frame, in step with the recorder. Fixes small stutters on 120/144/165 Hz screens and busy GPUs. Turn off only if a game just above your clip fps looks worse." })));
   menu.hidden = false;
   $("#capture-btn").setAttribute("aria-expanded", "true");
   $("#capture-btn").textContent = captureLabel();
