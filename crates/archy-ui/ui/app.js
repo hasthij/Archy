@@ -1747,6 +1747,8 @@ function renderGeneral() {
       "Getting fixes as soon as they're out.", "Archy never goes online; you update by downloading the installer yourself."),
     onOff("auto_update", "Update automatically", "On by default. When a newer version is out and you're not in a game, Archy downloads it, checks it against GitHub's fingerprint, installs it with no window and starts again within seconds. It waits while a game is being recorded, so a recording is never cut off. Needs \"Check for updates\".",
       "Always being on the latest version without lifting a finger.", "Updating only when you choose to (Archy asks first)."),
+    onOff("project_history", "Version history for projects", "Every time you save an editor project, Archy keeps that version beside it (up to 60 per project), so you can go back to an older one or branch it into a new project, like commits on GitHub. Added videos and sounds are kept once and shared between versions, so this uses some disk space.",
+      "Trying bold edits knowing you can always go back.", "Projects keep only their latest save; no extra disk space is used. Versions you already have stay."),
     onOff("discord_status", "Show Archy on your Discord status", "Your Discord profile shows Archy and the game you're clipping (just Archy when there's no game). It talks only to the Discord app on this PC. Needs the Discord desktop app open.",
       "Friends seeing what you're playing and that Archy has your back.", "Your Discord status is never touched.", false),
     logCard());
@@ -2442,16 +2444,40 @@ async function updateDialog(u = null) {
   }
   knownUpdate = u; setUpdateDot(true); setUpd("idle");
   const status = el("p", { class: "sub" });
+  const bar = el("div", { class: "upd-bar", hidden: true }, el("div", { class: "upd-fill" }));
+  const fill = bar.firstChild;
+  const mb = (n) => (n / 1048576).toFixed(1);
   const install = el("button", { class: "btn primary", text: "Install now", onclick: async () => {
     install.disabled = true;
-    status.textContent = "Downloading the installer… (checked against GitHub's fingerprint before it runs)";
-    try { await invoke("install_update", { silent: true }); status.textContent = "Updating silently. Archy will be back in a moment on the new version; your clips and settings are kept."; toast("Updating Archy silently, back soon"); }
-    catch (err) { status.textContent = "Update failed: " + err; install.disabled = false; }
+    bar.hidden = false; fill.style.width = "0%"; fill.classList.add("indeterminate");
+    status.textContent = "Starting the download…";
+    let last = { t: performance.now(), done: 0 }, rate = 0;
+    const poll = setInterval(async () => {
+      let p; try { p = await invoke("update_progress"); } catch { return; }
+      if (p.phase === "verifying") { fill.style.width = "100%"; fill.classList.remove("indeterminate"); status.textContent = "Checking the download against GitHub's fingerprint…"; return; }
+      if (p.phase !== "downloading") return;
+      const now = performance.now(), dt = (now - last.t) / 1000;
+      if (dt >= 1) { const inst = (p.done - last.done) / dt; rate = rate ? rate * 0.7 + inst * 0.3 : inst; last = { t: now, done: p.done }; }
+      if (p.total > 0) {
+        fill.classList.remove("indeterminate");
+        fill.style.width = `${Math.min(100, (p.done / p.total) * 100).toFixed(1)}%`;
+        const left = rate > 1024 ? Math.ceil((p.total - p.done) / rate) : 0;
+        const eta = left ? ` · about ${left >= 90 ? `${Math.ceil(left / 60)} min` : `${left} s`} left` : "";
+        status.textContent = `Downloading ${mb(p.done)} of ${mb(p.total)} MB${rate > 1024 ? ` · ${(rate / 1048576).toFixed(2)} MB/s` : ""}${eta}`;
+      } else status.textContent = `Downloading ${mb(p.done)} MB…`;
+    }, 500);
+    try {
+      await invoke("install_update", { silent: true });
+      clearInterval(poll); fill.style.width = "100%"; fill.classList.remove("indeterminate");
+      status.textContent = "Installing. Archy will be back in a moment on the new version; your clips and settings are kept.";
+      toast("Updating Archy, back soon");
+    } catch (err) { clearInterval(poll); bar.hidden = true; status.textContent = `Update failed: ${err}`; install.disabled = false; install.textContent = "Try again"; }
   } });
   show([
     el("p", { class: "upd-big", text: `Archy ${u.version} is available` }),
     u.notes ? notesView(u.notes) : el("p", { class: "sub", text: "Fixes and improvements." }),
     el("a", { href: "#", class: "sub", text: "Open the release page", onclick: (e) => { e.preventDefault(); invoke("open_release_page", { url: u.page }).catch((err) => toast(String(err))); } }),
+    bar,
     status,
   ], [
     el("button", { class: "btn", text: "Skip this version", onclick: () => { save({ skipped_version: u.version }, `Won't ask about ${u.version} again`); knownUpdate = null; setUpdateDot(false); close(); } }),
@@ -2474,6 +2500,9 @@ async function checkUpdate(openDialog = true) {
     try { await invoke("auto_update_now"); } catch (e) { console.warn("automatic update:", String(e)); }
     return;
   }
+  // Never put the banner over a game: the sidebar dot is enough while recording.
+  let busy = false; try { busy = await invoke("is_recording"); } catch {}
+  if (busy) return;
   if (openDialog) updateDialog(u);
   else if (fresh) toast(`Archy ${u.version} is available: click Check for updates`);
 }

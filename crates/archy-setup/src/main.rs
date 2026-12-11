@@ -575,13 +575,14 @@ mod silent_guard_tests {
 
 /// `--silent`: the automatic update. No window: upgrades the existing install in
 /// place, restarts the tray app and leaves the Archy window closed. The result is logged.
-fn silent_update() {
+fn silent_update(user_chose: bool) {
     let Some(dir) = registered_dir() else {
         log("silent update: Archy isn't installed, nothing to update");
         return;
     };
     // Closing Archy ends a recording in progress. Unknown state counts as recording.
-    if recording_blocks_update(archy_core::status::Status::read(), archy_core::status::path().exists(), &archy_processes()) {
+    // Only the automatic update waits: when the user chose to install (`--now`), they know it restarts Archy.
+    if !user_chose && recording_blocks_update(archy_core::status::Status::read(), archy_core::status::path().exists(), &archy_processes()) {
         log("silent update: a game is being recorded (or its state is unknown), update skipped");
         return;
     }
@@ -597,7 +598,7 @@ fn main() {
     if args.iter().any(|a| a == "--uninstall") {
         uninstall();
     } else if args.iter().any(|a| a == "--silent") {
-        silent_update();
+        silent_update(args.iter().any(|a| a == "--now"));
     } else {
         // --update: the in-app updater; the wizard starts installing at once.
         wizard::run(args.iter().any(|a| a == "--update"));

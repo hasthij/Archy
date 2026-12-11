@@ -2232,18 +2232,30 @@ fn main() {
                                     std::thread::sleep(std::time::Duration::from_secs(6 * 60 * 60));
                                     continue;
                                 }
-                                Err(e) if e == "recording" => {
+                                Err(e) if e == archy_core::update::RECORDING => {
                                     // Not during a game: look again in 10 minutes instead of 6 hours.
                                     std::thread::sleep(std::time::Duration::from_secs(10 * 60));
                                     continue;
                                 }
-                                Err(e) => log(&format!("automatic update to {} didn't run: {e}", u.version)),
+                                Err(e) if e == archy_core::update::GAVE_UP => {
+                                    log(&format!("automatic update to {} gave up after {} tries; it is only offered now", u.version, archy_core::update::MAX_AUTO_TRIES));
+                                }
+                                Err(e) => {
+                                    // A failed try (download or installer): look again in 30 minutes, up to the try limit.
+                                    log(&format!("automatic update to {} didn't run: {e}", u.version));
+                                    std::thread::sleep(std::time::Duration::from_secs(30 * 60));
+                                    continue;
+                                }
                             }
                         }
-                        if u.version != s.skipped_version && u.version != told {
+                        // Never pop a banner over a game: it waits for the next look.
+                        if u.version != s.skipped_version && u.version != told && !recording_now() {
                             log(&format!("update available: {}", u.version));
                             notify(hwnd, &format!("Archy {} is available", u.version), "Click to see what's new and update (it asks first).", false);
                             told = u.version;
+                        } else if u.version != s.skipped_version && u.version != told {
+                            std::thread::sleep(std::time::Duration::from_secs(10 * 60)); // in a game: ask again after it
+                            continue;
                         }
                     }
                 }

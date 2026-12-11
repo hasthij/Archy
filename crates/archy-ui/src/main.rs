@@ -12,6 +12,7 @@ mod bgkey;
 mod bgml;
 mod captions;
 mod editor;
+mod history;
 mod projects;
 mod timeline;
 mod tracker;
@@ -594,15 +595,30 @@ fn recorder_may_be_recording() -> bool {
 #[tauri::command]
 async fn install_update(silent: Option<bool>) -> Result<(), String> {
     let silent = silent.unwrap_or(false);
-    if silent && recorder_may_be_recording() {
-        return Err("A game is being recorded right now. Archy will update by itself when you're out of the game.".into());
-    }
     let update = OFFERED.lock().ok().and_then(|o| o.clone()).ok_or("no update offered")?;
-    let path = tauri::async_runtime::spawn_blocking(move || archy_core::update::download(&update))
-        .await
-        .map_err(|e| e.to_string())??;
-    std::process::Command::new(&path).arg(if silent { "--silent" } else { "--update" }).spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
-    Ok(())
+    // The user chose this, so a recording in progress doesn't stop it (only the automatic update waits).
+    tauri::async_runtime::spawn_blocking(move || {
+        if silent {
+            return archy_core::update::install_now(&update);
+        }
+        let path = archy_core::update::download(&update)?;
+        std::process::Command::new(&path).arg("--update").spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Whether a game is being recorded (or can't be told): the update banner and dialog wait.
+#[tauri::command]
+fn is_recording() -> bool {
+    recorder_may_be_recording()
+}
+
+/// How far the installer download is, for the progress bar.
+#[tauri::command]
+fn update_progress() -> archy_core::update::Progress {
+    archy_core::update::progress()
 }
 
 /// Automatic update: installs the offered update quietly, but never while a game is
@@ -884,10 +900,61 @@ fn save_folder() -> PathBuf {
 
 /// Saves the edit and every file it uses into one bundle in the Projects folder.
 #[tauri::command]
-async fn save_project(name: String, state: String, files: Vec<String>, replace: Option<String>) -> Result<projects::ProjectEntry, String> {
-    tauri::async_runtime::spawn_blocking(move || projects::save(&save_folder(), &name, &state, &files, replace.as_deref()))
-        .await
-        .map_err(|_| "couldn't save the project".to_string())?
+async fn save_project(
+    name: String,
+    state: String,
+    files: Vec<String>,
+    replace: Option<String>,
+    note: Option<String>,
+    auto: Option<bool>,
+    meta: Option<serde_json::Value>,
+) -> Result<SavedProject, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = projects::save(&save_folder(), &name, &state, &files, replace.as_deref())?;
+        // The project is saved either way; a history problem is reported beside it, not instead of it.
+        let (mut version, mut history_error) = (None, None);
+        if Settings::load().0.project_history {
+            let snap = history::snapshot(Path::new(&entry.path), &state, &files, note.as_deref().unwrap_or(""), auto.unwrap_or(false), meta.unwrap_or_default());
+            match snap {
+                Ok(v) => version = v,
+                Err(e) => history_error = Some(e),
+            }
+        }
+        Ok(SavedProject { entry, version, history_error })
+    })
+    .await
+    .map_err(|_| "couldn't save the project".to_string())?
+}
+
+/// A saved project plus the version it left in the history (None: nothing changed, or history is off).
+#[derive(serde::Serialize)]
+struct SavedProject {
+    #[serde(flatten)]
+    entry: projects::ProjectEntry,
+    version: Option<history::Version>,
+    history_error: Option<String>,
+}
+
+#[tauri::command]
+fn history_list(path: String) -> Result<Vec<history::Version>, String> {
+    Ok(history::list(&project_path(&path)?))
+}
+
+/// The files of a version, ready for `save_project` (a restore) or a copy.
+#[tauri::command]
+async fn history_checkout(path: String, id: String) -> Result<history::Checkout, String> {
+    let p = project_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || history::checkout(&p, &id)).await.map_err(|_| "couldn't read that version".to_string())?
+}
+
+#[tauri::command]
+fn history_note(path: String, id: String, note: String) -> Result<history::Version, String> {
+    history::set_note(&project_path(&path)?, &id, &note)
+}
+
+#[tauri::command]
+fn history_delete(path: String, id: String) -> Result<(), String> {
+    history::delete(&project_path(&path)?, &id)
 }
 
 #[tauri::command]
@@ -1206,9 +1273,13 @@ fn open_projects_folder() -> Result<(), String> {
 #[tauri::command]
 async fn rename_project(path: String, name: String) -> Result<projects::ProjectEntry, String> {
     let p = project_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || projects::rename(&save_folder(), &p, &name))
-        .await
-        .map_err(|_| "couldn't rename the project".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = projects::rename(&save_folder(), &p, &name)?;
+        history::follow_rename(&p, Path::new(&entry.path));
+        Ok(entry)
+    })
+    .await
+    .map_err(|_| "couldn't rename the project".to_string())?
 }
 
 /// Duplicates a project ("<name> copy").
@@ -1224,9 +1295,17 @@ async fn copy_project(path: String) -> Result<projects::ProjectEntry, String> {
 #[tauri::command]
 async fn recycle_project(path: String) -> Result<(), String> {
     let p = project_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || archy_core::files::recycle(&p).map_err(|e| e.to_string()))
-        .await
-        .map_err(|_| "couldn't delete it".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        archy_core::files::recycle(&p).map_err(|e| e.to_string())?;
+        // Its history goes to the Recycle Bin too, so restoring the project can bring it back whole.
+        let h = history::dir_of(&p);
+        if h.is_dir() {
+            archy_core::files::recycle(&h)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "couldn't delete it".to_string())?
 }
 
 /// A copy of a staged file the trim popup can play (for formats the window can't).
@@ -1939,7 +2018,13 @@ fn main() {
             check_update,
             install_update,
             open_release_page,
-            auto_update_now
+            auto_update_now,
+            update_progress,
+            history_list,
+            history_checkout,
+            history_note,
+            history_delete,
+            is_recording
         ])
         .run(tauri::generate_context!())
         .expect("Archy window failed to start");

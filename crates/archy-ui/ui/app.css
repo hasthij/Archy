@@ -512,6 +512,27 @@ textarea { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid
 .wn-step p { margin: 2px 0 0; }
 .wn-n { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--accent); color: #fff; }
 .setting.flash { outline: 2px solid var(--accent); outline-offset: 3px; transition: outline-color 0.3s; }
+.upd-bar { height: 8px; margin: 10px 0 4px; border-radius: 4px; background: var(--bg); border: 1px solid var(--line-soft); overflow: hidden; }
+.upd-fill { height: 100%; width: 0; background: var(--accent); transition: width 0.4s linear; }
+.upd-fill.indeterminate { width: 35% !important; animation: upd-slide 1.1s ease-in-out infinite; }
+@keyframes upd-slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+@media (prefers-reduced-motion: reduce) { .upd-fill.indeterminate { animation: none; margin-left: 0; } }
+.ver-box { width: min(640px, 100%); }
+.ver-new { display: flex; gap: 8px; margin: 8px 0 4px; }
+.ver-new input { flex: 1; }
+.ver-list { display: flex; flex-direction: column; margin-top: 8px; max-height: 46vh; overflow-y: auto; }
+.ver-row { display: flex; gap: 12px; align-items: center; padding: 8px 4px; border-top: 1px solid var(--line-soft); }
+.ver-row.cur { background: var(--bg); border-radius: 8px; }
+.ver-dot { width: 10px; height: 10px; flex: none; border-radius: 50%; border: 2px solid var(--accent); }
+.ver-row.cur .ver-dot { background: var(--accent); }
+.ver-main { flex: 1; min-width: 0; }
+.ver-head { display: flex; align-items: center; gap: 6px; }
+.ver-head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ver-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: #fff; }
+.ver-badge.dim { background: var(--line); color: var(--muted); }
+.ver-acts { display: flex; gap: 4px; flex: none; }
+.ver-acts .btn { padding: 4px 8px; font-size: 12px; }
+.ver-empty { color: var(--muted); padding: 14px 4px; }
 .upd-spin { width: 28px; height: 28px; margin: 14px 0 6px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

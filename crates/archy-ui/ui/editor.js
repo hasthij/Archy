@@ -446,6 +446,7 @@ function closeEditor() {
   if (!ed) return;
   if (ed.busy) { toast("Exporting: wait for it to finish, or press Cancel export"); return; }
   stopAudio();
+  document.getElementById("ver-back")?.remove();
   ed.ghost = null; ed.ghostPin = false;
   for (const it of ed.items) if (it.el) { it.el.pause(); it.el.removeAttribute("src"); it.el.load(); }
   if (ed.audio.ctx) ed.audio.ctx.close().catch(() => {});
@@ -678,6 +679,7 @@ const ED_ICONS = {
   full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   music: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
   video: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M22 8l-6 4 6 4z"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
   save: '<path d="M5 3h11l3 3v15H5z"/><path d="M8 3v6h8V3M8 21v-7h8v7"/>',
   swap: '<path d="M4 8h13l-3-3M20 16H7l3 3"/>',
   type: '<path d="M5 6V4h14v2M12 4v16M9 20h6"/>',
@@ -822,6 +824,7 @@ function buildEditor() {
       (d.title = el("span", { class: "ed-title", text: `Edit · ${ed.clip.name}`, title: "Click to rename (F2)" })),
       iconBtn("swap", "Change clip", { onclick: async () => { if (projectUnsaved() && !autoSaveOn() && !confirm("This project has changes you haven't saved. Change clip anyway?")) return; await flushSave(); closeEditor(); window.openPicker?.(); } }),
       (d.saveProject = iconBtn("save", "Save project", { title: "Save the edit and its clips as one project you can reopen or send to someone", onclick: () => saveProject() })),
+      (d.historyBtn = iconBtn("history", "Version history", { title: "Version history: go back to an earlier save, or branch it into a new project", onclick: () => historyDialog() })),
       (d.saveChip = el("span", { class: "ed-savechip", role: "status", "aria-live": "polite" })),
       d.exportBtn,
       (d.close = iconBtn("x", "Close", { onclick: leaveEditor }))),
@@ -3064,6 +3067,8 @@ function renderTools() {
       el("button", { class: "btn", "aria-pressed": String(!ed.snapOff), text: ed.snapOff ? "Magnet: off" : "Magnet: on", title: "On: no gaps. Off: free placement.",
         onclick: () => setMagnet(!ed.snapOff) })),
     el("div", { class: "ed-row" }, el("button", { class: "btn", text: ed.projectPath ? "Update project" : "Save project", onclick: () => saveProject() })),
+    el("div", { class: "ed-row" }, el("button", { class: "btn", text: "Version history",
+      title: "Every save is a version you can go back to, or branch into a new project, like commits on GitHub", onclick: () => historyDialog() })),
     el("div", { class: "ed-row" },
       (() => {
         const input = el("input", { type: "text", class: "rename-input", value: ed.projectName || `${ed.clip.name} project`, "aria-label": "Project name", maxlength: "80", spellcheck: "false" });
@@ -6734,8 +6739,11 @@ async function leaveEditor() {
 window.editorAutoSave = autoSaveOn;
 window.editorFlush = async () => { await flushSave(); return !projectUnsaved?.() || !ed; };
 
+/// A small summary stored with each version, so the history list can show what changed without opening it.
+function metaOf(state) { return { clips: state.clips?.length ?? 0, items: state.items?.length ?? 0, media: state.media?.length ?? 0, dur: state.duration ?? 0 }; }
+
 async function saveProject(opts = {}) {
-  if (ed.busy || ed.saving) return;
+  if (ed.busy || ed.saving || (ed.restoring && !opts.restoring)) return null;
   const silent = !!opts.silent;
   const mine = ed;
   mine.saving = true;
@@ -6745,18 +6753,162 @@ async function saveProject(opts = {}) {
   try {
     const { state, files } = projectData();
     const sigNow = JSON.stringify({ ...state, saved: 0 });   // what was written, so an edit made while saving still counts as unsaved
-    const entry = await invoke("save_project", { name: state.name, state: JSON.stringify(state), files, replace: mine.projectPath || null });
+    const entry = await invoke("save_project", { name: state.name, state: JSON.stringify(state), files, replace: mine.projectPath || null,
+      note: opts.note || null, auto: silent, meta: metaOf(state) });
     mine.projectPath = entry.path; mine.projectName = entry.name;
     mine.savedSig = sigNow;
     mine.savedAt = clockNow();
     if (ed === mine) refreshSaveChip();
     if (entry.missing?.length) setTimeout(() => toast(`Saved, but ${entry.missing.join(", ")} could not be found and is not in the project`), 2500);
     btn.classList.add("saved-flash"); setTimeout(() => btn.classList.remove("saved-flash"), 1200);
-    if (silent) toast(`Auto-saved ${entry.name}`);
+    if (entry.history_error) setTimeout(() => toast(`Saved, but the version history could not be updated: ${entry.history_error}`), 2500);
+    if (opts.quiet) { /* the caller says what happened */ }
+    else if (silent) toast(`Auto-saved ${entry.name}`);
     else toast(wasSaved ? `Updated ${entry.name} (same project, no copy)` : `Saved to Projects: ${entry.name}. It holds the clips too, so you can send it to someone`);
     window.loadProjects?.();
-  } catch (e) { toast(silent ? `Auto-save failed: ${e}` : String(e)); }
+    return entry;
+  } catch (e) { toast(silent ? `Auto-save failed: ${e}` : String(e)); return null; }
   finally { btn.disabled = false; mine.saving = false; }
+}
+
+// ---------- version history ----------
+const agoText = (ts) => {
+  const s = Math.max(0, (Date.now() - ts) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+};
+const versionLabel = (v) => v.note || (v.auto ? "Auto-save" : "Saved");
+/// "+2 clips · −1 item · 0:42": what this version changed compared with the one before it.
+function versionDelta(v, prev) {
+  const m = v.meta || {};
+  if (!prev) return `${m.clips ?? 0} clip${m.clips === 1 ? "" : "s"} · ${m.items ?? 0} item${m.items === 1 ? "" : "s"} · ${fmt(m.dur ?? 0)}`;
+  const p = prev.meta || {};
+  const parts = [];
+  for (const [k, one, many] of [["clips", "clip", "clips"], ["items", "item", "items"], ["media", "file", "files"]]) {
+    const d = (m[k] ?? 0) - (p[k] ?? 0);
+    if (d) parts.push(`${d > 0 ? "+" : "−"}${Math.abs(d)} ${Math.abs(d) === 1 ? one : many}`);
+  }
+  if (Math.abs((m.dur ?? 0) - (p.dur ?? 0)) >= 0.05) parts.push(`length ${fmt(p.dur ?? 0)} → ${fmt(m.dur ?? 0)}`);
+  return parts.length ? parts.join(" · ") : "edited";
+}
+
+/// Brings a version back (or, with `asCopy`, branches it into a new project) and opens the result.
+/// What you had is saved as a version first, so going back never loses anything.
+async function useVersion(v, asCopy) {
+  const mine = ed;
+  if (!mine || mine.busy || mine.saving || mine.restoring || !mine.projectPath) return false;
+  mine.restoring = true; // keeps auto-save out of the way until the project is reopened
+  try { return await useVersionInner(mine, v, asCopy); } finally { mine.restoring = false; }
+}
+async function useVersionInner(mine, v, asCopy) {
+  const path = mine.projectPath;
+  if (!asCopy) {
+    // Going back replaces the project file, so what is there now must be safe in the history first.
+    let on = true;
+    try { on = (await invoke("get_settings"))?.project_history !== false; } catch {}
+    if (!on) { toast("Turn on \"Version history for projects\" in Settings first: going back would otherwise lose your current work"); return false; }
+    const e = await saveProject({ note: `Before going back to "${versionLabel(v)}"`, quiet: true, restoring: true });
+    if (!e || e.history_error || projectUnsaved()) { toast("Could not keep your current work in the history first, so nothing was changed"); return false; }
+  }
+  let co;
+  try { co = await invoke("history_checkout", { path, id: v.id }); } catch (e) { toast(String(e)); return false; }
+  const state = JSON.parse(co.state);
+  state.name = asCopy ? `${mine.projectName} (from ${new Date(v.ts).toLocaleDateString([], { month: "short", day: "numeric" })} ${new Date(v.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})` : mine.projectName;
+  state.saved = Date.now();
+  if (ed !== mine || mine.busy || (!asCopy && projectUnsaved())) { toast("The edit changed while going back, so nothing was changed. Try again"); return false; }
+  let saved;
+  try {
+    saved = await invoke("save_project", { name: state.name, state: JSON.stringify(state), files: [mine.clip.path, ...co.files],
+      replace: asCopy ? null : path, note: asCopy ? `Branched from "${versionLabel(v)}"` : `Went back to "${versionLabel(v)}"`, auto: false, meta: metaOf(state) });
+  } catch (e) { toast(String(e)); return false; }
+  window.loadProjects?.();
+  closeEditor();
+  if (ed) { toast("Saved, but the editor could not be closed. Open the project again to see it"); return false; }
+  try { await openProject(saved.path); } catch (e) { toast(String(e)); return false; }
+  toast(asCopy ? `New project ${saved.name}, branched from that version` : `Went back to "${versionLabel(v)}". Your earlier work is still in the history`);
+  return true;
+}
+
+async function historyDialog() {
+  if (!ed) return;
+  document.getElementById("ver-back")?.remove();
+  if (!ed.projectPath) { toast("Save the project first: its history starts with the first save"); return; }
+  const mine = ed;
+  const path = mine.projectPath;
+  const list = el("div", { class: "ver-list" });
+  const close = () => back.remove();
+  const note = el("input", { type: "text", class: "rename-input", placeholder: "What changed? (optional)", maxlength: "120", "aria-label": "Version note", spellcheck: "false" });
+  const saveBtn = el("button", { class: "btn primary", text: "Save version" });
+  const offNote = el("p", { class: "ed-note", hidden: true, text: "Version history is off in Settings, so saving no longer adds versions. Existing ones stay." });
+  const box = el("div", { class: "upd-box ver-box", role: "dialog", "aria-modal": "true", "aria-label": "Version history" },
+    el("div", { class: "upd-top" }, el("h3", { text: "Version history" }), el("span", { class: "sub", text: mine.projectName })),
+    el("div", { class: "upd-body" },
+      el("p", { class: "ed-note", text: "Every save leaves a version. Go back to any of them, or branch one into a new project and carry on from there. Going back saves your current work as a version first." }),
+      el("div", { class: "ver-new" }, note, saveBtn), offNote, list),
+    el("div", { class: "upd-actions" }, el("button", { class: "btn", text: "Close", onclick: close })));
+  const back = el("div", { class: "upd-back", id: "ver-back" }, box);
+  back.addEventListener("click", (e) => { if (e.target === back) close(); });
+  back.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Escape") close(); });
+  note.addEventListener("keydown", (k) => { if (k.key === "Enter") saveBtn.click(); });
+  document.body.append(back);
+  note.focus();
+  invoke("get_settings").then((s) => { offNote.hidden = s?.project_history !== false; }).catch(() => {});
+
+  const render = async () => {
+    let versions;
+    try { versions = await invoke("history_list", { path }); } catch (e) { list.replaceChildren(el("p", { class: "ed-note", text: String(e) })); return; }
+    if (!back.isConnected) return;
+    if (!versions.length) { list.replaceChildren(el("p", { class: "ver-empty", text: "No versions yet. Press Save version, or just save the project." })); return; }
+    const current = ed === mine && !projectUnsaved() ? versions[0].id : null;
+    list.replaceChildren(...versions.map((v, i) => {
+      const prev = versions[i + 1];
+      const row = el("div", { class: "ver-row" + (v.id === current ? " cur" : "") });
+      const title = el("b", { text: versionLabel(v) });
+      const busy = (b, on) => { for (const x of row.querySelectorAll("button")) x.disabled = on; if (b) b.textContent = on ? "…" : b.dataset.t; };
+      const act = (text, tip, fn) => { const b = el("button", { class: "btn", text, title: tip }); b.dataset.t = text; b.onclick = async () => { busy(b, true); try { await fn(); } finally { if (b.isConnected) busy(b, false); } }; return b; };
+      const edit = () => {
+        const input = el("input", { type: "text", class: "rename-input", value: v.note, maxlength: "120", "aria-label": "Version note", placeholder: "Name this version" });
+        const done = async (ok) => {
+          if (ok) { try { await invoke("history_note", { path, id: v.id, note: input.value }); } catch (e) { toast(String(e)); } }
+          render();
+        };
+        input.addEventListener("keydown", (k) => { k.stopPropagation(); if (k.key === "Enter") done(true); else if (k.key === "Escape") done(false); });
+        input.addEventListener("blur", () => done(true));
+        title.replaceWith(input); input.focus(); input.select();
+      };
+      let sure = false;
+      const del = act("Delete", "Removes this version from the history (the project itself is not touched)", async () => {
+        if (!sure) { sure = true; del.dataset.t = "Sure?"; del.textContent = "Sure?"; setTimeout(() => { sure = false; del.dataset.t = "Delete"; if (del.isConnected) del.textContent = "Delete"; }, 3000); return; }
+        try { await invoke("history_delete", { path, id: v.id }); } catch (e) { toast(String(e)); }
+        render();
+      });
+      row.append(
+        el("div", { class: "ver-dot" }),
+        el("div", { class: "ver-main" },
+          el("div", { class: "ver-head" }, title,
+            ...(v.id === current ? [el("span", { class: "ver-badge", text: "current" })] : []),
+            ...(v.auto ? [el("span", { class: "ver-badge dim", text: "auto" })] : [])),
+          el("div", { class: "sub", text: `${agoText(v.ts)} · ${new Date(v.ts).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} · ${versionDelta(v, prev)}` })),
+        el("div", { class: "ver-acts" },
+          ...(v.id === current ? [] : [act("Go back", "Make the project exactly like this version. What you have now is saved as a version first.", async () => { if (await useVersion(v, false)) close(); })]),
+          act("Branch", "Make a new project from this version and open it; this project stays as it is", async () => { if (await useVersion(v, true)) close(); }),
+          el("button", { class: "btn", text: "Note", title: "Name this version", onclick: edit }),
+          del));
+      return row;
+    }));
+  };
+  saveBtn.onclick = async () => {
+    if (ed !== mine) { close(); return; }
+    saveBtn.disabled = true;
+    try {
+      const e = await saveProject({ note: note.value.trim(), quiet: true });
+      if (e) { toast(e.version ? "Version saved" : "Nothing changed since the last version"); note.value = ""; }
+    } finally { saveBtn.disabled = false; }
+    render();
+  };
+  render();
 }
 
 /// Opens a saved bundle: unpacks it, then rebuilds the edit exactly as it was.

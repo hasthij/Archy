@@ -10,6 +10,8 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const RELEASES: &str = "https://api.github.com/repos/hasthij/Archy/releases?per_page=10";
 const RELEASE_PAGE_PREFIX: &str = "https://github.com/hasthij/Archy/";
@@ -25,6 +27,8 @@ pub struct Update {
     pub page: String,
     /// What's new (the release notes, Markdown, shortened).
     pub notes: String,
+    /// Installer size in bytes (0 = unknown), for the progress bar.
+    pub size: u64,
     #[serde(skip)]
     download: String,
     #[serde(skip)]
@@ -153,86 +157,196 @@ fn newest(releases: &serde_json::Value, current: &str) -> Result<Option<Update>,
         version: format!("{}.{}.{}", version.0, version.1, version.2),
         page: page.to_string(),
         notes: release["body"].as_str().unwrap_or_default().chars().take(3000).collect(),
+        size: asset["size"].as_u64().unwrap_or(0),
         download,
         sha256,
     }))
 }
 
-/// Downloads the update's installer to the temp folder and verifies it.
+/// What the installer download is doing right now, for the progress bar.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Progress {
+    /// "idle" | "downloading" | "verifying"
+    pub phase: &'static str,
+    pub done: u64,
+    pub total: u64,
+}
+
+static PHASE: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub fn progress() -> Progress {
+    let phase = match PHASE.load(Ordering::Relaxed) {
+        1 => "downloading",
+        2 => "verifying",
+        _ => "idle",
+    };
+    Progress { phase, done: DONE.load(Ordering::Relaxed), total: TOTAL.load(Ordering::Relaxed) }
+}
+
+fn set_progress(phase: u64, done: u64, total: u64) {
+    PHASE.store(phase, Ordering::Relaxed);
+    DONE.store(done, Ordering::Relaxed);
+    TOTAL.store(total, Ordering::Relaxed);
+}
+
+/// A download that gets less than 1 KB/s for this many seconds is given up on (and resumed).
+const STALL_SECONDS: &str = "60";
+/// Tries per download; each one carries on from the bytes already saved.
+const DOWNLOAD_TRIES: u32 = 5;
+/// The whole download, however slow the connection: a 36 MB file at 50 KB/s takes about 12 minutes.
+const DOWNLOAD_CAP: Duration = Duration::from_secs(45 * 60);
+
+fn file_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// One curl run that carries on from what is already in `path`. Reports the saved bytes as it goes.
+fn run_curl(path: &std::path::Path, url: &str, total: u64, deadline: Instant) -> Result<(), String> {
+    let mut child = curl()
+        .args([
+            "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
+            "--speed-limit", "1024", "--speed-time", STALL_SECONDS, "-C", "-", "-o",
+        ])
+        .arg(path)
+        .arg(url)
+        .spawn()
+        .map_err(|e| format!("couldn't run curl: {e}"))?;
+    loop {
+        set_progress(1, file_len(path), total);
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("the download was interrupted".into()),
+            Ok(None) if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the download took too long".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Downloads the update's installer and verifies it. A slow or dropped connection is carried on from
+/// where it stopped (a few tries), and `progress()` says how far along it is.
 pub fn download(update: &Update) -> Result<PathBuf, String> {
     // A folder only this user can write (not the shared temp folder), so the verified file can't be
     // swapped before it is launched.
     let dir = crate::settings::app_dir().join("update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't prepare the update folder: {e}"))?;
     let path = dir.join(format!("Archy-Setup-{}.exe", update.version));
-    let _ = std::fs::remove_file(&path);
-    let status = curl()
-        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--max-time", "300", "-o"])
-        .arg(&path)
-        .arg(&update.download)
-        .status()
-        .map_err(|e| format!("couldn't run curl: {e}"))?;
-    if !status.success() {
-        return Err("the download failed".into());
-    }
-    {
-        let expected = &update.sha256;
-        let out = Command::new(system_tool("certutil.exe"))
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("-hashfile")
-            .arg(&path)
-            .arg("SHA256")
-            .output()
-            .map_err(|e| e.to_string())?;
-        let actual = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|l| l.trim().replace(' ', "").to_lowercase())
-            .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()));
-        if expected.is_empty() || actual.as_deref() != Some(expected.as_str()) {
-            let _ = std::fs::remove_file(&path);
-            return Err("the download didn't match GitHub's fingerprint, so it wasn't run".into());
-        }
-    }
-    Ok(path)
+    let result = fetch_and_verify(update, &path);
+    set_progress(0, 0, 0);
+    result.map(|()| path)
 }
 
-/// Where the version of the last silent install attempt is kept (inside the folder only this user can write).
+fn fetch_and_verify(update: &Update, path: &std::path::Path) -> Result<(), String> {
+    let deadline = Instant::now() + DOWNLOAD_CAP;
+    // A leftover bigger than the installer is not a partial download of it.
+    if update.size > 0 && file_len(path) > update.size {
+        let _ = std::fs::remove_file(path);
+    }
+    let mut last = String::from("the download failed");
+    let mut complete = update.size > 0 && file_len(path) == update.size;
+    for _ in 0..DOWNLOAD_TRIES {
+        if complete || Instant::now() > deadline {
+            break;
+        }
+        match run_curl(path, &update.download, update.size, deadline) {
+            Ok(()) => complete = true,
+            Err(e) => last = e,
+        }
+    }
+    if !complete {
+        return Err(format!("{last}; the part already saved is kept, so trying again carries on from it"));
+    }
+    set_progress(2, file_len(path), update.size);
+    let out = Command::new(system_tool("certutil.exe"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-hashfile")
+        .arg(path)
+        .arg("SHA256")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let actual = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().replace(' ', "").to_lowercase())
+        .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()));
+    if update.sha256.is_empty() || actual.as_deref() != Some(update.sha256.as_str()) {
+        let _ = std::fs::remove_file(path);
+        return Err("the download didn't match GitHub's fingerprint, so it wasn't run".into());
+    }
+    Ok(())
+}
+
+/// Where the count of silent install tries is kept (inside the folder only this user can write):
+/// "<version> <tries>".
 fn attempt_file(dir: &std::path::Path) -> PathBuf {
     dir.join("silent-attempt.txt")
 }
 
-/// True when a silent install of `version` was already started. A silent install that leaves the
-/// old version in place (a bad installer) must not repeat forever: the second time it is only offered.
-fn attempted_in(dir: &std::path::Path, version: &str) -> bool {
-    std::fs::read_to_string(attempt_file(dir)).is_ok_and(|v| v.trim() == version)
+/// Silent tries so far for `version` (a try that failed to download, or whose installer left the old
+/// version in place, counts). The next version starts again at 0.
+fn attempts_in(dir: &std::path::Path, version: &str) -> u32 {
+    let text = std::fs::read_to_string(attempt_file(dir)).unwrap_or_default();
+    let mut it = text.split_whitespace();
+    match (it.next(), it.next().and_then(|n| n.parse().ok())) {
+        (Some(v), Some(n)) if v == version => n,
+        // The file of 1.1.1 held just the version: one try.
+        (Some(v), None) if v == version => 1,
+        _ => 0,
+    }
 }
 
-fn mark_attempt_in(dir: &std::path::Path, version: &str) {
+fn set_attempts_in(dir: &std::path::Path, version: &str, tries: u32) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(attempt_file(dir), version);
+    let _ = std::fs::write(attempt_file(dir), format!("{version} {tries}"));
 }
+
+/// Silent tries per version before it is only offered.
+pub const MAX_AUTO_TRIES: u32 = 4;
+/// `install_silently` error: a game is being recorded; look again soon.
+pub const RECORDING: &str = "recording";
+/// `install_silently` error: the tries are used up; the update is only offered now.
+pub const GAVE_UP: &str = "gave up";
 
 /// Automatic update: downloads the installer, checks it, and starts it with `--silent` (no window; it
-/// closes Archy and starts it again). `recording` is asked after the download too, because a game may
-/// have started meanwhile. Each version is tried silently once; after that it is only offered.
+/// closes Archy and starts it again). `recording` is asked before and after the download, because a game
+/// may have started meanwhile. A version gets `MAX_AUTO_TRIES` tries (the caller waits between them), then
+/// it is only offered. Waiting for a game to end doesn't use up a try.
 pub fn install_silently(update: &Update, recording: &dyn Fn() -> bool) -> Result<(), String> {
     let dir = crate::settings::app_dir().join("update");
-    if attempted_in(&dir, &update.version) {
-        return Err("this version was already installed silently once; update it from the Updates dialog".into());
+    let tries = attempts_in(&dir, &update.version);
+    if tries >= MAX_AUTO_TRIES {
+        return Err(GAVE_UP.into());
     }
     if recording() {
-        return Err("recording".into());
+        return Err(RECORDING.into());
     }
+    set_attempts_in(&dir, &update.version, tries + 1);
     let path = download(update)?;
     if recording() {
-        return Err("recording".into());
+        set_attempts_in(&dir, &update.version, tries);
+        return Err(RECORDING.into());
     }
     Command::new(&path)
         .arg("--silent")
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("couldn't start the installer: {e}"))?;
-    mark_attempt_in(&dir, &update.version);
+    Ok(())
+}
+
+/// The update the user chose to install: no recording check, they know the recorder will restart.
+pub fn install_now(update: &Update) -> Result<(), String> {
+    let path = download(update)?;
+    Command::new(&path)
+        .args(["--silent", "--now"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("couldn't start the installer: {e}"))?;
     Ok(())
 }
 
@@ -247,14 +361,36 @@ mod tests {
     }
 
     #[test]
-    fn a_version_is_installed_silently_only_once() {
+    fn silent_tries_are_counted_per_version() {
         let dir = std::env::temp_dir().join(format!("archy-attempt-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(!super::attempted_in(&dir, "1.1.0"));
-        super::mark_attempt_in(&dir, "1.1.0");
-        assert!(super::attempted_in(&dir, "1.1.0"));
-        assert!(!super::attempted_in(&dir, "1.2.0"), "the next version gets its own try");
+        assert_eq!(super::attempts_in(&dir, "1.1.0"), 0);
+        super::set_attempts_in(&dir, "1.1.0", 3);
+        assert_eq!(super::attempts_in(&dir, "1.1.0"), 3);
+        assert_eq!(super::attempts_in(&dir, "1.2.0"), 0, "the next version gets its own tries");
+        std::fs::write(super::attempt_file(&dir), "1.1.0").unwrap();
+        assert_eq!(super::attempts_in(&dir, "1.1.0"), 1, "the old one-line file counts as one try");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_update_gives_up_after_its_tries_and_never_downloads() {
+        let dir = crate::settings::app_dir().join("update");
+        let backup = std::fs::read_to_string(super::attempt_file(&dir)).ok();
+        super::set_attempts_in(&dir, "9.9.9", super::MAX_AUTO_TRIES);
+        let u = super::Update {
+            version: "9.9.9".into(), page: String::new(), notes: String::new(), size: 0,
+            download: "https://github.com/x".into(), sha256: String::new(),
+        };
+        assert_eq!(super::install_silently(&u, &|| false), Err(super::GAVE_UP.to_string()));
+        // A game in progress waits, and the wait is not a try.
+        super::set_attempts_in(&dir, "9.9.9", 1);
+        assert_eq!(super::install_silently(&u, &|| true), Err(super::RECORDING.to_string()));
+        assert_eq!(super::attempts_in(&dir, "9.9.9"), 1);
+        match backup {
+            Some(b) => { let _ = std::fs::write(super::attempt_file(&dir), b); }
+            None => { let _ = std::fs::remove_file(super::attempt_file(&dir)); }
+        }
     }
 
     fn release_at(tag: &str, published: &str) -> serde_json::Value {
