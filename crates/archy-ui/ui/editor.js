@@ -6867,7 +6867,7 @@ async function historyDialog() {
       const row = el("div", { class: "ver-row" + (v.id === current ? " cur" : "") });
       const title = el("b", { text: versionLabel(v) });
       const busy = (b, on) => { for (const x of row.querySelectorAll("button")) x.disabled = on; if (b) b.textContent = on ? "…" : b.dataset.t; };
-      const act = (text, tip, fn) => { const b = el("button", { class: "btn", text, title: tip }); b.dataset.t = text; b.onclick = async () => { busy(b, true); try { await fn(); } finally { if (b.isConnected) busy(b, false); } }; return b; };
+      const act = (text, tip, fn, cls = "btn") => { const b = el("button", { class: cls, text, title: tip }); b.dataset.t = text; b.onclick = async () => { busy(b, true); try { await fn(); } finally { if (b.isConnected) busy(b, false); } }; return b; };
       const edit = () => {
         const input = el("input", { type: "text", class: "rename-input", value: v.note, maxlength: "120", "aria-label": "Version note", placeholder: "Name this version" });
         const done = async (ok) => {
@@ -6892,7 +6892,7 @@ async function historyDialog() {
             ...(v.auto ? [el("span", { class: "ver-badge dim", text: "auto" })] : [])),
           el("div", { class: "sub", text: `${agoText(v.ts)} · ${new Date(v.ts).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} · ${versionDelta(v, prev)}` })),
         el("div", { class: "ver-acts" },
-          ...(v.id === current ? [] : [act("Go back", "Make the project exactly like this version. What you have now is saved as a version first.", async () => { if (await useVersion(v, false)) close(); })]),
+          ...(v.id === current ? [] : [act("Go back", "Make the project exactly like this version. What you have now is saved as a version first.", async () => { if (await useVersion(v, false)) close(); }, "btn primary")]),
           act("Branch", "Make a new project from this version and open it; this project stays as it is", async () => { if (await useVersion(v, true)) close(); }),
           el("button", { class: "btn", text: "Note", title: "Name this version", onclick: edit }),
           del));
