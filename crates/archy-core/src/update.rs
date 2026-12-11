@@ -237,9 +237,29 @@ pub fn download(update: &Update) -> Result<PathBuf, String> {
     let dir = crate::settings::app_dir().join("update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't prepare the update folder: {e}"))?;
     let path = dir.join(format!("Archy-Setup-{}.exe", update.version));
-    let result = fetch_and_verify(update, &path);
+    let mut result = fetch_and_verify(update, &path);
+    // The installer can be re-published under the same version, which changes its fingerprint. Then the
+    // offer this app holds is stale and every retry would fail the same way: look it up again, once.
+    if result.as_ref().is_err_and(|e| e == MISMATCH) {
+        if let Some(fresh) = refreshed(update) {
+            result = fetch_and_verify(&fresh, &path);
+        }
+    }
     set_progress(0, 0, 0);
     result.map(|()| path)
+}
+
+const MISMATCH: &str = "the download didn't match GitHub's fingerprint, so it wasn't run";
+
+/// GitHub's current offer for the same version, when its installer differs from the one held (None: it
+/// is the same, or GitHub can't be reached).
+fn refreshed(old: &Update) -> Option<Update> {
+    let fresh = check("0.0.1").ok().flatten()?;
+    republished(old, &fresh).then_some(fresh)
+}
+
+fn republished(old: &Update, fresh: &Update) -> bool {
+    fresh.version == old.version && (fresh.sha256 != old.sha256 || fresh.size != old.size || fresh.download != old.download)
 }
 
 fn fetch_and_verify(update: &Update, path: &std::path::Path) -> Result<(), String> {
@@ -276,7 +296,7 @@ fn fetch_and_verify(update: &Update, path: &std::path::Path) -> Result<(), Strin
         .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()));
     if update.sha256.is_empty() || actual.as_deref() != Some(update.sha256.as_str()) {
         let _ = std::fs::remove_file(path);
-        return Err("the download didn't match GitHub's fingerprint, so it wasn't run".into());
+        return Err(MISMATCH.into());
     }
     Ok(())
 }
@@ -352,6 +372,16 @@ pub fn install_now(update: &Update) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_republished_installer_is_noticed_only_for_the_same_version() {
+        let mk = |v: &str, sha: &str, size: u64| super::Update { version: v.into(), page: String::new(), notes: String::new(), size, download: "u".into(), sha256: sha.into() };
+        let held = mk("1.1.3", "aa", 10);
+        assert!(super::republished(&held, &mk("1.1.3", "bb", 10)), "new fingerprint");
+        assert!(super::republished(&held, &mk("1.1.3", "aa", 11)), "new size");
+        assert!(!super::republished(&held, &mk("1.1.3", "aa", 10)), "same installer");
+        assert!(!super::republished(&held, &mk("1.1.4", "bb", 10)), "another version is a new offer");
+    }
+
     #[test]
     fn versions() {
         assert_eq!(super::parse("v0.2.1"), Some((0, 2, 1)));
