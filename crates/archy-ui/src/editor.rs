@@ -482,6 +482,34 @@ pub fn finish_media(path: &str, start: f64, end: f64) -> Result<MediaInfo, Strin
     })
 }
 
+/// Copies one sound track of `src` (`from`, `len` seconds) into the media folder as a sound of its own, ready for the timeline.
+/// This is "Detach audio": the clip itself stays as it is.
+pub fn detach_audio(src: &Path, track: usize, from: f64, len: f64) -> Result<MediaInfo, String> {
+    if len <= 0.05 {
+        return Err("that part is too short to detach".into());
+    }
+    if audio_count(src) <= track {
+        return Err("this video has no sound to detach".into());
+    }
+    let dir = media_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join(format!("{}.m4a", stamp()));
+    let map = format!("0:a:{track}");
+    let r = tool("ffmpeg.exe")?
+        .args(["-y", "-v", "error", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}"), "-i"])
+        .arg(src)
+        .args(["-map", &map, "-vn", "-c:a", "aac", "-b:a", "192k"])
+        .arg(&out)
+        .output()
+        .map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+    if !r.status.success() {
+        let _ = std::fs::remove_file(&out);
+        return Err(format!("couldn't detach the sound: {}", String::from_utf8_lossy(&r.stderr).lines().last().unwrap_or("")));
+    }
+    let staged = probe_or_remove(&out, "the detached sound")?;
+    finish_media(&out.to_string_lossy(), 0.0, staged.duration)
+}
+
 /// Input options that keep a WebM's see-through background: FFmpeg's own VP9 decoder drops it, libvpx's keeps it.
 fn decode_opts(path: &Path) -> Vec<&'static str> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("webm")) {

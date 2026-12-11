@@ -28,6 +28,11 @@ assert.strictEqual(r.name, "Run (2)");
 r.vols[0] = 10; r.mute[0] = true;
 assert.strictEqual(l.vols[0], 100); assert.strictEqual(l.mute[0], false);
 assert.strictEqual(C.split(cs, 0.1, 10), null); // too close to the edge
+{ // repeated cuts count up instead of repeating "(2)"
+  const q = [{ id: 1, name: "Run", in: 0, out: 20, start: 0, speed: 1 }];
+  const [, r2] = C.split(q, 5, 2); const [, r3] = C.split(q, 10, 3); const [, r4] = C.split(q, 12, 4);
+  assert.deepStrictEqual([r2.name, r3.name, r4.name], ["Run (2)", "Run (3)", "Run (4)"]);
+}
 assert.strictEqual(C.split(cs, 50, 10), null);  // nothing there
 
 // a clip's start animation stays left, its end animation goes right
@@ -656,3 +661,64 @@ console.log("per-clip source audio ok");
   assert.equal(atob(C.fixToBase64(fix)).length, w * h * 2);
 }
 console.log("brush touch-ups ok");
+
+// ---- range export, dead-air cut, loud moments, markers ----
+{
+  const base = [mk(1, 0, 10, 0), mk(2, 0, 10, 10)];
+  const part = C.rangeClips(base, 4, 14);
+  assert.equal(part.length, 2, "two pieces inside 4..14");
+  assert.equal(part[0].start, 0); assert.equal(part[0].in, 4); assert.equal(part[0].out, 10);
+  assert.equal(part[1].start, 6); assert.equal(part[1].out, 4);
+  assert.equal(base.length, 2, "originals not split");
+  assert.equal(base[0].out, 10, "originals not trimmed");
+  const whole = C.rangeClips(base, 0, 20);
+  assert.equal(whole.length, 2);
+  assert.equal(C.totalOf(whole), 20);
+
+  // cut 3..5 out of one clip and close the gap
+  const one = [mk(1, 0, 10, 0)];
+  const next = C.cutRange(one, 3, 5, 2);
+  assert.equal(next, 4, "two new ids used");
+  assert.equal(one.length, 2);
+  assert.equal(C.totalOf(one), 8);
+  assert.equal(one[1].start, 3);
+  assert.equal(one[1].in, 5);
+  // a cut on the very edge of the clip still removes it
+  const edge = [mk(1, 0, 10, 0)];
+  C.cutRange(edge, 0, 4, 2);
+  assert.equal(C.totalOf(edge), 6);
+  assert.equal(edge[0].in, 4);
+}
+{
+  const rate = 1000, d = new Float32Array(6 * rate);
+  for (let i = 0; i < d.length; i++) d[i] = (i / rate < 1 || i / rate > 4.5) ? 0.5 : 0.001;   // loud, 3.5 s hush, loud
+  const s = C.silences(d, rate, { minLen: 0.6, pad: 0.1 });
+  assert.equal(s.length, 1);
+  assert.ok(Math.abs(s[0].from - 1.1) < 0.05 && Math.abs(s[0].to - 4.4) < 0.05, JSON.stringify(s));
+  assert.equal(C.silences(d, rate, { minLen: 5 }).length, 0, "too short for minLen");
+  assert.equal(C.silences(new Float32Array(rate), rate).length, 1, "all silent is one stretch");
+  assert.equal(C.silences(new Float32Array(0), rate).length, 0, "empty input");
+  const spikes = new Float32Array(10 * rate);
+  spikes[2 * rate] = 0.9; spikes[2.5 * rate] = 0.9; spikes[7 * rate] = 0.8;
+  const loud = C.loudTimes(spikes, rate, { gap: 2 });
+  assert.equal(loud.length, 2, "the two spikes 0.5 s apart count once");
+  assert.deepEqual(C.loudTimes(new Float32Array(rate), rate), [], "silence has no loud moments");
+}
+{
+  const m = [2, 5, 9];
+  assert.equal(C.markerStep(m, 5, 1), 9);
+  assert.equal(C.markerStep(m, 5, -1), 2);
+  assert.equal(C.markerStep(m, 9, 1), null);
+  assert.equal(C.markerStep([], 0, 1), null);
+}
+console.log("range, dead air, markers ok");
+
+// overlapping clips (magnet off): the picked clip wins where they overlap
+{
+  const A = { id: 1, media: { isRec: true }, in: 0, out: 4, start: 0, speed: 1 }, B = { id: 2, media: { isRec: true }, in: 0, out: 4, start: 2, speed: 1 };
+  assert.strictEqual(C.clipAt([A, B], 3).id, 1);
+  assert.strictEqual(C.clipAt([A, B], 3, 2).id, 2);
+  assert.strictEqual(C.clipAt([A, B], 1, 2).id, 1, "a preferred clip that does not cover t is ignored");
+  assert.strictEqual(C.clipAt([A, B], 9, 2), null);
+  console.log("overlap pick ok");
+}

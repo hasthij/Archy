@@ -551,8 +551,10 @@
   const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
   /// Clip under timeline time t, or null in a gap / past the end.
-  function clipAt(clips, t) {
-    return clips.find((c) => t >= c.start && t < clipEnd(c)) || null;
+  /// When clips overlap (magnet off), the one with id `prefer` wins if it covers t, so a clip you picked is the one the buttons act on.
+  function clipAt(clips, t, prefer) {
+    const hit = (c) => t >= c.start && t < clipEnd(c);
+    return (prefer != null && clips.find((c) => c.id === prefer && hit(c))) || clips.find(hit) || null;
   }
 
   /// Timeline time -> time inside the clip's media, and back.
@@ -687,15 +689,30 @@
   /// Per-source audio settings are the clip's own: a split half gets a copy, not a shared reference.
   function cloneSrc(c) { return c.src ? { src: { sep: [...c.src.sep], mute: [...c.src.mute], mixSources: c.src.mixSources } } : {}; }
 
+  /// Next free "Name (n)" for a cut of `name`: cutting "Run (2)" gives "Run (3)", not another "Run (2)".
+  function cutName(clips, name) {
+    const base = name.replace(/ \(\d+\)$/, "");
+    let n = 1;
+    for (const x of clips) {
+      if (!x.name || !x.name.startsWith(base)) continue;
+      const m = x.name.slice(base.length).match(/^ \((\d+)\)$/);
+      if (m) n = Math.max(n, +m[1]);
+    }
+    return `${base} (${n + 1})`;
+  }
+
+  /// Can t be cut inside c, leaving MIN_SPLIT on both sides?
+  const cutsAt = (c, t) => t - c.start > MIN_SPLIT && clipLen(c) - (t - c.start) > MIN_SPLIT;
+
   function split(clips, t, newId) {
-    const c = clipAt(clips, t);
+    // Clips may overlap (snap off): cut the one that has room, not just the first under the playhead.
+    const c = clips.find((x) => t >= x.start && t < clipEnd(x) && cutsAt(x, t)) || null;
     if (!c) return null;
     const d = t - c.start;
-    if (d <= MIN_SPLIT || clipLen(c) - d <= MIN_SPLIT) return null;
     const s = toSource(c, t);
     if (c.rev && !c.freeze) {   // backwards: the left half plays the later source, the right half the earlier
       const right = { ...c, id: newId, out: s, start: t, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, auto: cloneAuto(c.auto), regions: cloneRegions(c.regions), tracks: cloneTracks(c.tracks), ...cloneSrc(c) };
-      if (c.name) right.name = c.name.replace(/ \(\d+\)$/, "") + " (2)";
+      if (c.name) right.name = cutName(clips, c.name);
       if (c.an) { right.an = { ...c.an, in: "none" }; c.an = { ...c.an, out: "none" }; }
       trimAuto(right, right.in, s);
       trimAuto(c, s, c.out);
@@ -704,7 +721,7 @@
       return [c, right];
     }
     const right = { ...c, id: newId, in: s, start: t, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, auto: cloneAuto(c.auto), regions: cloneRegions(c.regions), tracks: cloneTracks(c.tracks), ...cloneSrc(c) };
-    if (c.name) right.name = c.name.replace(/ \(\d+\)$/, "") + " (2)";
+    if (c.name) right.name = cutName(clips, c.name);
     // The start animation stays on the left half, the end animation moves to the right half.
     if (c.an) { right.an = { ...c.an, in: "none" }; c.an = { ...c.an, out: "none" }; }
     trimAuto(right, s, right.out);
@@ -712,6 +729,74 @@
     c.out = s;
     clips.push(right);
     return [c, right];
+  }
+
+  /// Copy of the timeline holding only [a, b], moved so it starts at 0 (for "export the in/out range only"). The originals are untouched.
+  function rangeClips(clips, a, b) {
+    const copy = clips.map((c) => ({ ...c, vols: [...(c.vols || [])], auto: cloneAuto(c.auto), regions: cloneRegions(c.regions), tracks: cloneTracks(c.tracks) }));
+    let id = copy.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+    for (const t of [b, a]) if (split(copy, t, id)) id++;
+    return copy.filter((c) => { const mid = c.start + clipLen(c) / 2; return mid > a && mid < b; }).map((c) => ({ ...c, start: Math.max(0, c.start - a) })).sort((x, y) => x.start - y.start);
+  }
+
+  /// Takes [a, b] out of the timeline and closes the gap; returns the next free clip id. A cut that would leave a sliver under MIN_SPLIT takes the sliver too.
+  function cutRange(clips, a, b, firstId) {
+    let id = firstId;
+    if (split(clips, b, id)) id++;
+    if (split(clips, a, id)) id++;
+    for (let i = clips.length - 1; i >= 0; i--) {
+      const c = clips[i];
+      if (c.start >= a - MIN_SPLIT && clipEnd(c) <= b + MIN_SPLIT && clipLen(c) <= b - a + 2 * MIN_SPLIT) clips.splice(i, 1);
+    }
+    for (const c of clips) if (c.start >= b - 1e-6) c.start = Math.max(0, c.start - (b - a));   // only what follows the cut moves; gaps left on purpose stay
+    return id;
+  }
+
+  /// Quiet stretches of one audio channel: [{from, to}] seconds, each at least `minLen` long and below `floor` (0-1 peak),
+  /// trimmed by `pad` on both ends so speech is never clipped.
+  function silences(data, rate, { floor = 0.01, minLen = 0.6, pad = 0.12, win = 0.02 } = {}) {
+    const step = Math.max(1, Math.round(rate * win)), out = [];
+    let from = -1;
+    const close = (end) => {
+      if (from >= 0 && end - from >= minLen) {
+        const a = from + pad, b = end - pad;
+        if (b - a > 0.05) out.push({ from: a, to: b });
+      }
+      from = -1;
+    };
+    for (let i = 0; i < data.length; i += step) {
+      let peak = 0;
+      for (let j = i, e = Math.min(data.length, i + step); j < e; j++) { const v = Math.abs(data[j]); if (v > peak) peak = v; }
+      const t = i / rate;
+      if (peak < floor) { if (from < 0) from = t; } else close(t);
+    }
+    close(data.length / rate);
+    return out;
+  }
+
+  /// The loudest moments of a channel (seconds, ascending): one per `gap` seconds at most, at least `ratio` of the overall peak.
+  function loudTimes(data, rate, { gap = 2, ratio = 0.6, win = 0.1 } = {}) {
+    const step = Math.max(1, Math.round(rate * win)), wins = [];
+    let top = 0;
+    for (let i = 0; i < data.length; i += step) {
+      let peak = 0;
+      for (let j = i, e = Math.min(data.length, i + step); j < e; j++) { const v = Math.abs(data[j]); if (v > peak) peak = v; }
+      wins.push([i / rate, peak]);
+      if (peak > top) top = peak;
+    }
+    if (top < 1e-4) return [];
+    const picks = [];
+    for (const [t, p] of [...wins].sort((x, y) => y[1] - x[1])) {
+      if (p < top * ratio) break;
+      if (picks.every((q) => Math.abs(q - t) >= gap)) picks.push(t);
+    }
+    return picks.sort((x, y) => x - y);
+  }
+
+  /// The marker after (dir 1) or before (dir -1) time t, or null.
+  function markerStep(marks, t, dir) {
+    const pts = dir < 0 ? marks.filter((m) => m < t - 0.01) : marks.filter((m) => m > t + 0.01);
+    return pts.length ? (dir < 0 ? Math.max(...pts) : Math.min(...pts)) : null;
   }
 
   // Freeze frame: c.freeze = true, c.fz = the picture's time in c.media. The clip's own in/out count seconds of the hold (0..MAX_FREEZE),
@@ -892,6 +977,6 @@
     return peaks[ev] < SILENT_PEAK && peaks.some((p, i) => i !== ev && p >= SILENT_PEAK);
   }
 
-  const api = { EASES, ease, trackBase, trackPos, setFix, moveFix, keyItemAt, borderColor, refineAlpha, removeBackground, applyMatte, newFix, fixEmpty, stampFix, strokeFix, applyFix, fixToBase64, autoKey, removeFix, cutPath, mergePath, cloneTracks, screenOf, followOffset, followFor, pieceAt, boxCentre, fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, MAX_REVERSE, reversedPieces, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, wordSpans, wordAt, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, cloneSrc, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
+  const api = { rangeClips, cutRange, silences, loudTimes, markerStep, EASES, ease, trackBase, trackPos, setFix, moveFix, keyItemAt, borderColor, refineAlpha, removeBackground, applyMatte, newFix, fixEmpty, stampFix, strokeFix, applyFix, fixToBase64, autoKey, removeFix, cutPath, mergePath, cloneTracks, screenOf, followOffset, followFor, pieceAt, boxCentre, fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, MAX_REVERSE, reversedPieces, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, wordSpans, wordAt, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, cloneSrc, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

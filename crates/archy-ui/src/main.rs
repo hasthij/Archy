@@ -1245,6 +1245,20 @@ async fn finish_media(path: String, start: f64, end: f64) -> Result<editor::Medi
         .map_err(|_| "couldn't add it".to_string())?
 }
 
+/// "Detach audio": one sound track of a clip, for the chosen stretch, as a sound of its own for the timeline.
+#[tauri::command]
+async fn detach_audio(app: AppHandle, path: String, track: usize, from: f64, len: f64) -> Result<editor::MediaInfo, String> {
+    let src = match edit_path(&path) {
+        Ok(p) => p,
+        Err(_) => editor::in_media_dir(&path)?,
+    };
+    let info = tauri::async_runtime::spawn_blocking(move || editor::detach_audio(&src, track, from, len))
+        .await
+        .map_err(|_| "couldn't detach the sound".to_string())??;
+    allow_folder(&app, &editor::media_dir());
+    Ok(info)
+}
+
 /// Makes the background of a video or GIF from the media bay see-through; the result is a new bay video.
 #[tauri::command]
 async fn remove_video_bg(app: AppHandle, path: String, color: Option<[u8; 3]>, tol: f64, soft: f64, shrink: u32, smooth: u32, holes: bool, smart: Option<bool>, fix: Option<String>, fix_w: Option<usize>, fix_h: Option<usize>) -> Result<editor::MediaInfo, String> {
@@ -1885,6 +1899,7 @@ fn main() {
             stage_media,
             trim_preview,
             finish_media,
+            detach_audio,
             remove_video_bg,
             save_project,
             list_projects,

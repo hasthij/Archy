@@ -31,10 +31,10 @@ const TRACK_INFO = {
 let ed = null; // the open edit
 let nextId = 1;
 
-const fmt = (s) => {
+const fmt = (s, dec = 1) => {
   s = Math.max(0, s);
   const m = Math.floor(s / 60);
-  return `${m}:${(s - m * 60).toFixed(1).padStart(4, "0")}`;
+  return `${m}:${(s - m * 60).toFixed(dec).padStart(3 + dec, "0")}`;
 };
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
@@ -335,14 +335,53 @@ function moveLayer(it, how) {
   order.forEach((o, n) => { o.z = n; });
 }
 
+const LAYER_KIND = { video: "Video", image: "Image", text: "Text", cover: "Cover-up" };
+/// What a layer is called in the stack list.
+function layerName(it) {
+  const own = it.kind === "text" ? (it.cap ? "Caption: " : "") + (it.text || "").trim().replace(/\s+/g, " ") : it.kind === "cover" ? it.mode : it.name;
+  return `${LAYER_KIND[it.kind]}${own ? ` · ${own.length > 24 ? own.slice(0, 23) + "…" : own}` : ""}`;
+}
+
+/// Puts `it` in front of / behind the others ("front", "up", "down", "back"), as one undo step.
+function layerMove(it, how) {
+  const order = drawOrder(), i = order.indexOf(it);
+  const edge = (how === "front" || how === "up") ? i === order.length - 1 : i === 0;
+  if (i < 0 || edge) { toast(how === "front" || how === "up" ? "Already in front" : "Already at the back"); return; }
+  snap();
+  moveLayer(it, how);
+  ed.dirty = true; ed.lastT = -1;
+  renderLanes(); renderProps();
+}
+
+/// Layer list for the picture: front on top. Click picks a layer, drag one to a new place, or use the step buttons.
 function layerPanel(it) {
-  const pos = drawOrder().indexOf(it) + 1, n = drawOrder().length;
-  const go = (how, label, title) => el("button", { class: "btn", text: label, title, onclick: () => { snap(); moveLayer(it, how); ed.dirty = true; ed.lastT = -1; renderLanes(); renderProps(); redo(); } });
-  return el("div", { class: "ed-colorrow" },
-    el("span", { class: "ed-note", text: `Layer ${pos} of ${n} (higher = in front of the others)` }),
+  const order = drawOrder(), n = order.length;
+  const go = (how, label, title) => el("button", { class: "btn", text: label, title, onclick: () => layerMove(it, how) });
+  const rows = order.slice().reverse().map((o) => el("div", {
+    class: "ed-layer" + (o === it ? " on" : ""), draggable: "true", "data-id": String(o.id),
+    title: "Click to pick it. Drag to move it in front of or behind the others.",
+    onclick: () => select(o.id),
+    ondragstart: (e) => { e.dataTransfer.setData("text/plain", String(o.id)); e.dataTransfer.effectAllowed = "move"; },
+    ondragover: (e) => { e.preventDefault(); e.currentTarget.classList.add("over"); },
+    ondragleave: (e) => e.currentTarget.classList.remove("over"),
+    ondrop: (e) => {
+      e.preventDefault();
+      const from = ed.items.find((x) => String(x.id) === e.dataTransfer.getData("text/plain"));
+      if (!from || from === o) return;
+      snap();
+      const list = drawOrder();
+      list.splice(list.indexOf(from), 1);
+      list.splice(list.indexOf(o) + (list.indexOf(o) >= 0 && order.indexOf(from) < order.indexOf(o) ? 1 : 0), 0, from);
+      list.forEach((x, k) => { x.z = k; });
+      ed.dirty = true; ed.lastT = -1;
+      renderLanes(); renderProps();
+    } }, el("span", { class: "ed-layer-n", text: String(order.indexOf(o) + 1) }), el("span", { class: "ed-layer-name", text: layerName(o) })));
+  return el("div", { class: "ed-colorrow ed-layers" },
+    el("span", { class: "ed-note", text: `Layer ${order.indexOf(it) + 1} of ${n} (higher = in front of the others)` }),
     el("div", { class: "ed-row" },
-      go("front", "To front", "In front of everything"), go("up", "Forward", "One step in front"),
-      go("down", "Backward", "One step behind"), go("back", "To back", "Behind everything")));
+      go("front", "To front", "In front of everything (Ctrl+Shift+])"), go("up", "Forward", "One step in front (Ctrl+])"),
+      go("down", "Backward", "One step behind (Ctrl+[)"), go("back", "To back", "Behind everything (Ctrl+Shift+[)")),
+    n > 1 ? el("div", { class: "ed-layer-list", role: "list" }, ...rows) : null);
 }
 
 const shownAt = (it, t) => t >= it.start && t < it.end;
@@ -375,7 +414,7 @@ async function openEditor(clip, opts = {}) {
     format: opts.format || "mp4", formats: [opts.format || "mp4"], gifWidth: 480, gifFps: 15,
     // Shape of the result: "original" or a crop like "9:16"; where the frame sits.
     aspect: "original", cropView: false, multi: new Set(), cropX: 0.5, cropY: 0.5, free: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 },
-    quietSpeed: false, undo: [], redo: [], showAim: true, aimAsk: false, aimSig: "",
+    quietSpeed: false, range: null, userMarks: [], loop: false, noSnap: false, shuttle: 0, undo: [], redo: [], showAim: true, aimAsk: false, aimSig: "",
     // Multi-clip timeline: every clip is a real, separate piece (see clips.js). One clock (t) drives everything.
     clips: [{
       id: 1, media: { isRec: true, path: clip.path, info, name: clip.name }, name: clip.name,
@@ -393,6 +432,10 @@ async function openEditor(clip, opts = {}) {
   buildEditor();
   loadPreviewAudio();
   loadBookmarks();
+  if (!localStorage.getItem("archy.editorTips2")) {
+    localStorage.setItem("archy.editorTips2", "1");
+    setTimeout(() => ed && toast("New in the editor: I / O export only a range, Shift+M markers, J K L, right-click a clip. Press ? for every key"), 2500);
+  }
 }
 
 window.openEditor = openEditor;
@@ -622,6 +665,7 @@ const ED_ICONS = {
   trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   snapclip: '<rect x="2" y="8" width="8" height="8" rx="1"/><rect x="14" y="8" width="8" height="8" rx="1"/><path d="M12 5v14"/>',
+  overview: '<rect x="3" y="6" width="18" height="4" rx="1"/><rect x="7" y="4" width="7" height="8" rx="1"/><path d="M3 16h18M3 20h18"/>',
   center: '<path d="M12 3v18"/><path d="M4 8l-2 4 2 4M20 8l2 4-2 4"/><path d="M7 12h3M14 12h3"/>',
   snaphead: '<path d="M12 7v14"/><path d="M7 3h10v4l-5 3-5-3z"/>',
   freeze: '<rect x="4" y="4" width="16" height="16"/><path d="M12 4v16M4 12h16"/>',
@@ -811,14 +855,18 @@ function buildEditor() {
             onclick: () => { ed.snapHead = !ed.snapHead; snapLabels(); toast(ed.snapHead ? "Playhead snap on: 0.1 s steps and edges" : "Playhead snap off: smooth scrubbing"); } })),
           (d.centerBtn = iconBtn("center", "Center playhead", { title: "Center playhead off: the timeline stays put (it only follows when the playhead leaves the view during playback). On: the timeline slides so the playhead stays in the middle.",
             onclick: () => { ed.center = !ed.center; snapLabels(); ed.lastT = -1; toast(ed.center ? "Center playhead on: the timeline moves with the playhead" : "Center playhead off"); } })),
+          (d.ovwBtn = iconBtn("overview", "Overview", { title: "Overview strip on: a small map of the whole project above the timeline. Off: hidden.", "aria-pressed": String(overviewOn()),
+            onclick: () => setOverview(!overviewOn()) })),
           el("span", { class: "ed-tsep" }),
           (d.addClip = iconBtn("plus", "Add clip", { class: "btn ed-ibtn primary", title: "Add a video from your media to the end of the timeline", onclick: () => { d.showTab("left", "media"); toast("Pick a video in Media to add it as a clip"); } })),
           iconBtn("plus", "8s empty", { title: "Add 8 more empty seconds of room at the end of the timeline", onclick: () => { ed.pad += 8; applyAxis(); d.tls.scrollLeft = d.tls.scrollWidth; } }),
           (d.trimEnd = iconBtn("cut", "Trim empty end", { title: "Remove the extra empty room you added", disabled: true, onclick: () => { ed.pad = 0; applyAxis(); } })),
           el("span", { style: "margin-left:auto;display:flex;align-items:center;gap:6px" },
             iconBtn("zout", "", { title: "Zoom the timeline out", "aria-label": "Zoom out", onclick: () => setZoom(ed.pps / 1.4) }),
-            (d.zoom = el("input", { type: "range", min: String(PPS_MIN), max: String(PPS_MAX), step: "1", value: String(ed.pps), "aria-label": "Timeline zoom", style: "width:110px", oninput: (e) => setZoom(Number(e.target.value)) })),
+            (d.zoom = el("input", { type: "range", min: "0", max: String(ZOOM_SLIDER), step: "1", value: String(zoomToSlider(ed.pps)), "aria-label": "Timeline zoom", style: "width:110px", oninput: (e) => setZoom(zoomFromSlider(Number(e.target.value))) })),
             iconBtn("zin", "", { title: "Zoom the timeline in", "aria-label": "Zoom in", onclick: () => setZoom(ed.pps * 1.4) }))),
+        (d.ovw = el("div", { class: "ed-ovw", hidden: !overviewOn(), title: "Whole project at a glance. Drag the blue box to scroll, drag its edges to zoom, click anywhere to jump there.",
+          onpointerdown: overviewDown })),
         (d.tls = el("div", { class: "ed-tls" },
           (d.tlin = el("div", { class: "ed-tlin" },
             el("div", { class: "ed-tl ed-ruler-row" }, el("span", { class: "ed-lane-name" }), d.ruler),
@@ -891,6 +939,9 @@ function buildEditor() {
   ed.resize.observe(d.canvas);
 
   d.tlw = new ResizeObserver(() => applyAxis()); d.tlw.observe(d.tls);
+  let tickRaf = 0;
+  d.tls.addEventListener("scroll", () => { if (!tickRaf) tickRaf = requestAnimationFrame(() => { tickRaf = 0; if (ed?.dom.ruler) drawTicks(); }); }, { passive: true });
+  d.tls.addEventListener("scroll", () => syncOverviewView(), { passive: true });
   d.tls.addEventListener("wheel", (e) => {              // Ctrl + wheel zooms the timeline around the pointer, so what you aim at stays put
     if (!e.ctrlKey) return;
     e.preventDefault();
@@ -1356,8 +1407,8 @@ function toggleFull() {
 // ---------- clips and the single clock ----------
 // One clock (ed.t, timeline seconds) drives everything. A clip's picture comes from its own <video>
 // (the recording keeps ed.dom.video; imported files get one each in ed.pool), a gap plays black.
-const curClip = () => (ed ? Clips.clipAt(ed.clips, ed.t) : null);
-const shownClip = () => curClip() || (ed && ed.t >= ed.total - 0.001 ? Clips.clipAt(ed.clips, ed.total - 0.001) : null);
+const curClip = () => (ed ? Clips.clipAt(ed.clips, ed.t, ed.selClip) : null);
+const shownClip = () => curClip() || (ed && ed.t >= ed.total - 0.001 ? Clips.clipAt(ed.clips, ed.total - 0.001, ed.selClip) : null);
 const clipById = (id) => ed.clips.find((c) => c.id === id) || null;
 const selectedClip = () => (ed.selClip == null ? null : clipById(ed.selClip));
 const allEls = () => [ed.dom.video, ...ed.pool.values()];
@@ -1383,7 +1434,7 @@ function showClip(c) {
 }
 
 /// Clips with no video clock to follow in the preview: a held frame, or one playing backwards (stepped by seeking, silent).
-const wallClock = (c) => !!c && (c.freeze || c.rev);
+const wallClock = (c) => !!c && (c.freeze || c.rev || !!ed?.shuttle);
 
 /// Put the right element on the right frame and (if playing) running at the clip's speed, with its sound.
 function engage() {
@@ -1426,6 +1477,7 @@ function seek(t) {
 
 function setPlaying(on) {
   if (!ed || on === ed.playing) return;
+  if (!on) { ed.shuttle = 0; ed.lastT = -1; }
   if (on && !ed.clips.length) return;
   if (on && ed.t >= ed.total - 0.02) seek(0);
   ed.playing = on;
@@ -1435,6 +1487,28 @@ function setPlaying(on) {
   else { for (const v of allEls()) v.pause(); stopAudio(); }
 }
 function togglePlay() { setPlaying(!ed.playing); }
+
+/// J / K / L shuttle. `ed.shuttle` is the signed speed while it is not plain forward play (0 = normal play or stopped): 2, 4, 8 forward and -1 .. -8 backwards.
+/// Shuttling has no sound and moves the picture by seeking, the same way a backwards clip does.
+const SHUTTLE_MAX = 8;
+function setShuttle(n) {
+  if (!ed || !ed.clips.length) return;
+  n = clamp(n, -SHUTTLE_MAX, SHUTTLE_MAX);
+  if (!n) { setPlaying(false); return; }
+  if (n < 0 && ed.t <= 0.02) return;
+  const was = ed.playing;
+  ed.shuttle = n === 1 ? 0 : n;
+  ed.shutClip = undefined;
+  if (was) { ed.gapAt = performance.now(); setPlayIcon(true); engage(); return; }
+  if (n > 0) { setPlaying(true); return; }
+  ed.playing = true; ed.gapAt = performance.now(); setPlayIcon(true); engage();
+}
+/// L (dir 1) / J (dir -1): faster in that direction; the other key slows the other way down first.
+function shuttleKey(dir) {
+  const now = ed.playing ? (ed.shuttle || 1) : 0;
+  const next = !now ? dir : Math.sign(now) === dir ? now * 2 : now / 2;
+  setShuttle(Math.abs(next) < 1 ? 0 : next);
+}
 
 /// The clip ended: carry on into the next one (no re-seek when it is the next bit of the same footage), cross a gap, or stop at the end.
 function handoff(prev) {
@@ -1449,10 +1523,22 @@ function handoff(prev) {
   engage();
 }
 
+/// One frame of J / L shuttling: the clock runs on wall time at the shuttle speed and the picture is moved by seeking.
+function shuttleStep(dt) {
+  ed.t = clamp(ed.t + dt * ed.shuttle, 0, ed.total);
+  if (ed.t <= 0 || ed.t >= ed.total) { setPlaying(false); return; }
+  const c = curClip();
+  if (c !== ed.shutClip) { ed.shutClip = c; engage(); }
+  if (!c) return;
+  const v = mediaEl(c), at = Clips.srcTime(c, ed.t);
+  if (!v.seeking && Math.abs(v.currentTime - at) > 0.03) v.currentTime = at;
+}
+
 /// Called every frame while playing: the clock follows the clip's own video, or runs on its own through a gap.
 function advance(ts) {
   const dt = Math.min(0.25, (ts - ed.gapAt) / 1000);
   ed.gapAt = ts;
+  if (ed.shuttle) { shuttleStep(dt); return; }
   const c = curClip();
   if (!c) {
     ed.t += dt;
@@ -1481,6 +1567,10 @@ function advance(ts) {
 function tick(ts) {
   if (!ed) return;
   const d = ed.dom;
+  if (ed.playing && ed.loop) {
+    const [lo, hi] = loopSpan();
+    if (ed.t >= hi - 0.06 || ed.t < lo - 0.05) seek(lo);
+  }
   if (ed.playing) advance(ts);
   const t = ed.t;
   const c = shownClip();
@@ -1495,6 +1585,7 @@ function tick(ts) {
     d.head.style.left = p;
     if (d.laneHead) d.laneHead.style.left = p;
     if (d.rknob) d.rknob.style.left = p;
+    syncOverviewHead();
     if (ed.center && !ed.headGrab) {                     // Center playhead: the timeline slides, the playhead stays mid-view
       const sc = d.tls;
       sc.scrollLeft = Math.max(0, t * ed.pps - (sc.clientWidth - TL_LABEL) / 2);
@@ -1502,7 +1593,7 @@ function tick(ts) {
       const x = t * ed.pps, sc = d.tls;
       if (x > sc.scrollLeft + sc.clientWidth - TL_LABEL - 24 || x < sc.scrollLeft) sc.scrollLeft = Math.max(0, x - 40);
     }
-    const label = `${fmt(t)} / ${fmt(ed.total)}`;
+    const label = `${fmt(t, ed.pps >= 200 ? 2 : 1)} / ${fmt(ed.total, ed.pps >= 200 ? 2 : 1)}${ed.shuttle ? `  ${ed.shuttle < 0 ? "◀◀" : "▶▶"} ${Math.abs(ed.shuttle)}x` : ""}`;
     if (label !== ed.lastLabel) { ed.lastLabel = label; d.time.textContent = label; }
   }
   // Overlay videos follow the clock: right spot in their loop, playing when it plays.
@@ -1515,7 +1606,7 @@ function tick(ts) {
     const len = it.media.info.duration || 1;
     const into = Math.max(0, t - it.start) + (it.offset || 0);
     const local = sound ? Math.min(into, len) : into % len;
-    const playing = ed.playing && shownAt(it, t) && (!sound || into < len);
+    const playing = ed.playing && !ed.shuttle && shownAt(it, t) && (!sound || into < len);
     if (Math.abs(e.currentTime - local) > (playing ? 0.25 : 0.04) && !e.seeking) e.currentTime = local;
     if (playing && e.paused) e.play().catch(() => {});
     if (!playing && !e.paused) e.pause();
@@ -1749,8 +1840,18 @@ function stagePointer(canvas) {
 // The timeline is drawn in pixels (ed.pps per second) inside a scroller, so it grows with the content
 // like CapCut's: the track is always the content plus empty room. Only the clips are ever exported.
 const TL_LABEL = 158;               // label column + gap, px (matches the CSS grid)
-const PPS_MIN = 5, PPS_MAX = 120;
-const RULER_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+const PPS_MIN = 5, PPS_MAX = 2400;   // 2400 px per second: one frame of 60 fps video is 40 px wide, so even a 1 second clip can be cut to the frame
+const RULER_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+const ZOOM_SLIDER = 1000;
+/// The zoom slider is logarithmic so the first notches still move the view a lot and the last ones reach single frames.
+const zoomToSlider = (pps) => Math.round((Math.log(pps / PPS_MIN) / Math.log(PPS_MAX / PPS_MIN)) * ZOOM_SLIDER);
+const zoomFromSlider = (v) => PPS_MIN * Math.pow(PPS_MAX / PPS_MIN, v / ZOOM_SLIDER);
+/// Ruler label for a tick at `s` seconds: whole seconds as 12s / 1:05, finer steps with their fraction.
+function tickLabel(s, step) {
+  const dec = step >= 1 ? 0 : Math.min(2, Math.ceil(-Math.log10(step) - 1e-9));
+  const m = Math.floor(s / 60), r = s - m * 60;
+  return m ? `${m}:${r.toFixed(dec).padStart(dec ? 3 + dec : 2, "0")}` : `${r.toFixed(dec)}s`;
+}
 function pct(s) { return s * ed.pps + "px"; }
 
 // ---------- magnet: edges click to other edges, the playhead and the ruler's time grid ----------
@@ -1758,11 +1859,11 @@ const SNAP_PX = 8;                                       // how close (screen px
 const HEAD_SNAP_PX = 14;                                 // the playhead pulls to an edge from this far away
 const SNAP_STEP = 0.1;                                   // snapped times are multiples of this, seconds
 /// Magnet (main clips close their gaps) is on by default; holding Alt while dragging flips it for that drag.
-const magnetOn = (alt) => ed.snapOff === !!alt;
+const magnetOn = (alt) => !ed.noSnap && ed.snapOff === !!alt;
 /// Clip snap: items and clip edges land on 0.1 s steps or on each other's edges. Alt flips it for that drag.
-const clipSnapOn = (alt) => ed.snapClips === !alt;
+const clipSnapOn = (alt) => !ed.noSnap && ed.snapClips === !alt;
 /// Playhead snap: scrubbing lands on 0.1 s steps or on an edge. Alt flips it for that drag.
-const headSnapOn = (alt) => ed.snapHead === !alt;
+const headSnapOn = (alt) => !ed.noSnap && ed.snapHead === !alt;
 /// Snap `t` (seconds) to the nearest edge within a few pixels, else to the nearest 0.1 s.
 const snapTime = (t, pins) => Clips.magnet(pins, [t], 0, HEAD_SNAP_PX / ed.pps, SNAP_STEP, SNAP_STEP / 2);
 /// Everything an edge can click to: 0, the end, the playhead, and every clip and item edge on any track except the ones being dragged.
@@ -1794,14 +1895,31 @@ function applyAxis() {
   const key = `${w}|${ed.pps}`;
   if (key === ed.axisKey) return;
   ed.axisKey = key;
+  ed.tickKey = "";
   d.tlin.style.setProperty("--tw", `${w}px`);
-  const step = RULER_STEPS.find((s) => s * ed.pps >= 44) || 600;
-  const ticks = [];
-  for (let s = 0; s <= axisLen(); s += step) ticks.push(el("div", { class: "ed-tick", style: `left:${pct(s)}`, text: s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s}s` }));
   d.rknob ||= el("div", { class: "ed-rknob" });
   d.rknob.style.left = pct(ed.t);
-  d.ruler.replaceChildren(...ticks, d.rknob);
+  drawTicks();
   if (d.trimEnd) d.trimEnd.disabled = !(ed.pad > 0);
+}
+
+/// Ruler ticks. Zoomed in far the track is millions of px wide, so only the part on screen (plus a screen either side) gets ticks.
+function drawTicks() {
+  const d = ed.dom;
+  if (!d.ruler) return;
+  const step = RULER_STEPS.find((s) => s * ed.pps >= 44) || 600;
+  const view = Math.max(1, d.tls.clientWidth);
+  const lo = Math.max(0, Math.floor((d.tls.scrollLeft - view) / ed.pps / step) * step);
+  const hi = Math.min(axisLen(), Math.ceil((d.tls.scrollLeft + view * 2) / ed.pps / step) * step);
+  const key = `${step}|${lo}|${hi}|${axisLen()}`;
+  if (key === ed.tickKey) return;
+  ed.tickKey = key;
+  const ticks = [];
+  for (let n = Math.round(lo / step); n * step <= hi + 1e-9; n++) {
+    const s = n * step;
+    ticks.push(el("div", { class: "ed-tick", style: `left:${pct(s)}`, text: tickLabel(s, step) }));
+  }
+  d.ruler.replaceChildren(...ticks, d.rknob);
 }
 
 /// Zoom to `pps`, keeping the moment under screen x `clientX` where it is.
@@ -1826,10 +1944,81 @@ function edgeJump(dir) {
   if (pts.length) seek(dir < 0 ? Math.max(...pts) : Math.min(...pts));
 }
 
+// ---------- overview strip: the whole project in one thin bar ----------
+const overviewOn = () => localStorage.getItem("archy.editorOverview") !== "0";
+const ovwSpan = () => Math.max(1, ed.total);
+const ovwPct = (t) => `${(clamp(t / ovwSpan(), 0, 1) * 100).toFixed(3)}%`;
+function setOverview(on) {
+  localStorage.setItem("archy.editorOverview", on ? "1" : "0");
+  const d = ed.dom;
+  d.ovw.hidden = !on;
+  d.ovwBtn?.setAttribute("aria-pressed", String(on));
+  d.ovwBtn?.classList.toggle("on", on);
+  if (on) renderOverview();
+  toast(on ? "Overview on" : "Overview off");
+}
+/// Rebuilds the blocks (clips, items, range, markers). Called when the project changes, never per frame.
+function renderOverview() {
+  const d = ed?.dom;
+  if (!d?.ovw || d.ovw.hidden) return;
+  const kids = [];
+  for (const c of ed.clips) kids.push(el("div", { class: "ed-ovw-clip" + (c.id === ed.selClip ? " on" : ""), style: `left:${ovwPct(c.start)};width:${ovwPct(Clips.clipLen(c))}` }));
+  for (const it of ed.items) kids.push(el("div", { class: `ed-ovw-item ${it.kind}`, style: `left:${ovwPct(it.start)};width:${ovwPct(it.end - it.start)}` }));
+  if (ed.range) kids.push(el("div", { class: "ed-ovw-range", style: `left:${ovwPct(ed.range.a)};width:${ovwPct(ed.range.b - ed.range.a)}` }));
+  for (const t of ed.userMarks) kids.push(el("div", { class: "ed-ovw-mark", style: `left:${ovwPct(t)}` }));
+  d.ovwHead = el("div", { class: "ed-ovw-head", style: `left:${ovwPct(ed.t)}` });
+  d.ovwView = el("div", { class: "ed-ovw-view" }, el("span", { class: "ed-ovw-h l", "data-edge": "l" }), el("span", { class: "ed-ovw-h r", "data-edge": "r" }));
+  d.ovw.replaceChildren(...kids, d.ovwHead, d.ovwView);
+  syncOverviewView();
+}
+function syncOverviewHead() {
+  const d = ed?.dom;
+  if (d?.ovwHead && !d.ovw.hidden) d.ovwHead.style.left = ovwPct(ed.t);
+}
+/// Where the blue box sits: the part of the project the timeline shows right now.
+function syncOverviewView() {
+  const d = ed?.dom;
+  if (!d?.ovwView || d.ovw.hidden) return;
+  const a = d.tls.scrollLeft / ed.pps, w = (d.tls.clientWidth - TL_LABEL) / ed.pps, S = ovwSpan();
+  const lo = clamp(a / S, 0, 1), hi = clamp((a + w) / S, 0, 1);
+  d.ovwView.style.left = `${(lo * 100).toFixed(3)}%`;
+  d.ovwView.style.width = `${(Math.max(hi - lo, 0.01) * 100).toFixed(3)}%`;
+}
+function overviewDown(e) {
+  if (e.button !== 0 || !ed.dom.ovwView) return;
+  e.preventDefault();
+  const d = ed.dom, bar = d.ovw, r = bar.getBoundingClientRect(), S = ovwSpan();
+  const toT = (x) => clamp((x - r.left) / r.width, 0, 1) * S;
+  const viewSec = () => (d.tls.clientWidth - TL_LABEL) / ed.pps;
+  const edge = e.target.dataset?.edge;
+  bar.setPointerCapture(e.pointerId);
+  let move;
+  if (edge) {                                          // an edge: zoom so the box ends where the pointer is
+    const left = d.tls.scrollLeft / ed.pps, right = left + viewSec();
+    move = (m) => {
+      const t = toT(m.clientX);
+      const [a, b] = edge === "l" ? [Math.min(t, right - 0.05), right] : [left, Math.max(t, left + 0.05)];
+      ed.pps = clamp((d.tls.clientWidth - TL_LABEL) / (b - a), PPS_MIN, PPS_MAX);
+      if (d.zoom) { d.zoom.value = String(zoomToSlider(ed.pps)); syncRange(d.zoom); }
+      applyAxis(); renderSections(); renderLanes();
+      d.tls.scrollLeft = a * ed.pps;
+      ed.lastT = -1;
+      syncOverviewView();
+    };
+  } else {
+    const inBox = e.target === d.ovwView;
+    const grab = inBox ? toT(e.clientX) - d.tls.scrollLeft / ed.pps : viewSec() / 2;   // click outside: center the box there
+    move = (m) => { d.tls.scrollLeft = Math.max(0, (toT(m.clientX) - grab) * ed.pps); };
+    move(e);
+  }
+  const up = () => { bar.removeEventListener("pointermove", move); bar.removeEventListener("pointerup", up); bar.removeEventListener("pointercancel", up); };
+  bar.addEventListener("pointermove", move); bar.addEventListener("pointerup", up); bar.addEventListener("pointercancel", up);
+}
+
 function setZoom(pps) {
   const d = ed.dom, keep = ed.t * ed.pps - d.tls.scrollLeft;   // keep the playhead where it is on screen
   ed.pps = clamp(pps, PPS_MIN, PPS_MAX);
-  if (d.zoom) { d.zoom.value = String(ed.pps); syncRange(d.zoom); }   // setting .value fires no input event, so redraw the blue fill by hand
+  if (d.zoom) { d.zoom.value = String(zoomToSlider(ed.pps)); syncRange(d.zoom); }   // setting .value fires no input event, so redraw the blue fill by hand
   applyAxis();
   renderSections(); renderLanes();
   d.tls.scrollLeft = Math.max(0, ed.t * ed.pps - keep);
@@ -1888,11 +2077,12 @@ function timelineDrag(line, origin = line) {
 // ---------- bookmarks (from session recordings) ----------
 /// A bookmark is a moment of the recording, so it shows once on every recording clip that still contains it.
 function renderMarks() {
+  renderOverview();
   const d = ed.dom;
   d.marks?.remove();
-  if (!ed.marks?.length) return;
   const dots = [];
-  for (const c of ed.clips) {
+  if (ed.range) dots.push(el("div", { class: "ed-rangebar", style: `left:${pct(ed.range.a)};width:${pct(ed.range.b - ed.range.a)}`, title: `Range ${fmt(ed.range.a)} to ${fmt(ed.range.b)}` }));
+  for (const c of ed.marks?.length ? ed.clips : []) {
     if (!c.media.isRec || c.freeze) continue;
     for (const m of ed.marks) {
       if (m < c.in || m > c.out) continue;
@@ -1903,6 +2093,14 @@ function renderMarks() {
       }));
     }
   }
+  for (const t of ed.userMarks) {
+    dots.push(el("button", {
+      class: "ed-mark user", style: `left:${pct(t)}`, title: `Marker at ${fmt(t)} (right-click removes it)`, "aria-label": `Jump to marker at ${fmt(t)}`,
+      onclick: (e) => { e.stopPropagation(); seek(t); },
+      oncontextmenu: (e) => { e.preventDefault(); e.stopPropagation(); markDirty(); ed.userMarks = ed.userMarks.filter((x) => x !== t); renderMarks(); },
+    }));
+  }
+  if (!dots.length) return;
   d.marks = el("div", { class: "ed-marks" }, dots);
   d.timeline.append(d.marks);
 }
@@ -1913,6 +2111,186 @@ async function loadBookmarks() {
   ed.marks = marks;
   renderMarks();
   toast(`${marks.length} bookmark${marks.length === 1 ? "" : "s"} on the Clip track: click one to jump there`);
+}
+
+// ---------- in/out range, markers, loop, shuttle ----------
+const MIN_RANGE = 0.1;
+/// Where "Loop" repeats: the in/out range, else the picked clip, else the whole project.
+function loopSpan() {
+  if (ed.range) return [ed.range.a, ed.range.b];
+  const c = selectedClip();
+  return c ? [c.start, Clips.clipEnd(c)] : [0, ed.total];
+}
+function markDirty() { if (!ed.dirtySent) { ed.dirtySent = true; invoke("set_editor_dirty", { dirty: true }).catch(() => {}); } }
+function setRange(a, b) {
+  markDirty();
+  ed.range = a == null ? null : { a: +a.toFixed(3), b: +b.toFixed(3) };
+  renderMarks(); renderExport();
+}
+/// I / O: the start and end of the part to export or loop. Setting one never leaves an empty range.
+function markEdge(which) {
+  const t = ed.t, r = ed.range;
+  if (which === "in") setRange(t, r && r.b > t + MIN_RANGE ? r.b : ed.total);
+  else setRange(r && r.a < t - MIN_RANGE ? r.a : 0, t);
+  if (ed.range.b - ed.range.a < MIN_RANGE) { setRange(null); toast("Range too short: move the playhead further along"); return; }
+  toast(`Range ${fmt(ed.range.a)} to ${fmt(ed.range.b)}: only this part exports (Alt+X clears it)`);
+}
+function clearRange() { if (ed.range) { setRange(null); toast("Range cleared: the whole project exports"); } }
+/// Take the range out of the timeline and close the gap.
+function cutOutRange() {
+  if (!ed.range) return toast("Set a range first (I and O)");
+  const { a, b } = ed.range;
+  snap();
+  ed.nextClipId = Clips.cutRange(ed.clips, a, b, ed.nextClipId);
+  ed.selClip = null;
+  ed.range = null;
+  clipsChanged();
+  seek(Math.min(a, ed.total));
+  toast(`Cut out ${fmt(b - a)}`);
+}
+/// Shift+M: a marker at the playhead; again on the same spot removes it.
+function toggleMarker() {
+  markDirty();
+  const hit = ed.userMarks.find((m) => Math.abs(m - ed.t) < 0.15);
+  ed.userMarks = hit != null ? ed.userMarks.filter((m) => m !== hit) : [...ed.userMarks, +ed.t.toFixed(3)].sort((x, y) => x - y);
+  renderMarks();
+  toast(hit != null ? "Marker removed" : "Marker added: { and } jump between markers");
+}
+/// Every marker on the timeline: yours and the recorder's bookmarks.
+function markerTimes() {
+  const rec = (ed.marks || []).flatMap((m) => ed.clips.filter((c) => c.media.isRec && !c.freeze && m >= c.in && m <= c.out).map((c) => Clips.toTimeline(c, m)));
+  return [...ed.userMarks, ...rec];
+}
+function markerJump(dir) {
+  const t = Clips.markerStep(markerTimes(), ed.t, dir);
+  if (t == null) return toast(dir < 0 ? "No marker before here" : "No marker after here");
+  seek(t);
+}
+
+// ---------- audio scans: silence and loud moments ----------
+/// The recording's audio as one channel for scanning, or a reason it can't be scanned.
+function scanData() {
+  const a = ed.audio;
+  if (ed.info.duration > WINDOW_MIN_CLIP) return { why: "This recording is too long to scan in the editor" };
+  if (!a.buffers) return { why: "The sound is still loading: try again in a moment" };
+  const buf = a.buffers[ed.ev >= 0 ? ed.ev : 0] || a.buffers[0];
+  if (!buf || buf.length < 2) return { why: "This clip has no sound to scan" };
+  return { data: buf.getChannelData(0), rate: buf.sampleRate };
+}
+/// Quiet stretches of clip `c` as timeline ranges, latest first (so cutting one never moves the next).
+function silentRanges(c, sc) {
+  const lo = Math.floor(c.in * sc.rate), hi = Math.min(sc.data.length, Math.ceil(c.out * sc.rate));
+  return Clips.silences(sc.data.subarray(lo, hi), sc.rate).map((r) => [Clips.toTimeline(c, c.in + r.from), Clips.toTimeline(c, c.in + r.to)])
+    .filter(([x, y]) => y - x > 0.2).sort((p, q) => q[0] - p[0]);
+}
+function removeSilence(id) {
+  const c = clipById(id);
+  if (!c || !c.media.isRec || c.freeze || c.rev) return toast("Pick a clip of your recording first");
+  const sc = scanData();
+  if (sc.why) return toast(sc.why);
+  const ranges = silentRanges(c, sc);
+  if (!ranges.length) return toast("No quiet stretches found in this clip");
+  snap();
+  let gone = 0;
+  for (const [a, b] of ranges) { ed.nextClipId = Clips.cutRange(ed.clips, a, b, ed.nextClipId); gone += b - a; }
+  ed.selClip = null;
+  clipsChanged();
+  toast(`Removed ${ranges.length} quiet stretch${ranges.length === 1 ? "" : "es"} (${fmt(gone)}). Ctrl+Z puts them back`);
+}
+/// Timeline times of the loudest moments of the recording.
+function loudMoments() {
+  const sc = scanData();
+  if (sc.why) { toast(sc.why); return []; }
+  if (ed.loud?.buf !== sc.data) ed.loud = { buf: sc.data, times: Clips.loudTimes(sc.data, sc.rate) };
+  return ed.loud.times.flatMap((m) => ed.clips.filter((c) => c.media.isRec && !c.freeze && !c.rev && m >= c.in && m <= c.out).map((c) => Clips.toTimeline(c, m)));
+}
+function loudJump(dir) {
+  const times = loudMoments();
+  if (!times.length) return;
+  const t = Clips.markerStep(times, ed.t, dir);
+  if (t == null) return toast(dir < 0 ? "No louder moment before here" : "No louder moment after here");
+  seek(t);
+  toast("Loud moment: P / Shift+P jump between them");
+}
+
+/// Slip: slide the footage inside the picked clip while the clip stays where it is.
+function slipClip(dir, big) {
+  const c = selectedClip();
+  if (!c || c.freeze || c.rev || !c.media.isRec && !c.mediaLen) return toast("Pick a clip first");
+  if (c.auto && (c.auto.speed || c.auto.zoom)) return toast("This clip has a speed or zoom line: slipping would move it");
+  const len = c.mediaLen ?? c.media.info?.duration ?? Infinity;
+  const d = clamp(dir * (big ? 1 : 0.1), -c.in, len - c.out);
+  if (Math.abs(d) < 1e-6) return toast("Can't slip further: the clip is at the end of its footage");
+  const now = performance.now();
+  if (now - (ed.slipAt || -1e9) > NUDGE_BURST_MS) snap();
+  ed.slipAt = now;
+  c.in = +(c.in + d).toFixed(3); c.out = +(c.out + d).toFixed(3);
+  clipsChanged();
+  seek(ed.t);
+  toast(`Slipped ${d > 0 ? "+" : ""}${d.toFixed(1)} s: same clip, later footage ${d > 0 ? "" : "earlier"}`.trim());
+}
+
+// ---------- right-click a clip ----------
+const TAG_HUES = [[null, "Auto"], [0, "Red"], [35, "Orange"], [130, "Green"], [190, "Teal"], [280, "Purple"], [330, "Pink"]];
+/// "Detach audio": the clip's sound becomes a sound of its own on an audio track, and the clip itself goes quiet.
+/// Works on clips at normal speed (a speed line, reverse or a freeze frame would make the sound drift from the picture).
+async function detachAudio(c) {
+  if (c.freeze || c.rev || c.speed !== 1 || c.auto?.speed?.length) { toast("Detach audio needs the clip at normal speed (no speed change, reverse or freeze)"); return; }
+  const rec = c.media.isRec;
+  const path = rec ? ed.clip.path : c.media.path;
+  if (rec && ed.ev < 0 && (ed.info.tracks?.length || 0) > 1) { toast("This recording has no Everything mix, so one sound source can't stand in for all of them"); return; }
+  const track = rec ? Math.max(0, ed.ev) : 0;
+  const len = c.out - c.in, id = c.id, name = c.name;
+  toast("Detaching the sound…");
+  try {
+    const info = await invoke("detach_audio", { path, track, from: c.in, len });
+    if (!ed) return;
+    const live = clipById(id);
+    if (!live) { toast("The clip was removed while the sound was being detached"); return; }
+    const m = { id: nextId++, kind: "audio", name: `${name || "Clip"} (sound)`, info, staged: null };
+    ed.media.push(m);
+    renderBay();
+    const end = Math.min(ed.total, live.start + info.duration);
+    let lane = 0;
+    while (ed.items.some((x) => x.kind === "audio" && x.lane === lane && x.start < end && x.end > live.start)) lane++;
+    addAudio(m, lane, live.start);   // one undo step: Undo takes the sound off the track again
+    const after = clipById(id) || live;
+    after.mute = true;
+    ed.dirty = true;
+    clipsChanged();
+    toast("Sound detached. The clip is muted; the sound is on its own audio track");
+  } catch (e) { toast(String(e)); }
+}
+
+function clipMenu(e, c) {
+  e.preventDefault();
+  e.stopPropagation();
+  closeCtx();
+  selectClip(c.id);
+  const item = (label, fn, cls = "") => el("button", { class: "ctx-item " + cls, role: "menuitem", onclick: () => { closeCtx(); fn(); } }, el("span", { text: label }));
+  const swatches = el("div", { class: "ctx-tags", role: "group", "aria-label": "Clip colour" }, TAG_HUES.map(([h, name]) =>
+    el("button", {
+      class: "ctx-tag" + ((c.tag ?? null) === h ? " on" : ""), title: name, "aria-label": name,
+      style: h == null ? "" : `background:hsl(${h} 70% 55%)`,
+      onclick: () => { closeCtx(); snap(); c.tag = h; clipsChanged(); },
+    })));
+  const inside = ed.t > c.start && ed.t < Clips.clipEnd(c);
+  const scan = c.media.isRec && !c.freeze && !c.rev;
+  ctxMenu = el("div", { class: "ctx-menu", role: "menu" },
+    item("Split at playhead  (S)", () => { seek(clamp(ed.t, c.start, Clips.clipEnd(c))); splitHere(); }),
+    item("Duplicate  (Ctrl+D)", () => duplicateClip(c.id)),
+    item("Set range to this clip  (I / O)", () => { setRange(c.start, Clips.clipEnd(c)); toast("Range set: only this clip exports"); }),
+    ...(scan ? [item("Remove quiet parts", () => removeSilence(c.id)), item("Next loud moment  (P)", () => loudJump(1))] : []),
+    ...(c.media.isRec ? (ed.info.tracks.length ? [item("Detach audio", () => detachAudio(c))] : []) : (c.media.info?.has_audio ? [item("Detach audio", () => detachAudio(c))] : [])),
+    swatches,
+    item("Delete  (Delete)", () => deleteClip(c.id), "danger"),
+    item("Delete and close the gap  (Shift+Delete)", () => deleteClip(c.id, true), "danger"));
+  if (!inside) ctxMenu.firstChild.disabled = true;
+  document.body.append(ctxMenu);
+  const r = ctxMenu.getBoundingClientRect();
+  ctxMenu.style.left = Math.max(4, Math.min(e.clientX, innerWidth - r.width - 4)) + "px";
+  ctxMenu.style.top = Math.max(4, Math.min(e.clientY, innerHeight - r.height - 4)) + "px";
+  ctxMenu.querySelector(".ctx-item:not(:disabled)")?.focus();
 }
 
 // ---------- clips: split, speed, zoom, move, trim ----------
@@ -1971,7 +2349,11 @@ function selectClip(id, seekTo) {
 function splitHere() {
   snap();
   const parts = Clips.split(ed.clips, ed.t, ed.nextClipId);
-  if (!parts) { ed.undo.pop(); toast("Move the playhead inside a clip first"); return false; }
+  if (!parts) {
+    ed.undo.pop();
+    toast(Clips.clipAt(ed.clips, ed.t, ed.selClip) ? `Too close to the clip's edge: move the playhead at least ${Clips.MIN_SPLIT} s in from either end` : "Move the playhead inside a clip first");
+    return false;
+  }
   ed.nextClipId++;
   ed.selClip = parts[1].id;
   settle(parts[1]);
@@ -1993,14 +2375,15 @@ function freezeHere() {
   return true;
 }
 
-function deleteClip(id) {
+/// `ripple` closes the hole even with Magnet off (Shift+Delete, like Premiere's ripple delete).
+function deleteClip(id, ripple = false) {
   const c = clipById(id);
   if (!c) return;
   snap();
   ed.clips = ed.clips.filter((x) => x.id !== id);
-  if (!ed.snapOff) Clips.pack(ed.clips);
+  if (ripple || !ed.snapOff) Clips.pack(ed.clips);
   clipsChanged();
-  toast(`Removed ${c.name || "clip"}`);
+  toast(`Removed ${c.name || "clip"}${!ripple && ed.snapOff ? ". Magnet is off, so the gap stays: Shift+Delete closes it" : ""}`);
 }
 
 /// Copy of a clip right after the original (same footage, same settings), or at `at` seconds when given.
@@ -2284,13 +2667,15 @@ const clipMeta = (c) => `${fmt(Clips.clipLen(c))}${Clips.hasAuto(c, "speed") ? "
 
 function renderSections() {
   const d = ed.dom;
+  renderOverview();
   const by = Clips.byStart(ed.clips);
   const kids = by.map((c, k) => el("div", {
     class: "ed-sec" + (c.id === ed.selClip ? " on" : "") + (c.media.isRec ? "" : " ed-extra"),
     "data-id": String(c.id), tabindex: "0",
-    style: `left:${pct(c.start)};width:${pct(Clips.clipLen(c))};--h:${(210 + (c.media.isRec ? 0 : 140) + k * 47) % 360}`,
+    style: `left:${pct(c.start)};width:${pct(Clips.clipLen(c))};--h:${c.tag ?? (210 + (c.media.isRec ? 0 : 140) + k * 47) % 360}`,
     title: `${c.name || "Clip"}: click to select, drag to move, drag the edges to trim, S to split`,
-    onpointerdown: (e) => clipDrag(e, c, "move"),
+    onpointerdown: (e) => (e.ctrlKey && e.altKey ? slipDrag(e, c) : clipDrag(e, c, "move")),
+    oncontextmenu: (e) => clipMenu(e, c),
     onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectClip(c.id, c.start); } },
   },
     el("div", { class: "ed-trimh l", title: "Drag to trim the start", onpointerdown: (e) => clipDrag(e, c, "trimL") }),
@@ -2369,6 +2754,39 @@ function setMagnet(off) {
 }
 
 /// Pointer on a clip bar: a click selects, a drag moves it or (on an edge) trims it.
+/// Ctrl+Alt+drag on a clip: slip. The clip keeps its place and length; the footage inside it slides under it
+/// (drag right = earlier footage). Same limits as Alt+Left/Right.
+function slipDrag(e, c) {
+  if (e.button !== 0) return;
+  e.stopPropagation();
+  e.preventDefault();
+  if (c.freeze || c.rev || (!c.media.isRec && !c.mediaLen)) return toast("This clip can't slip (freeze frame or reverse)");
+  if (c.auto && (c.auto.speed || c.auto.zoom)) return toast("This clip has a speed or zoom line: slipping would move it");
+  const len = c.mediaLen ?? c.media.info?.duration ?? Infinity;
+  const orig = { in: c.in, out: c.out }, x0 = e.clientX, sc0 = ed.dom.tls.scrollLeft;
+  const id = c.id;
+  selectClip(id);
+  snap();
+  const move = (ev) => {
+    const dx = ev.clientX - x0 + (ed.dom.tls.scrollLeft - sc0);
+    const d = clamp((-dx / ed.pps) * (c.speed || 1), -orig.in, len - orig.out);
+    c.in = +(orig.in + d).toFixed(3); c.out = +(orig.out + d).toFixed(3);
+    ed.dirty = true;
+    ed.lastT = -1;
+    seek(clamp(ed.t, c.start, Clips.clipEnd(c)));
+    toast(`Slip ${(c.in - orig.in) >= 0 ? "+" : ""}${(c.in - orig.in).toFixed(2)} s`);
+  };
+  const up = () => {
+    removeEventListener("pointermove", move);
+    removeEventListener("pointerup", up);
+    removeEventListener("pointercancel", up);
+    if (c.in === orig.in) ed.undo.pop(); else clipsChanged();
+  };
+  addEventListener("pointermove", move);
+  addEventListener("pointerup", up);
+  addEventListener("pointercancel", up);
+}
+
 function clipDrag(e, c, mode) {
   if (e.button !== 0) return;
   e.stopPropagation();
@@ -3051,6 +3469,11 @@ function itemMenu(e, it) {
   const entries = [];
   if (many && new Set(pickedItems().map((i) => i.grp?.[0] ?? null)).size !== 1) entries.push(el("button", { class: "ctx-item", role: "menuitem", onclick: () => { closeCtx(); groupPicked(); } }, el("span", { text: `Group ${ed.multi.size} items (Ctrl+G)` })));
   if (it.grp) entries.push(el("button", { class: "ctx-item", role: "menuitem", onclick: () => { closeCtx(); ungroupPicked(); } }, el("span", { text: "Ungroup (Ctrl+Shift+G)" })));
+  if (!many && it.kind !== "audio") {
+    for (const [how, label] of [["front", "Bring to front  (Ctrl+Shift+])"], ["up", "Bring forward  (Ctrl+])"], ["down", "Send backward  (Ctrl+[)"], ["back", "Send to back  (Ctrl+Shift+[)"]]) {
+      entries.push(el("button", { class: "ctx-item", role: "menuitem", onclick: () => { closeCtx(); layerMove(it, how); } }, el("span", { text: label })));
+    }
+  }
   ctxMenu = el("div", { class: "ctx-menu", role: "menu" }, ...entries, del);
   document.body.append(ctxMenu);
   const r = ctxMenu.getBoundingClientRect();
@@ -3478,6 +3901,7 @@ function autoRow(c, forced) {
 
 function renderLanes() {
   const d = ed.dom;
+  renderOverview();
   const rows = [];
   const lane = (kind, n) => {
     const track = el("div", { class: "ed-lane-track" + (kind === "audio" ? " audio" : ""), "data-lane-kind": kind, "data-lane-n": String(n) });
@@ -4674,7 +5098,7 @@ const TRK_EASE_LABEL = { linear: "Straight", in: "Ease in", out: "Ease out", ino
 /// How far (fractions of the picture) a glued item has moved at timeline time t.
 function followOff(it, t, stepped) {
   if (!it.trk) return ZERO_OFF;
-  const c = Clips.clipAt(ed.clips, t);
+  const c = Clips.clipAt(ed.clips, t, ed.selClip);
   if (!c || c.freeze) return ZERO_OFF;
   const s = Clips.toSource(c, clamp(t, c.start, Clips.clipEnd(c)));
   // The saved video zooms in steady pieces, so the glued item follows those, not the smooth preview.
@@ -4787,7 +5211,7 @@ function followWho() {
   return !sel.length ? "Nothing yet (tick items below, or attach after)" : sel.length === 1 ? `“${itemLabel(sel[0])}”` : `${sel.length} items`;
 }
 function editTrack(id) {
-  let c = Clips.clipAt(ed.clips, ed.t);
+  let c = Clips.clipAt(ed.clips, ed.t, ed.selClip);
   if (!c?.tracks?.some((x) => x.id === id)) {
     c = ed.clips.find((k) => k.tracks?.some((x) => x.id === id));
     if (!c) return;
@@ -4937,7 +5361,7 @@ const itemTrack = (it) => (it.trk ? allTracks().find(({ tr }) => tr.id === it.tr
 function keyTarget(it) {
   const f = itemTrack(it);
   if (!f || !f.tr.manual || f.tr.on === false) return null;
-  const c = Clips.clipAt(ed.clips, ed.t), tr = c?.tracks?.find((x) => x.id === it.trk);
+  const c = Clips.clipAt(ed.clips, ed.t, ed.selClip), tr = c?.tracks?.find((x) => x.id === it.trk);
   if (!tr || c.freeze) return null;
   if (ed.t < it.start - 0.02 || ed.t > it.end + 0.02) return null;   // keys only live inside the item's own length
   const s = Clips.toSource(c, clamp(ed.t, c.start, Clips.clipEnd(c)));
@@ -4945,7 +5369,7 @@ function keyTarget(it) {
   return { tr, c, s: near ? near.s : s };
 }
 const keyOnPlayhead = (f) => {
-  const c = Clips.clipAt(ed.clips, ed.t);
+  const c = Clips.clipAt(ed.clips, ed.t, ed.selClip);
   if (!c) return -1;
   const s = Clips.toSource(c, clamp(ed.t, c.start, Clips.clipEnd(c)));
   return (f.tr.fix || []).findIndex((k) => Math.abs(k.s - s) < KEY_NEAR);
@@ -4956,7 +5380,7 @@ const autoPanelSig = (it) => {
 };
 /// Make this item follow a key-framed path: a hand-made track whose first key is where it sits now.
 function startKeys(it) {
-  const c = Clips.clipAt(ed.clips, ed.t) || Clips.clipAt(ed.clips, it.start);
+  const c = Clips.clipAt(ed.clips, ed.t, ed.selClip) || Clips.clipAt(ed.clips, it.start, ed.selClip);
   if (!c || c.freeze) { toast("Move the playhead onto the video, where this item shows"); return; }
   snap();
   const t0 = clamp(it.start, c.start, Clips.clipEnd(c));
@@ -4972,7 +5396,7 @@ function startKeys(it) {
 /// "Follow something": draw a box on this frame; the item is glued to what it finds.
 function beginFollow(it) {
   if (it.trk) stopAutomation(it);
-  if (!Clips.clipAt(ed.clips, ed.t) && Clips.clipAt(ed.clips, it.start)) seek(it.start);
+  if (!Clips.clipAt(ed.clips, ed.t, ed.selClip) && Clips.clipAt(ed.clips, it.start, ed.selClip)) seek(it.start);
   startTrack(it);
 }
 function stopAutomation(it) {
@@ -5147,7 +5571,7 @@ function renderAutomate() {
   ed.autoSig = autoSig();
 }
 const autoSig = () => JSON.stringify([ed.selected, ed.items.filter((i) => i.kind === "cover").map((i) => [i.id, i.mode, i.name, i.lane, +i.start.toFixed(2), +i.end.toFixed(2), i.trk]), allTracks().map(({ tr }) => [tr.id, tr.name, tr.on, (tr.fix || []).length, (tr.pts || []).length])]);
-const here0 = () => Clips.clipAt(ed.clips, ed.t)?.id;
+const here0 = () => Clips.clipAt(ed.clips, ed.t, ed.selClip)?.id;
 /// Cheap per-frame check: rebuild the cards only when something they show changed, never while a field in them is being typed in.
 const SYNC_EVERY = 120;                                    // ms between the Automate panel's "did anything change" checks: they build big signatures
 function syncAutomate() {
@@ -5671,7 +6095,7 @@ function renderProps() {
       sizeSlider("Size", it.w * 100, 3, 150, (v) => (it.w = v / 100)));
   }
   if (it.kind === "image" || it.kind === "video") kids.push(numSlider("Opacity", (it.opacity ?? 1) * 100, 10, 100, 5, (v) => `${Math.round(v)}%`, (v) => { it.opacity = v / 100; }));
-  if (it.kind !== "audio" && it.kind !== "cover") kids.push(layerPanel(it));
+  if (it.kind !== "audio") kids.push(layerPanel(it));
   if (it.kind !== "audio" && it.kind !== "cover") kids.push(section("Rotate", rotatePanel(it)), el("p", { class: "ed-note", text: "Animations: open the Animate tab above, or the Animations tab on the left." }));
   kids.push(timeInputs(it),
     el("div", { class: "ed-row" },
@@ -5896,14 +6320,18 @@ function renderExport() {
   const srtOpt = capCount && ed.formats.some((f) => f !== "mp3") ? el("label", { class: "ed-check" },
     (() => { const b = el("input", { type: "checkbox" }); b.checked = ed.cap.srt; b.addEventListener("change", () => { ed.cap.srt = b.checked; }); return b; })(),
     "Also save the captions as a .srt subtitle file") : null;
-  ed.dom.export.replaceChildren(...[fmtSeg, gifOpts, srtOpt].filter(Boolean), el("div", { class: "ed-row" }, ed.dom.save, ed.dom.copy), ed.dom.progress);
+  const rangeNote = ed.range ? el("div", { class: "ed-range-note" },
+    el("span", { text: `Exporting only ${fmt(ed.range.a)} to ${fmt(ed.range.b)}` }),
+    el("button", { class: "btn", text: "Cut it out", title: "Remove this part from the timeline and close the gap", onclick: cutOutRange }),
+    el("button", { class: "btn", text: "Clear", title: "Export the whole project again (Alt+X)", onclick: clearRange })) : null;
+  ed.dom.export.replaceChildren(...[rangeNote, fmtSeg, gifOpts, srtOpt].filter(Boolean), el("div", { class: "ed-row" }, ed.dom.save, ed.dom.copy), ed.dom.progress);
 }
 
 function untouched() {
   const sound = ed.main === 100 && !ed.mmute && !sourcesTouched() && !ed.clips.some((c) => c.src) && (ed.ev >= 0 || ed.sep.every((v, i) => v === 100 && !ed.mute[i]));
   const c = ed.clips[0];
   const plain = ed.clips.length === 1 && c.media.isRec && c.in < 0.05 && c.out > ed.info.duration - 0.05 && c.speed === 1 && c.zoom === 1 && !c.auto?.speed && !c.auto?.zoom && !c.mute && (c.vol ?? 100) === 100 && !hasAnim(c) && !Clips.hasLook(c);
-  return ed.formats.length === 1 && ed.format === "mp4" && ed.aspect === "original" && plain && !ed.items.length && sound;
+  return !ed.range && ed.formats.length === 1 && ed.format === "mp4" && ed.aspect === "original" && plain && !ed.items.length && sound;
 }
 
 /// One item alone on a transparent clip-sized picture, for FFmpeg to lay over the video.
@@ -5973,6 +6401,40 @@ function overlayParts(it) {
   return parts;
 }
 
+/// Runs `fn` as if the timeline were only the in/out range, moved to start at 0 (for exporting just that part). The real timeline is put back straight after.
+function withRange(fn) {
+  const r = ed.range;
+  if (!r) return fn();
+  const keep = { clips: ed.clips, items: ed.items, total: ed.total };
+  try {
+    ed.clips = Clips.rangeClips(ed.clips, r.a, r.b);
+    ed.items = ed.items.filter((it) => it.end > r.a && it.start < r.b).map((it) => {
+      const cut = Math.max(0, r.a - it.start);   // an item already running when the range starts joins part-way in
+      return { ...it, start: it.start + cut - r.a, offset: (it.offset || 0) + cut, end: Math.min(it.end, r.b) - r.a };
+    });
+    ed.total = r.b - r.a;
+    return fn();
+  } finally { Object.assign(ed, keep); }
+}
+
+/// The overlays, extra picture-in-picture / sound files and cover-ups for the export, from the items on the timeline.
+function buildTracks(mine) {
+  const used = drawOrder().filter((it) => it.end > 0 && it.start < mine.total);
+  const stack = drawOrder();
+  const rankOf = (it) => stack.indexOf(it);
+  const overlays = used.filter((it) => it.kind === "image" || (it.kind === "text" && it.text.trim())).flatMap((it) => overlayParts(it).map((p) => ({ ...p, rank: rankOf(it) })));
+  const sounds = ed.items.filter((it) => it.kind === "audio" && it.end > 0 && it.start < mine.total);
+  const media = [...used.filter((it) => it.kind === "video"), ...sounds].map((it) => ({
+    kind: it.kind, path: it.media.info.path, start: it.start, end: it.end, offset: it.offset || 0,
+    x: it.x ?? 0.5, y: it.y ?? 0.5, w: it.w ?? 0.1, aspect: it.aspect ?? 1,
+    volume: effectiveVolume(it), has_audio: it.media.info.has_audio, rank: it.kind === "video" ? rankOf(it) : 0, opacity: it.opacity ?? null,
+    glide: it.kind === "video" ? glideOf(it) : [],
+    fx: it.kind === "video" ? { keys: itemFxKeys(it, 0, it.end - it.start) } : { keys: [] } }));
+  const censors = used.filter((it) => it.kind === "cover").map((it) => ({
+    mode: it.mode, start: Math.max(0, it.start), end: Math.min(mine.total, it.end), x: it.x, y: it.y, w: it.w, h: it.h, amount: it.amount ?? 0.6, glide: glideOf(it) }));
+  return { overlays, media, censors };
+}
+
 async function runExport(toClipboard) {
   if (ed.busy) return;
   if (untouched()) {
@@ -5984,7 +6446,7 @@ async function runExport(toClipboard) {
   }
   const mine = ed;
   const d = mine.dom;
-  const plan = Clips.exportPlan(mine.clips, clipFxKeys, volumes);
+  const plan = withRange(() => Clips.exportPlan(mine.clips, clipFxKeys, volumes));
   if (!plan.ok) { toast(plan.error); return; }
   let saveTo = null;
   if (!toClipboard) {
@@ -6011,19 +6473,8 @@ async function runExport(toClipboard) {
   } catch {}
   try { unlistenNotice = await tauri.event.listen("export-notice", (e) => toast(String(e.payload))); } catch {}
   try {
-    const used = drawOrder().filter((it) => it.end > 0 && it.start < mine.total);
-    const stack = drawOrder();
-    const rankOf = (it) => stack.indexOf(it);
-    const overlays = used.filter((it) => it.kind === "image" || (it.kind === "text" && it.text.trim())).flatMap((it) => overlayParts(it).map((p) => ({ ...p, rank: rankOf(it) })));
-    const sounds = ed.items.filter((it) => it.kind === "audio" && it.end > 0 && it.start < mine.total);
-    const media = [...used.filter((it) => it.kind === "video"), ...sounds].map((it) => ({
-      kind: it.kind, path: it.media.info.path, start: it.start, end: it.end, offset: it.offset || 0,
-      x: it.x ?? 0.5, y: it.y ?? 0.5, w: it.w ?? 0.1, aspect: it.aspect ?? 1,
-      volume: effectiveVolume(it), has_audio: it.media.info.has_audio, rank: it.kind === "video" ? rankOf(it) : 0, opacity: it.opacity ?? null,
-      glide: it.kind === "video" ? glideOf(it) : [],
-      fx: it.kind === "video" ? { keys: itemFxKeys(it, 0, it.end - it.start) } : { keys: [] } }));
-    const censors = used.filter((it) => it.kind === "cover").map((it) => ({
-      mode: it.mode, start: Math.max(0, it.start), end: Math.min(mine.total, it.end), x: it.x, y: it.y, w: it.w, h: it.h, amount: it.amount ?? 0.6, glide: glideOf(it) }));
+    const built = withRange(() => buildTracks(mine));
+    const { overlays, media, censors } = built;
     const names = { gif: "GIF", mp3: "MP3", mp4: "Video" };
     const saved = [];
     for (const format of formats) {
@@ -6040,7 +6491,7 @@ async function runExport(toClipboard) {
     if (toClipboard) toast(`${saved[0]} copied. Paste it into Discord or any chat`);
     else {
       toast(`${saved.join(" + ")} saved`); loadClips();
-      if (mine.cap.srt && saveTo && formats.some((f) => f !== "mp3")) saveSrt(mine, saveTo);
+      if (mine.cap.srt && saveTo && formats.some((f) => f !== "mp3")) withRange(() => saveSrt(mine, saveTo));
     }
   } catch (e) {
     toast(String(e) === "cancelled" ? (doneCount ? `Export cancelled. ${doneCount} file(s) were already saved` : "Export cancelled. Nothing was saved") : String(e));
@@ -6083,13 +6534,32 @@ document.addEventListener("keydown", (e) => {
   else if (mod && key === "c") { e.preventDefault(); copyPicked(); }
   else if (mod && key === "x") { e.preventDefault(); if (copyPicked()) (ed.selClip != null && ed.selected == null && !ed.multi.size ? deleteClip(ed.selClip) : deleteSelected()); }
   else if (mod && key === "v") { e.preventDefault(); pasteAtPlayhead(); }
+  else if (mod && (e.code === "BracketRight" || e.code === "BracketLeft")) {
+    e.preventDefault();
+    const it = selectedItem();
+    if (it && it.kind !== "audio") layerMove(it, (e.shiftKey ? (e.code === "BracketRight" ? "front" : "back") : (e.code === "BracketRight" ? "up" : "down")));
+    else toast("Pick a picture, text or cover-up first, then Ctrl+] / Ctrl+[ move it in front of or behind the others");
+  }
   else if (mod && key === "g") { e.preventDefault(); e.shiftKey ? ungroupPicked() : groupPicked(); }
   else if (mod && key === "d") { e.preventDefault(); if (!duplicateItems() && ed.selClip != null) duplicateClip(ed.selClip); }
   else if (mod && key === "s") { e.preventDefault(); if (!ed.dom.save.disabled) ed.dom.save.click(); }
+  else if (mod && key === "b") { e.preventDefault(); selectedItem() ? splitItem() : splitHere(); }   // CapCut's split key
   else if (mod && key === "e") { e.preventDefault(); ed.dom.exportBtn.click(); }
   else if (mod && (e.key === "=" || e.key === "+")) { e.preventDefault(); setZoom(ed.pps * 1.25); }
   else if (mod && e.key === "-") { e.preventDefault(); setZoom(ed.pps / 1.25); }
   else if (mod) return;
+  else if (e.altKey && key === "x") { e.preventDefault(); clearRange(); }
+  else if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) { e.preventDefault(); slipClip(e.key === "ArrowLeft" ? -1 : 1, e.shiftKey); }
+  else if (key === "i" && !e.repeat) { e.preventDefault(); markEdge("in"); }
+  else if (key === "o" && !e.repeat) { e.preventDefault(); markEdge("out"); }
+  else if (key === "m" && e.shiftKey) { e.preventDefault(); toggleMarker(); }
+  else if (e.key === "{" || e.key === "}") { e.preventDefault(); markerJump(e.key === "{" ? -1 : 1); }
+  else if (key === "p") { e.preventDefault(); loudJump(e.shiftKey ? -1 : 1); }
+  else if (key === "k") { e.preventDefault(); setPlaying(false); }
+  else if (key === "j") { e.preventDefault(); shuttleKey(-1); }
+  else if (key === "l" && e.shiftKey) { e.preventDefault(); ed.loop = !ed.loop; toast(ed.loop ? "Loop on: playback repeats the range, the picked clip, or the project" : "Loop off"); }
+  else if (key === "l") { e.preventDefault(); shuttleKey(1); }
+  else if (key === "n" && !e.repeat) { ed.noSnap = true; }
   else if (key === "s") { e.preventDefault(); selectedItem() ? splitItem() : splitHere(); }
   else if (e.key.startsWith("Arrow") && a?.type !== "range") {
     const [dx, dy] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
@@ -6103,20 +6573,25 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "\\") { e.preventDefault(); zoomFit(); toast("Whole project fits the timeline"); }
   else if (e.key === "Home") { e.preventDefault(); seek(0); }
   else if (e.key === "End") { e.preventDefault(); seek(ed.total); }
-  else if (e.key === "," || e.key === ".") { e.preventDefault(); seek(clamp(ed.t + (e.key === "," ? -1 : 1) / FRAME_FPS, 0, ed.total)); }
+  else if (e.key === "," || e.key === ".") { e.preventDefault(); seek(clamp(ed.t + (e.key === "," ? -1 : 1) / frameRate(), 0, ed.total)); }
   else if (e.key === "+" || e.key === "=") { e.preventDefault(); setZoom(ed.pps * 1.25); }
   else if (e.key === "-") { e.preventDefault(); setZoom(ed.pps / 1.25); }
   else if (key === "m") { e.preventDefault(); setMagnet(!ed.snapOff); }
   else if (e.key === " ") { e.preventDefault(); togglePlay(); }
-  else if ((e.key === "Delete" || e.key === "Backspace") && (ed.selected != null || ed.multi.size)) { e.preventDefault(); deleteSelected(); }
-  else if ((e.key === "Delete" || e.key === "Backspace") && ed.selClip != null) { e.preventDefault(); deleteClip(ed.selClip); }
+  else if ((e.key === "Delete" || e.key === "Backspace") && a?.type !== "range" && (ed.selected != null || ed.multi.size)) { e.preventDefault(); deleteSelected(); }
+  else if ((e.key === "Delete" || e.key === "Backspace") && a?.type !== "range" && ed.selClip != null) { e.preventDefault(); deleteClip(ed.selClip, e.shiftKey); }
 });
 
-const FRAME_FPS = 30;   // "," and "." step one frame at a typical 30 fps
+document.addEventListener("keyup", (e) => { if (ed && e.key.toLowerCase() === "n") ed.noSnap = false; });
+window.addEventListener("blur", () => { if (ed) ed.noSnap = false; });
+
+const FRAME_FPS = 30;   // when the clip's real frame rate is unknown
+const frameRate = () => (ed.info.fps >= 5 && ed.info.fps <= 240 ? ed.info.fps : FRAME_FPS);   // "," and "." step one real frame
 
 const KEYS = [
-  ["Playback", [["Space", "Play / pause"], ["← →", "Step 0.1 s (Shift: 1 s)"], [", .", "Back / forward one frame"], ["↑ ↓", "Jump to the previous / next cut"], ["Home End", "Go to start / end"], ["[ ]", "Jump to the previous / next edge on any track"]]],
-  ["Editing", [["S", "Split at the playhead"], ["Delete", "Remove the picked item or clip"], ["Ctrl C / X / V", "Copy / cut / paste the picked clip or items at the playhead"], ["Ctrl D", "Duplicate right after the original"], ["Ctrl A", "Pick every item"], ["Ctrl G / Ctrl Shift G", "Group / ungroup the picked items"], ["Esc", "Put everything down"], ["C", "Show / hide the zoom crosshair on the preview"], ["Ctrl Z / Ctrl Shift Z", "Undo / redo"], ["M", "Magnet on / off"]]],
+  ["Playback", [["Space", "Play / pause"], ["← →", "Step 0.1 s (Shift: 1 s)"], [", .", "Back / forward one frame"], ["↑ ↓", "Jump to the previous / next cut"], ["Home End", "Go to start / end"], ["J K L", "Shuttle: J backwards, K pause, L forwards; tap again for 2x, 4x, 8x"], ["{ }", "Jump to the previous / next marker or bookmark"], ["P / Shift P", "Jump to the next / previous loud moment"], ["Shift L", "Loop the range, the picked clip or the project"], ["[ ]", "Jump to the previous / next edge on any track"]]],
+  ["Editing", [["S", "Split at the playhead"], ["Delete", "Remove the picked item or clip"], ["Shift Delete", "Remove a clip and close the gap (even with Magnet off)"], ["Ctrl B", "Split at the playhead (same as S)"], ["Ctrl C / X / V", "Copy / cut / paste the picked clip or items at the playhead"], ["Ctrl D", "Duplicate right after the original"], ["Ctrl A", "Pick every item"], ["Ctrl G / Ctrl Shift G", "Group / ungroup the picked items"], ["Esc", "Put everything down"], ["C", "Show / hide the zoom crosshair on the preview"], ["Ctrl Z / Ctrl Shift Z", "Undo / redo"], ["M", "Magnet on / off"], ["Hold N", "Snapping off while held"], ["Ctrl+Alt+drag a clip", "Slip: slide the footage inside the clip, the clip stays put"], ["Ctrl ] / Ctrl [", "Move the picked picture, text or cover-up one layer in front / behind (add Shift: all the way)"], ["Alt ← →", "Slip: slide the footage inside the picked clip (Shift: 1 s)"], ["Right-click a clip", "Split, duplicate, remove quiet parts, colour, delete"]]],
+  ["Range and markers", [["I / O", "Set the start / end of the part to export or loop"], ["Alt X", "Clear the range"], ["Shift M", "Add or remove a marker at the playhead"]]],
   ["On the picture", [["← → ↑ ↓", "Nudge the picked item 1 px (Shift: 1%)"], ["Drag", "Move it · drag the corner to resize"]]],
   ["Timeline", [["Drag on empty space", "Pick every item the box touches"], ["Shift / Ctrl click", "Add or remove one from the picked set"], ["+ −", "Zoom the timeline"], ["Ctrl + wheel", "Zoom around the pointer"], ["\\", "Fit the whole project in view"], ["Alt + drag", "Flip Clip snap, Playhead snap or Magnet for that one drag"]]],
   ["Project", [["Ctrl S", "Save the project"], ["Ctrl E", "Open the export menu"], ["F", "Full screen"], ["?", "This list"]]],
@@ -6150,7 +6625,7 @@ window.projectRenamed = (oldPath, entry) => { if (ed && ed.projectPath === oldPa
 
 // ---------- projects (a .archyproj bundle: the edit plus every file it uses) ----------
 const PROJECT_KEYS = ["main", "mmute", "sep", "mute", "solo", "mixSources", "aspect", "cropX", "cropY", "free", "cropView",
-  "format", "formats", "gifWidth", "gifFps", "quietSpeed", "lanes", "audioLanes", "snapOff"];
+  "format", "formats", "gifWidth", "gifFps", "quietSpeed", "lanes", "audioLanes", "snapOff", "range", "userMarks"];
 
 /// Saved clips refer to their media by id: "rec" is the recording itself, anything else is a bay entry.
 function clipToData(c) {
