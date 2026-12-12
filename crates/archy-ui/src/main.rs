@@ -1393,6 +1393,17 @@ async fn clip_thumb(app: AppHandle, path: String) -> Result<String, String> {
     Ok(thumb.to_string_lossy().into_owned())
 }
 
+/// The timeline's thumbnail strip for a clip: `frames` pictures across its whole length in one image.
+#[tauri::command]
+async fn clip_strip(app: AppHandle, path: String, duration: f64, frames: u32) -> Result<String, String> {
+    let src = edit_path(&path)?;
+    let strip = tauri::async_runtime::spawn_blocking(move || editor::filmstrip(&src, duration, frames))
+        .await
+        .map_err(|_| "no thumbnails".to_string())??;
+    allow_folder(&app, &editor::thumbs_dir());
+    Ok(strip.to_string_lossy().into_owned())
+}
+
 /// Stops the running export; nothing is left behind.
 #[tauri::command]
 fn cancel_export() {
@@ -1854,7 +1865,41 @@ fn save_srt(path: String, text: String) -> Result<(), String> {
     std::fs::write(&path, text).map_err(|e| e.to_string())
 }
 
+/// One line for archy.log: no line breaks, at most 600 characters, with the time as seconds since 1970.
+fn log_line(kind: &str, msg: &str) -> String {
+    let secs = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let flat: String = msg.chars().map(|c| if c.is_control() { ' ' } else { c }).take(600).collect();
+    format!("{secs} {kind}: {flat}")
+}
+
+fn append_log(kind: &str, msg: &str) {
+    use std::io::Write;
+    let dir = archy_core::settings::app_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("archy.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::rename(&path, dir.join("archy.old.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", log_line(kind, msg));
+    }
+}
+
+/// The editor page reports a script error here so it lands in archy.log next to the Rust ones.
+#[tauri::command]
+fn log_ui_error(message: String) {
+    append_log("UI ERROR", &message);
+}
+
 fn main() {
+    // Every panic (any thread) is written to archy.log with where it happened, instead of vanishing.
+    std::panic::set_hook(Box::new(|info| {
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        append_log("UI PANIC", &format!("at {at}: {msg}"));
+    }));
     unsafe {
         // One window at a time: a second launch just brings the first one forward.
         let _mutex = CreateMutexW(None, true, w!("Local\\ArchyWindow"));
@@ -1930,6 +1975,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            log_ui_error,
             set_editor_dirty,
             close_after_save,
             get_settings,
@@ -1975,6 +2021,7 @@ fn main() {
             cancel_track,
             app_version,
             clip_thumb,
+            clip_strip,
             stage_media,
             trim_preview,
             finish_media,
@@ -2081,5 +2128,18 @@ mod openable_tests {
         assert!(!openable("https://github.com/hasthij/Archy/\n"));
         assert!(!openable("https://evil.com/https://ffmpeg.org/"));
         assert!(!openable("file:///C:/Windows/System32/cmd.exe"));
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::log_line;
+
+    #[test]
+    fn a_log_line_is_one_short_line() {
+        let l = log_line("UI ERROR", &format!("bad\nthing\t{}", "x".repeat(2000)));
+        assert!(!l.contains('\n') && !l.contains('\t'), "no line breaks, so one error is one line");
+        assert!(l.chars().count() < 640, "a runaway message cannot flood the log");
+        assert!(l.contains("UI ERROR: bad thing"));
     }
 }

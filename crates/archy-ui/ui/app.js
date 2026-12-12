@@ -36,6 +36,18 @@ function el(tag, attrs = {}, ...kids) {
 }
 const $ = (s) => document.querySelector(s);
 
+// A script error never leaves the app silently broken: say so once in plain words and keep the details in archy.log.
+let lastErrorAt = 0;
+function reportError(what) {
+  const text = String((what && (what.stack || what.message)) || what || "unknown");
+  if (Date.now() - lastErrorAt < 8000) return;      // the log gets one line per 8 seconds too, so a loop cannot flood it
+  invoke("log_ui_error", { message: text }).catch(() => {});      // one notice at a time, not a flood
+  lastErrorAt = Date.now();
+  toast("Something went wrong inside Archy. Your clips are safe. If it keeps happening, open the log in Settings > General.");
+}
+window.addEventListener("error", (e) => reportError(e.error || e.message));
+window.addEventListener("unhandledrejection", (e) => reportError(e.reason));
+
 let toastTimer;
 function toast(msg) {
   const t = $("#toast");
@@ -77,6 +89,7 @@ function show(name) {
     askConfirm("Leave the editor?", "This project has changes you haven't saved. Use Save project first, or leave and lose them.", "Leave without saving", () => { window.closeEditor(); show(name); });
     return;
   }
+  const was = view;
   view = name;
   if (name !== "audio") stopMonitor();
   const inSettings = SETTINGS_PAGES.includes(name);
@@ -88,7 +101,7 @@ function show(name) {
   $("#settings-nav").hidden = !inSettings;
   stopPreview();
   document.querySelectorAll(".view").forEach((v) => { v.hidden = v.id !== `view-${name}`; if (!v.hidden) { v.classList.remove("pg-in"); void v.offsetWidth; v.classList.add("pg-in"); } });
-  if (name === "clips") loadClips();
+  if (name === "clips") { if (was !== "clips") markSeen(); loadClips().then(() => renderClips()); }
   if (name === "home") loadClips().then(renderHome);
   if (name === "editor") renderEdRecent();
   if (name === "projects") loadProjects();
@@ -106,7 +119,7 @@ async function loadProjects() {
       el("button", { class: "pj-name", type: "button", text: p.name, title: "Open this project",
         style: "background:none;border:0;padding:0;color:inherit;font:inherit;text-align:left;cursor:pointer",
         onclick: () => { show("editor"); window.openProject(p.path); } }),
-      el("div", { class: "pj-sub", text: `${when(p.modified)} · ${p.files} clip${p.files === 1 ? "" : "s"} inside${p.duration ? ` · ${fmtLen(p.duration)}` : ""} · ${MB(p.bytes)}` })),
+      el("div", { class: "pj-sub" }, whenEl(p.modified), ` · ${p.files} clip${p.files === 1 ? "" : "s"} inside${p.duration ? ` · ${fmtLen(p.duration)}` : ""} · ${MB(p.bytes)}`)),
     el("div", { class: "pj-act" },
       el("button", { class: "btn primary", text: "Open", onclick: () => { show("editor"); window.openProject(p.path); } }),
       el("button", { class: "btn", text: "Rename", title: "Give this project a new name", onclick: (e) => startProjectRename(e.currentTarget.closest(".pj-row").querySelector(".pj-name"), p) }),
@@ -378,15 +391,32 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- clips ----------
 const MB = (b) => (b / 1e6).toFixed(b < 10e6 ? 1 : 0) + " MB";
-function when(ms) {
-  const d = new Date(ms);
-  const today = new Date();
-  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 864e5);
-  if (days === 0) return `Today ${time}`;
-  if (days === 1) return `Yesterday ${time}`;
-  return d.toLocaleDateString([], { month: "short", day: "numeric" }) + ` ${time}`;
+function when(ms) { return Clips.relTime(Date.now(), ms); }
+/// A time that keeps itself fresh ("5 min ago" becomes "6 min ago") and shows the exact date on hover.
+const whenEl = (ms, cls = "") => el("time", { class: cls, "data-ts": String(ms), title: Clips.exactTime(ms), text: when(ms) });
+setInterval(() => document.querySelectorAll("time[data-ts]").forEach((t) => { const w = when(+t.dataset.ts); if (t.textContent !== w) t.textContent = w; }), 30000);
+/// What a clip is called on screen: the recorder's file name read as "Game · 12 Dec, 9:41 pm"; a name the user typed stays as typed.
+const shownName = (c) => Clips.niceName(c.name);
+
+// "NEW" marks clips saved since the Clips page was last opened; clicking one clears its mark.
+const SEEN_KEY = "archy.clipsSeen", SORT_KEY = "archy.clipSort";
+let newSince = Infinity;
+const seenNow = new Set();
+const isNew = (c) => c.modified > newSince && !seenNow.has(c.path);
+function markSeen() {
+  let prev = 0; try { prev = Number(localStorage.getItem(SEEN_KEY)) || 0; } catch { /* storage off: nothing is marked */ }
+  newSince = prev || Infinity;
+  try { localStorage.setItem(SEEN_KEY, String(Date.now())); } catch { /* ignore */ }
 }
+const SORTS = [["new", "Newest first"], ["old", "Oldest first"], ["name", "Name"], ["game", "Game"], ["big", "Largest"]];
+let sortBy = (() => { try { const v = localStorage.getItem(SORT_KEY); return SORTS.some(([k]) => k === v) ? v : "new"; } catch { return "new"; } })();
+const SORT_FN = {
+  new: (a, b) => b.modified - a.modified, old: (a, b) => a.modified - b.modified,
+  name: (a, b) => shownName(a).localeCompare(shownName(b), undefined, { numeric: true }),
+  game: (a, b) => gameOf(a).localeCompare(gameOf(b)) || b.modified - a.modified, big: (a, b) => b.bytes - a.bytes,
+};
+/// Section title a clip sits under for the current sort ("" = no sections).
+const sectionOf = (c) => (sortBy === "new" || sortBy === "old" ? Clips.dayGroup(Date.now(), c.modified) : sortBy === "game" ? gameOf(c) : "");
 
 let clipsSig = "";
 /// Reloads the list; re-renders only when it really changed (keeps thumbnails and hover state). Returns true if changed.
@@ -440,7 +470,7 @@ function renderClips() {
   const q = search.trim().toLowerCase();
   const shown = clips.filter((c) =>
     (filter === "all" || (filter === "starred" ? stars.has(c.path) : gameOf(c) === filter.slice(5)))
-    && (!q || c.name.toLowerCase().includes(q)));
+    && (!q || c.name.toLowerCase().includes(q) || shownName(c).toLowerCase().includes(q))).sort(SORT_FN[sortBy]);
   const total = clips.reduce((n, c) => n + c.bytes, 0);
   $("#clips-ft").textContent = `${clips.length} clip${clips.length === 1 ? "" : "s"} · ${(total / 1e9).toFixed(1)} GB · everything stays on this PC`;
   renderFilters();
@@ -455,7 +485,7 @@ function renderClips() {
   grid.classList.toggle("lg", lay === "lg");
   grid.classList.toggle("list", lay === "list");
   // Keep existing cards (and their loaded thumbnails) when nothing changed.
-  const key = shown.map((c) => c.path + c.bytes).join("|") + (q || filter) + lay;
+  const key = shown.map((c) => c.path + c.bytes + (isNew(c) ? "n" : "")).join("|") + (q || filter) + lay + sortBy;
   if (!shown.some((c) => c.path === selected)) selected = null;
   renderInspector();
   if (grid.dataset.key === key) return;
@@ -463,24 +493,29 @@ function renderClips() {
   // Cards that are still the same clip are reused (moving a node keeps its
   // loaded thumbnail), so a new clip adds one card instead of rebuilding all.
   const next = new Map();
-  grid.replaceChildren(...shown.map((c) => {
-    const id = `${c.path}|${c.bytes}|${lay}`;
+  let section = null;
+  grid.replaceChildren(...shown.flatMap((c) => {
+    const id = `${c.path}|${c.bytes}|${lay}|${isNew(c)}`;
     const card = cardCache.get(id) || (lay === "list" ? listRow(c) : thCard(c, undefined, true));
     card.classList.toggle("sel", c.path === selected);
     next.set(id, card);
-    return card;
+    const sec = sectionOf(c);
+    if (sec && sec !== section) { section = sec; return [el("div", { class: "sect", role: "heading", "aria-level": "3", text: sec }), card]; }
+    return [card];
   }));
   cardCache = next;
 }
 
 function select(c) {
   selected = c.path;
-  document.querySelectorAll("#clips .tc, #clips .lrow").forEach((n) => n.classList.toggle("sel", n.dataset.path === selected));
+  seenNow.add(c.path);
+  document.querySelectorAll("#clips .tc, #clips .lrow").forEach((n) => { n.classList.toggle("sel", n.dataset.path === selected); if (n.dataset.path === selected) n.querySelector(".new-tag")?.remove(); });
   renderInspector();
 }
 
 const gIdx = (g) => { let h = 0; for (const ch of g) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return h % 8; };
-const clipSub = (c) => `${gameOf(c)} · ${when(c.modified)} · ${MB(c.bytes)}`;
+const clipSub = (c) => el("span", { class: "sm" }, `${gameOf(c)} · `, whenEl(c.modified), ` · ${MB(c.bytes)}`);
+const newTag = (c) => (isNew(c) ? el("span", { class: "new-tag", text: "NEW", title: "Saved since you last looked" }) : null);
 function thumbBox(c, dur) {
   const g = GR[gIdx(gameOf(c))];
   const img = el("img", { alt: "", class: "thumb-img", decoding: "async" });
@@ -505,7 +540,7 @@ function thCard(c, pick, preview, home) {
     onkeydown: (e) => { if (e.key === "Enter" && !e.target.closest("input,button")) (pick ? pick(c) : act()); },
     oncontextmenu: (e) => clipMenu(e, e.currentTarget, c) },
     starBtn(c), thumbBox(c, true),
-    el("div", { class: "meta" }, renameable(el("b", { class: "clip-name", text: c.name }), c), el("span", { class: "sm", text: clipSub(c) })));
+    el("div", { class: "meta" }, renameable(el("b", { class: "clip-name", text: shownName(c) }), c), clipSub(c)), newTag(c));
   if (preview && c.kind !== "shot") hoverPreview(card, c);
   return card;
 }
@@ -540,9 +575,9 @@ function listRow(c) {
   const row = el("div", { class: "lrow", tabindex: "0", "data-path": c.path,
     onclick: (e) => { select(c); if (oneClick(c, e)) play(c); }, ondblclick: () => (c.kind === "shot" ? viewShot(c) : play(c)),
     oncontextmenu: (e) => clipMenu(e, e.currentTarget, c) },
-    s, thumbBox(c, false), renameable(el("b", { class: "clip-name", text: c.name }), c),
+    s, thumbBox(c, false), el("span", { class: "nm" }, renameable(el("b", { class: "clip-name", text: shownName(c) }), c), newTag(c)),
     el("span", { class: "mono", text: c.kind === "shot" ? "Shot" : "Clip" }),
-    el("span", { class: "sm", text: when(c.modified) }),
+    whenEl(c.modified, "sm"),
     el("span", { class: "mono", text: MB(c.bytes) }));
   if (c.kind !== "shot") hoverPreview(row, c);
   return row;
@@ -580,7 +615,7 @@ function renderInspector() {
   if (c.bytes < MIN_MB * 1e6) { compress.disabled = true; compress.title = "This clip is already under 10 MB, so there is nothing to shrink"; }
   box.replaceChildren(
     thumb,
-    el("div", { class: "t2", text: c.name }),
+    el("div", { class: "t2", text: shownName(c), title: c.name }),
     el("div", { class: "kv" }, ...kv("Game", gameOf(c)), ...kv("Format", (c.path.split(".").pop() || "").toUpperCase()), ...kv("Size", MB(c.bytes)), ...kv("Saved", when(c.modified))),
     isShot ? null : fb("Open in editor", "scissors", () => openEditor(c), "btn primary"),
     starB,
@@ -671,7 +706,7 @@ function openPicker() {
   const vids = clips.filter((c) => c.kind !== "shot");
   const grid = el("div", { class: "mgrid" });
   const fill = (q) => {
-    const m = vids.filter((c) => c.name.toLowerCase().includes(q.toLowerCase()));
+    const m = vids.filter((c) => (c.name + " " + shownName(c)).toLowerCase().includes(q.toLowerCase()));
     grid.replaceChildren(...(m.length ? m.map((c) => thCard(c, (x) => { close(); openEditor(x); }, true)) : [el("p", { class: "sm", text: "No clips match." })]));
   };
   const inp = el("input", { type: "search", placeholder: "Search your clips", "aria-label": "Search your clips", oninput: (e) => fill(e.target.value) });
@@ -697,6 +732,12 @@ $("#ed-browse").addEventListener("click", async () => {
     if (path) openEditor({ path, name: path.split(/[\\/]/).pop().replace(/\.[^.]+$/, "") });
   } catch (e) { toast(String(e)); }
 });
+(() => {
+  const sel = $("#clip-sort");
+  sel.replaceChildren(...SORTS.map(([v, t]) => el("option", { value: v, text: t })));
+  sel.value = sortBy;
+  sel.addEventListener("change", () => { sortBy = sel.value; try { localStorage.setItem(SORT_KEY, sortBy); } catch { /* ignore */ } renderClips(); });
+})();
 $("#clip-search").addEventListener("input", (e) => { search = e.target.value; renderClips(); });
 
 /// A screenshot in the library: the picture is its own thumbnail.

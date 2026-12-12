@@ -24,6 +24,9 @@ pub struct TlClip {
     /// Animation / transition samples for the picture (see `animfx`).
     #[serde(default)]
     pub fx: crate::animfx::Fx,
+    /// Mirror, turn and sound fade.
+    #[serde(default)]
+    pub edit: crate::editor::ClipEdit,
 }
 
 impl TlClip {
@@ -73,16 +76,16 @@ pub fn timeline_filters(clips: &[TlClip], cw: u32, ch: u32, fps: u32) -> (Vec<St
         let sp = c.speed.clamp(0.25, 4.0);
         let zoom = if c.zoom > 1.001 { format!(",crop=iw/{z:.3}:ih/{z:.3}", z = c.zoom) } else { String::new() };
         f.push(format!(
-            "[{i}:v]trim=start={a:.3}:end={b:.3},setpts=(PTS-STARTPTS)/{sp:.4}{zoom},{fit},fps={fps},setsar=1{fx}[cv{n}]",
-            i = c.input, a = c.from, b = c.to, fit = fit_filter(&c.fit, cw, ch), fx = crate::animfx::fx_filter(&c.fx, cw, ch, fps)
+            "[{i}:v]trim=start={a:.3}:end={b:.3},setpts=(PTS-STARTPTS)/{sp:.4}{zoom}{orient},{fit},fps={fps},setsar=1{fx}[cv{n}]",
+            i = c.input, a = c.from, b = c.to, orient = crate::editor::orient_basic(&c.edit), fit = fit_filter(&c.fit, cw, ch), fx = crate::animfx::fx_filter(&c.fx, cw, ch, fps)
         ));
         let vol = if c.mute { 0.0 } else { c.volume / 100.0 };
         if c.has_audio {
             let t = tempo(sp);
             let t = if t.is_empty() { String::new() } else { format!(",{t}") };
             f.push(format!(
-                "[{i}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS{t},aresample=48000,aformat=channel_layouts=stereo,volume={vol:.3}[ca{n}]",
-                i = c.input, a = c.from, b = c.to
+                "[{i}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS{t},aresample=48000,aformat=channel_layouts=stereo,volume={vol:.3}{fade}[ca{n}]",
+                i = c.input, a = c.from, b = c.to, fade = crate::editor::fade_filter(&c.edit)
             ));
         } else {
             f.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={d:.3},asetpts=PTS-STARTPTS[ca{n}]", d = c.len()));
@@ -100,7 +103,7 @@ mod tests {
     use super::*;
 
     fn clip(input: usize, from: f64, to: f64, start: f64) -> TlClip {
-        TlClip { input, from, to, start, speed: 1.0, zoom: 1.0, fit: "fit".into(), volume: 100.0, mute: false, has_audio: true, fx: Default::default() }
+        TlClip { input, from, to, start, speed: 1.0, zoom: 1.0, fit: "fit".into(), volume: 100.0, mute: false, has_audio: true, fx: Default::default(), edit: Default::default() }
     }
 
     #[test]
@@ -109,6 +112,19 @@ mod tests {
         assert!((total - 9.0).abs() < 1e-9);
         assert!(f.last().unwrap().contains("concat=n=2:v=1:a=1[vtl][atl]"));
         assert!(!f.iter().any(|s| s.contains("color=c=black")));
+    }
+
+    #[test]
+    fn mirror_turn_and_fade_reach_an_added_video() {
+        let mut c = clip(1, 0.0, 4.0, 0.0);
+        c.edit = crate::editor::ClipEdit { flip_h: true, rot: 90, fade_out: 1.0, fade_total: 4.0, ..Default::default() };
+        let (f, _) = timeline_filters(&[c], 1920, 1080, 60);
+        let v = f.iter().find(|s| s.contains("[cv0]")).unwrap();
+        assert!(v.contains(",hflip,transpose=1,"), "{v}");
+        let a = f.iter().find(|s| s.contains("[ca0]")).unwrap();
+        assert!(a.contains("eval=frame"), "{a}");
+        let (plain, _) = timeline_filters(&[clip(1, 0.0, 4.0, 0.0)], 1920, 1080, 60);
+        assert!(!plain.iter().any(|s| s.contains("hflip") || s.contains("eval=frame")));
     }
 
     #[test]

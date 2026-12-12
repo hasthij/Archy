@@ -6,7 +6,7 @@
   const MIN_SPLIT = 0.2; // a split must leave this much (timeline s) on both sides
   const MIN_CLIP = 1;    // dragging an edge can't shrink a clip below this (timeline s)
 
-  const RATE_MIN = 0.25, RATE_MAX = 4; // what the saved video can do (matches the export)
+  const RATE_MIN = 0.1, RATE_MAX = 100; // what the saved video can do (matches the export)
   const ZOOM_MIN = 1, ZOOM_MAX = 4;
   const SUB = 16;                      // a ramp is measured in this many steps per segment
 
@@ -28,7 +28,23 @@
     const f = clamp((s - (b.s - len)) / len, 0, 1);
     return c && c.zoomEase ? smooth(f) : f;
   }
-  /// `c` is given for the zoom line (its move speed applies); left out for speed, which is always a straight line.
+  /// CSS-style cubic-bezier easing: the point of progress f (0..1) on the curve through (0,0), (x1,y1), (x2,y2), (1,1).
+  function bezier(x1, y1, x2, y2, f) {
+    if (f <= 0) return 0;
+    if (f >= 1) return 1;
+    const ax = clamp(x1, 0, 1), bx = clamp(x2, 0, 1);
+    const cx = (t) => 3 * ax * (1 - t) * (1 - t) * t + 3 * bx * (1 - t) * t * t + t * t * t;
+    let lo = 0, hi = 1, t = f;
+    for (let i = 0; i < 28; i++) {                                   // x grows with t (x1, x2 stay in 0..1), so bisecting finds t for f
+      t = (lo + hi) / 2;
+      if (cx(t) < f) lo = t; else hi = t;
+    }
+    return 3 * y1 * (1 - t) * (1 - t) * t + 3 * y2 * (1 - t) * t * t + t * t * t;
+  }
+  /// Shapes for the move into a speed point: [x1, y1, x2, y2] handles.
+  const BEZIERS = { straight: null, in: [0.42, 0, 1, 1], out: [0, 0, 0.58, 1], smooth: [0.42, 0, 0.58, 1], sharp: [0.9, 0, 0.1, 1] };
+  const cleanBz = (bz) => (Array.isArray(bz) && bz.length === 4 && bz.every(Number.isFinite) ? [clamp(bz[0], 0, 1), clamp(bz[1], -1, 2), clamp(bz[2], 0, 1), clamp(bz[3], -1, 2)] : null);
+  /// `c` is given for the zoom line (its move speed applies); a speed line is straight unless a point carries a `bz` curve for the move into it.
   function ramp(pts, s, c) {
     if (s <= pts[0].s) return pts[0].v;
     const last = pts[pts.length - 1];
@@ -36,7 +52,11 @@
     let i = 1;
     while (pts[i].s < s) i++;
     const a = pts[i - 1], b = pts[i];
-    return b.s === a.s ? b.v : a.v + progress(c, a, b, s) * (b.v - a.v);
+    if (b.s === a.s) return b.v;
+    const bz = c ? null : cleanBz(b.bz), f = progress(c, a, b, s);
+    // speed moves in log space, like the chart: a curve on 0.5× -> 4× feels even, not top-heavy
+    if (bz && a.v > 0 && b.v > 0) return Math.exp(Math.log(a.v) + bezier(bz[0], bz[1], bz[2], bz[3], f) * (Math.log(b.v) - Math.log(a.v)));
+    return a.v + f * (b.v - a.v);
   }
   const sortPts = (pts) => [...pts].sort((a, b) => a.s - b.s);
   const speedAt = (c, s) => { const p = autoPts(c, "speed"); return p ? clamp(ramp(p, s), RATE_MIN, RATE_MAX) : c.speed || 1; };
@@ -521,6 +541,20 @@
     const i = sp.findIndex(([, b]) => lt < b - 1e-9);
     return i < 0 ? sp.length - 1 : i;
   };
+  // Mirror / rotate / sound fades per clip: c.flipH, c.flipV (booleans), c.rot (0, 90, 180, 270 clockwise), c.fadeIn, c.fadeOut (seconds of timeline).
+  const ROTS = [0, 90, 180, 270];
+  const hasOrient = (c) => !!(c.flipH || c.flipV || (c.rot || 0) % 360);
+  const hasFade = (c) => (c.fadeIn || 0) > 0 || (c.fadeOut || 0) > 0;
+  /// Sound level (0-1) the fades give timeline time t: a straight ramp up over fadeIn at the clip's start and down over fadeOut at its end.
+  const fadeMul = (c, t) => {
+    if (!hasFade(c)) return 1;
+    const fi = c.fadeIn || 0, fo = c.fadeOut || 0, len = clipEnd(c) - c.start;
+    const a = fi > 0 ? Math.min(1, Math.max(0, (t - c.start) / fi)) : 1;
+    const b = fo > 0 ? Math.min(1, Math.max(0, (len - (t - c.start)) / fo)) : 1;
+    return a * b;
+  };
+  /// Longest fade: not past the clip's length, shared if both ends are set.
+  const maxFade = (c, other) => Math.max(0, Math.round((clipEnd(c) - c.start - (other || 0)) * 10) / 10);
   const lookOf = (c) => ({ ...LOOK_NEUTRAL, ...(c.look || {}) });
   const hasLook = (c) => { const l = lookOf(c); return Object.keys(LOOK_NEUTRAL).some((k) => Math.abs(l[k] - LOOK_NEUTRAL[k]) > 1e-6); };
   /// CSS filter text for a look ("" when nothing changes).
@@ -555,6 +589,71 @@
   function clipAt(clips, t, prefer) {
     const hit = (c) => t >= c.start && t < clipEnd(c);
     return (prefer != null && clips.find((c) => c.id === prefer && hit(c))) || clips.find(hit) || null;
+  }
+
+  // ---------- auto-reframe: follow the action with the crop frame ----------
+  /// Where the action is between two grey frames (w x h, 0-255): the centre (0-1) of the pixels that changed, or null when almost nothing moved.
+  function motionCentroid(a, b, w, h, thr = 24, minFrac = 0.002) {
+    let sum = 0, sx = 0, sy = 0, n = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const d = Math.abs(a[y * w + x] - b[y * w + x]);
+      if (d < thr) continue;
+      sum += d; sx += d * (x + 0.5); sy += d * (y + 0.5); n++;
+    }
+    if (!sum || n < minFrac * w * h) return null;
+    return { x: sx / sum / w, y: sy / sum / h };
+  }
+
+  /// Crop frame positions (top-left, as fractions) that follow the action, like a camera operator: the frame holds still while the
+  /// action stays near its middle and only glides when it drifts toward an edge. `samples` are {t, x, y} (x null = nobody moved);
+  /// `cw`/`ch` the frame size as fractions of the picture. Returns [[t, x, y]], cut down to the points that matter.
+  function reframePath(samples, cw, ch, { follow = 0.4, ease = 0.3 } = {}) {
+    const lim = (v, size) => Math.min(Math.max(v, size / 2), Math.max(size / 2, 1 - size / 2));
+    let cx = 0.5, cy = 0.5, started = false;
+    const pts = [];
+    for (const s of samples) {
+      if (s.x != null && Number.isFinite(s.x) && Number.isFinite(s.y)) {
+        if (!started) { cx = lim(s.x, cw); cy = lim(s.y, ch); started = true; }
+        else {
+          const hx = cw * follow / 2, hy = ch * follow / 2;
+          const gx = Math.abs(s.x - cx) > hx ? s.x - Math.sign(s.x - cx) * hx : cx;
+          const gy = Math.abs(s.y - cy) > hy ? s.y - Math.sign(s.y - cy) * hy : cy;
+          cx = lim(cx + (gx - cx) * ease, cw); cy = lim(cy + (gy - cy) * ease, ch);
+        }
+      }
+      pts.push([s.t, cx - cw / 2, cy - ch / 2]);
+    }
+    return simplifyPath(pts, 0.004, 100);
+  }
+
+  /// Drop points that lie on the straight line between their neighbours (within `tol`), keeping at most `max` points.
+  function simplifyPath(pts, tol, max) {
+    let t = tol, out = pts;
+    for (let i = 0; i < 12; i++) {
+      out = [];
+      for (const p of pts) {
+        while (out.length >= 2) {
+          const a = out[out.length - 2], m = out[out.length - 1], k = (m[0] - a[0]) / (p[0] - a[0] || 1);
+          if (Math.abs(a[1] + (p[1] - a[1]) * k - m[1]) < t && Math.abs(a[2] + (p[2] - a[2]) * k - m[2]) < t) out.pop(); else break;
+        }
+        out.push(p);
+      }
+      if (out.length <= max) break;
+      t *= 2;
+    }
+    return out;
+  }
+
+  /// The frame position [x, y] on a reframe path at time t (before the first point and after the last it holds still).
+  function pathAt(path, t) {
+    if (!path?.length) return null;
+    if (t <= path[0][0]) return [path[0][1], path[0][2]];
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1], b = path[i];
+      if (t < b[0]) { const k = (t - a[0]) / (b[0] - a[0] || 1); return [a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]; }
+    }
+    const l = path[path.length - 1];
+    return [l[1], l[2]];
   }
 
   /// Timeline time -> time inside the clip's media, and back.
@@ -646,10 +745,12 @@
   /// Pins (other edges, playhead, 0) win; with none close, an edge lands on the nearest multiple of `step` (the ruler's time grid).
   /// `gridTol` is how close the grid pulls (half a step makes it a plain quantiser).
   /// Returns the new shift and the time snapped to (`at`, null when nothing was close).
-  function magnet(pins, edges, d, tol, step, gridTol = tol) {
+  /// `hold` is the pin the last call snapped to: it stays snapped until the edge is 1.5x `tol` away (hysteresis), so a snap never flickers.
+  function magnet(pins, edges, d, tol, step, gridTol = tol, hold = null) {
     let best = null;
     const tryAt = (t, p, within = tol) => { const gap = Math.abs(p - t); if (gap < within && (!best || gap < best.gap)) best = { gap, shift: p - t, at: p }; };
-    for (const e of edges) for (const p of pins) tryAt(e + d, p);
+    if (hold != null) for (const e of edges) tryAt(e + d, hold, tol * 1.5);
+    if (!best) for (const e of edges) for (const p of pins) tryAt(e + d, p);
     if (!best && step > 0) for (const e of edges) tryAt(e + d, Math.round((e + d) / step) * step, gridTol);
     return best ? { d: d + best.shift, at: best.at } : { d, at: null };
   }
@@ -687,7 +788,7 @@
   /// Split the clip under t into two real clips; the new right one gets `newId`, copies of the
   /// volume/mute arrays and no transition. Returns [left, right] or null when t is too close to an edge.
   /// Per-source audio settings are the clip's own: a split half gets a copy, not a shared reference.
-  function cloneSrc(c) { return c.src ? { src: { sep: [...c.src.sep], mute: [...c.src.mute], mixSources: c.src.mixSources } } : {}; }
+  function cloneSrc(c) { return c.src ? { src: { sep: [...c.src.sep], mute: [...c.src.mute], mixSources: c.src.mixSources, clean: [...(c.src.clean || [])] } } : {}; }
 
   /// Next free "Name (n)" for a cut of `name`: cutting "Run (2)" gives "Run (3)", not another "Run (2)".
   function cutName(clips, name) {
@@ -717,6 +818,8 @@
       trimAuto(right, right.in, s);
       trimAuto(c, s, c.out);
       c.in = s;
+      if (c.kf?.length) { const k = kfSplit(c.kf, d); c.kf = k.left; right.kf = k.right; }
+      delete right.fadeIn; delete c.fadeOut; clampFades(c); clampFades(right);   // a fade belongs to the outer ends of the clip, not the cut
       clips.push(right);
       return [c, right];
     }
@@ -727,6 +830,8 @@
     trimAuto(right, s, right.out);
     trimAuto(c, c.in, s);
     c.out = s;
+    if (c.kf?.length) { const k = kfSplit(c.kf, d); c.kf = k.left; right.kf = k.right; }
+    delete right.fadeIn; delete c.fadeOut; clampFades(c); clampFades(right);   // a fade belongs to the outer ends of the clip, not the cut
     clips.push(right);
     return [c, right];
   }
@@ -794,6 +899,248 @@
   }
 
   /// The marker after (dir 1) or before (dir -1) time t, or null.
+  /// Words that may be bleeped. A short entry must match a whole word; a longer one also matches words that start with it (fuck -> fucking).
+  const FOUL_DEFAULT = ["fuck", "shit", "bitch", "asshole", "bastard", "dick", "cunt", "damn", "piss", "slut", "whore", "nigger", "faggot", "retard"];
+  const plain = (w) => String(w || "").toLowerCase().replace(/[^a-z']/g, "");
+  const isFoul = (word, list) => { const w = plain(word); return !!w && list.some((e) => { const f = plain(e); return f && (w === f || (f.length >= 4 && w.startsWith(f))); }); };
+  /// Stretches (timeline seconds) of caption words on `list`, each widened by `pad` and merged when they touch. Each has the words it covers and its caption id.
+  function foulHits(items, list, pad = 0.12) {
+    const hits = [];
+    for (const it of items) {
+      if (!it.cap || it.kind !== "text" || !(it.end > it.start)) continue;
+      const words = String(it.text || "").match(/\S+/g) || [];
+      const sp = wordSpans(it.text, it.end - it.start);
+      words.forEach((w, i) => { if (isFoul(w, list)) hits.push({ id: it.id, word: plain(w), start: Math.max(0, it.start + sp[i][0] - pad), end: it.start + sp[i][1] + pad }); });
+    }
+    hits.sort((x, y) => x.start - y.start);
+    const out = [];
+    for (const h of hits) {
+      const last = out[out.length - 1];
+      if (last && h.start <= last.end) { last.end = Math.max(last.end, h.end); last.word += ` ${h.word}`; } else out.push({ ...h });
+    }
+    return out;
+  }
+  /// Fonts to list: favourites first, then the rest, each group in the original order (so the list never shuffles itself). `query` keeps names or labels that contain it.
+  function fontList(fonts, favs, query = "") {
+    const q = String(query).trim().toLowerCase();
+    const hit = ([f, label]) => !q || f.toLowerCase().includes(q) || String(label).toLowerCase().includes(q);
+    const fav = new Set(favs);
+    return [...fonts.filter((x) => fav.has(x[0]) && hit(x)), ...fonts.filter((x) => !fav.has(x[0]) && hit(x))];
+  }
+  // Keyframes of one item: kf = [{ t, op, sc, rt, z, rx, ry, e }] sorted by t (seconds into the item). op = opacity 0..1, sc = scale,
+  // rt = turn (radians), z = depth (-1..1, + is away), rx / ry = tilt (radians) about the horizontal / vertical axis, e = how the move INTO this key eases.
+  const KF_EASE = { linear: (x) => x, smooth: (x) => 1 - Math.pow(1 - x, 3), in: (x) => x * x * x, inout: (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2) };
+  const KF_REST = { op: 1, sc: 1, rt: 0, z: 0, rx: 0, ry: 0 };
+  const KF_FIELDS = ["op", "sc", "rt", "z", "rx", "ry"];
+  const kfSorted = (kf) => (Array.isArray(kf) ? kf.filter((k) => k && Number.isFinite(k.t)).sort((a, b) => a.t - b.t) : []);
+  /// The values at time `t`: held before the first key and after the last, eased between two. No keys = the item's own look.
+  function kfAt(kf, t) {
+    const k = kfSorted(kf);
+    if (!k.length) return { ...KF_REST };
+    const val = (key) => { const o = {}; for (const f of KF_FIELDS) o[f] = Number.isFinite(key[f]) ? key[f] : KF_REST[f]; return o; };
+    if (t <= k[0].t) return val(k[0]);
+    const last = k[k.length - 1];
+    if (t >= last.t) return val(last);
+    let i = 1;
+    while (k[i].t < t) i++;
+    const a = val(k[i - 1]), b = val(k[i]), u = (KF_EASE[k[i].e] || KF_EASE.smooth)((t - k[i - 1].t) / Math.max(1e-6, k[i].t - k[i - 1].t));
+    const o = {};
+    for (const f of KF_FIELDS) o[f] = f === "sc" ? Math.exp(Math.log(Math.max(1e-3, a[f])) + (Math.log(Math.max(1e-3, b[f])) - Math.log(Math.max(1e-3, a[f]))) * u) : a[f] + (b[f] - a[f]) * u;
+    return o;
+  }
+  /// Sets (or replaces, when one is within `gap` seconds) the key at `t` to `vals`; returns a new list.
+  function kfSet(kf, t, vals, gap = 0.05) {
+    const k = kfSorted(kf).map((x) => ({ ...x }));
+    const near = k.find((x) => Math.abs(x.t - t) < gap);
+    if (near) Object.assign(near, vals); else k.push({ t: Math.max(0, t), e: "smooth", ...kfAt(k, t), ...vals });
+    return kfSorted(k);
+  }
+  /// Cuts a key list at `d` seconds: the left part ends on the value at the cut, the right part starts on it (times restart at 0). No keys stay no keys.
+  function kfSplit(kf, d) {
+    const k = kfSorted(kf);
+    if (!k.length) return { left: [], right: [] };
+    const mid = kfAt(k, d), after = k.filter((x) => x.t > d + 1e-6);
+    return {
+      left: [...k.filter((x) => x.t < d - 1e-6), { t: d, e: (after[0] && after[0].e) || "smooth", ...mid }],
+      right: [{ t: 0, e: "smooth", ...mid }, ...after.map((x) => ({ ...x, t: +(x.t - d).toFixed(4) }))],
+    };
+  }
+  // ---- the 3D camera: one project-wide camera that moves the whole finished picture ----
+  // cam = { on, kf: [{ t, x, y, zoom, roll, pitch, yaw, fov, e }] }, t = timeline seconds. x / y = slide as a fraction of the picture,
+  // zoom = 1 none, roll / pitch / yaw = degrees (tilt about the picture's front-back / sideways / up-down axis), fov = camera distance in picture widths (smaller = stronger perspective).
+  const CAM_REST = { x: 0, y: 0, zoom: 1, roll: 0, pitch: 0, yaw: 0, fov: 1.5 };
+  const CAM_FIELDS = ["x", "y", "zoom", "roll", "pitch", "yaw", "fov"];
+  const CAM_LIMIT = { x: [-2, 2], y: [-2, 2], zoom: [0.2, 8], roll: [-180, 180], pitch: [-75, 75], yaw: [-75, 75], fov: [0.4, 6] };
+  const camClamp = (f, v) => Math.min(CAM_LIMIT[f][1], Math.max(CAM_LIMIT[f][0], Number.isFinite(v) ? v : CAM_REST[f]));
+  const camNew = () => ({ on: false, kf: [] });
+  const camClone = (c) => ({ on: !!(c && c.on), kf: kfSorted(c && c.kf).map((k) => ({ ...k })) });
+  /// The camera at time `t`: held before / after the keys, eased between two. No keys = the rest view.
+  function camAt(kf, t) {
+    const k = kfSorted(kf);
+    const val = (key) => { const o = {}; for (const f of CAM_FIELDS) o[f] = camClamp(f, key[f] === undefined ? CAM_REST[f] : key[f]); return o; };
+    if (!k.length) return { ...CAM_REST };
+    if (t <= k[0].t) return val(k[0]);
+    const last = k[k.length - 1];
+    if (t >= last.t) return val(last);
+    let i = 1;
+    while (k[i].t < t) i++;
+    const a = val(k[i - 1]), b = val(k[i]), u = (KF_EASE[k[i].e] || KF_EASE.smooth)((t - k[i - 1].t) / Math.max(1e-6, k[i].t - k[i - 1].t));
+    const o = {};
+    for (const f of CAM_FIELDS) o[f] = f === "zoom" ? Math.exp(Math.log(a.zoom) + (Math.log(b.zoom) - Math.log(a.zoom)) * u) : a[f] + (b[f] - a[f]) * u;
+    return o;
+  }
+  /// Sets (or replaces, within `gap` seconds) the key at `t`; a new key starts from what the camera shows there.
+  function camSet(kf, t, vals, gap = 0.05) {
+    const k = kfSorted(kf).map((x) => ({ ...x }));
+    const near = k.find((x) => Math.abs(x.t - t) < gap);
+    const clean = {};
+    for (const f of CAM_FIELDS) if (vals[f] !== undefined) clean[f] = camClamp(f, vals[f]);
+    if (near) Object.assign(near, clean); else k.push({ t: Math.max(0, t), e: "smooth", ...camAt(k, t), ...clean });
+    return kfSorted(k);
+  }
+  const camIsRest = (v) => Math.abs(v.x) < 1e-4 && Math.abs(v.y) < 1e-4 && Math.abs(v.zoom - 1) < 1e-4 && Math.abs(v.roll) < 1e-3 && Math.abs(v.pitch) < 1e-3 && Math.abs(v.yaw) < 1e-3;   // the field of view alone changes nothing
+  /// Tilt that would swing a corner past the camera (the picture flips inside out and flickers) is cut back so the nearest corner stays in front of it. `aspect` = height / width.
+  function camSafe(v, aspect = 9 / 16) {
+    if (!v.pitch && !v.yaw) return v;
+    const reach = 0.5 * Math.hypot(1, aspect) * v.zoom, cap = (Math.asin(Math.min(1, (0.8 * v.fov) / reach)) * 180) / Math.PI;
+    return Math.abs(v.pitch) <= cap && Math.abs(v.yaw) <= cap ? v : { ...v, pitch: Math.max(-cap, Math.min(cap, v.pitch)), yaw: Math.max(-cap, Math.min(cap, v.yaw)) };
+  }
+  /// The CSS for the camera view of a W x H picture. The same maths the export uses: slide, then perspective, then tilt (pitch, yaw), roll, zoom.
+  function camCss(v0, W, H) {
+    if (camIsRest(v0)) return "";
+    const v = camSafe(v0, H / W);
+    const tilt = v.pitch || v.yaw ? `perspective(${(v.fov * W).toFixed(1)}px) rotateX(${v.pitch.toFixed(3)}deg) rotateY(${v.yaw.toFixed(3)}deg) ` : "";
+    return `translate(${(v.x * W).toFixed(2)}px, ${(v.y * H).toFixed(2)}px) ${tilt}rotate(${v.roll.toFixed(3)}deg) scale(${v.zoom.toFixed(4)})`;
+  }
+  /// Where one corner of a W x H picture lands on screen (px from its top-left): u, v = 0..1 across / down. The reference the CSS and the export are both checked against.
+  function camProject(v0, W, H, u, w) {
+    const v = camSafe(v0, H / W);
+    const r = (v.roll * Math.PI) / 180, p = (v.pitch * Math.PI) / 180, y = (v.yaw * Math.PI) / 180;
+    let a = (u - 0.5) * W * v.zoom, b = (w - 0.5) * H * v.zoom;
+    const a1 = a * Math.cos(r) - b * Math.sin(r), b1 = a * Math.sin(r) + b * Math.cos(r);
+    const a2 = a1 * Math.cos(y), c2 = -a1 * Math.sin(y);
+    const b3 = b1 * Math.cos(p) - c2 * Math.sin(p), c3 = b1 * Math.sin(p) + c2 * Math.cos(p);
+    const d = v.fov * W, f = d / Math.max(d - c3, 0.05 * d);
+    const tilted = v.pitch || v.yaw;
+    return [W / 2 + v.x * W + (tilted ? a2 * f : a1), H / 2 + v.y * H + (tilted ? b3 * f : b1)];
+  }
+  /// Samples for the export, [t, x, y, zoom, roll, pitch, yaw, fov] with times from 0 at `from`, about 20 a second plus every key. [] when the camera is off or never leaves the rest view.
+  function camSamples(cam, from, to, aspect = 9 / 16) {
+    if (!cam || !cam.on || !kfSorted(cam.kf).length || to - from < 1e-3) return [];
+    const keys = kfSorted(cam.kf), times = new Set([from, to]);
+    const step = Math.max(0.05, (to - from) / 400);
+    for (let t = from; t < to; t += step) times.add(+t.toFixed(4));
+    for (const k of keys) if (k.t > from && k.t < to) times.add(+k.t.toFixed(4));
+    const rows = [...times].sort((a, b) => a - b).map((t) => { const v = camSafe(camAt(keys, t), aspect); return [+(t - from).toFixed(4), ...CAM_FIELDS.map((f) => +v[f].toFixed(5))]; });
+    return rows.every((r) => camIsRest(Object.fromEntries(CAM_FIELDS.map((f, i) => [f, r[i + 1]])))) ? [] : rows;
+  }
+  /// The volume factor (1 = as set) at file time `t`, gliding between points `[{t, v}]` (v in percent); held before the first and after the last. No points = 1.
+  function volAt(vk, t) {
+    const k = kfSorted(vk).filter((x) => Number.isFinite(x.v));
+    if (!k.length) return 1;
+    if (t <= k[0].t) return k[0].v / 100;
+    const last = k[k.length - 1];
+    if (t >= last.t) return last.v / 100;
+    let i = 1;
+    while (k[i].t < t) i++;
+    const f = (t - k[i - 1].t) / Math.max(1e-6, k[i].t - k[i - 1].t);
+    return (k[i - 1].v + (k[i].v - k[i - 1].v) * f) / 100;
+  }
+  // ---- clip names and "when" text (library, projects, history) ----
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const clock = (d) => `${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "am" : "pm"}`;
+  const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  /// Whole calendar days between `ms` and `now` (0 = today, 1 = yesterday).
+  const daysAgo = (now, ms) => Math.round((dayStart(new Date(now)) - dayStart(new Date(ms))) / 864e5);
+  /// "just now" / "5 min ago" / "3 h ago" (today), "Yesterday 9:41 pm", "Mon 9:41 pm" (this week), "12 Dec, 9:41 pm" (older, with the year when it isn't this one).
+  function relTime(now, ms) {
+    const d = new Date(ms), sec = (now - ms) / 1000, days = daysAgo(now, ms);
+    if (sec < 45) return "just now";
+    if (days === 0) return sec < 3600 ? `${Math.max(1, Math.round(sec / 60))} min ago` : `${Math.floor(sec / 3600)} h ago`;
+    if (days === 1) return `Yesterday ${clock(d)}`;
+    if (days < 7) return `${DAYS[d.getDay()]} ${clock(d)}`;
+    return `${d.getDate()} ${MONTHS[d.getMonth()]}${d.getFullYear() === new Date(now).getFullYear() ? "" : " " + d.getFullYear()}, ${clock(d)}`;
+  }
+  /// The full date for a tooltip: "Fri 12 Dec 2026, 9:41 pm".
+  const exactTime = (ms) => { const d = new Date(ms); return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${clock(d)}`; };
+  /// Which date section a time belongs in.
+  function dayGroup(now, ms) {
+    const days = daysAgo(now, ms), a = new Date(now), b = new Date(ms);
+    if (days <= 0) return "Today";
+    if (days === 1) return "Yesterday";
+    if (days < 7) return "This week";
+    if (a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth()) return "Earlier this month";
+    return `${MONTHS[b.getMonth()]} ${b.getFullYear()}`;
+  }
+  /// A recorder file name ("Roblox 2026-12-12 21-41-05 (edit)") as "Roblox · 12 Dec, 9:41 pm (edit)". A name the user typed is left alone.
+  function niceName(name) {
+    const m = /^(.*?)\s+(\d{4})-(\d\d)-(\d\d)[ _](\d\d)-(\d\d)-(\d\d)(.*)$/.exec(name || "");
+    if (!m) return name;
+    const d = new Date(+m[2], +m[3] - 1, +m[4], +m[5], +m[6]);
+    if (!Number.isFinite(d.getTime()) || !m[1].trim()) return name;
+    return `${m[1].trim()} · ${d.getDate()} ${MONTHS[d.getMonth()]}, ${clock(d)}${m[8] || ""}`;
+  }
+  const kfDel = (kf, i) => kfSorted(kf).filter((_, j) => j !== i);
+  /// One flat state: how an item looks with its keys applied (scale grows as depth nears the camera; tilt squeezes one axis).
+  function kfLook(kf, t, fov = 2) {
+    const v = kfAt(kf, t), depth = fov / Math.max(0.2, fov + v.z);
+    return { op: v.op, sc: v.sc * depth, rt: v.rt, sx: Math.max(0.02, Math.abs(Math.cos(v.ry))), sy: Math.max(0.02, Math.abs(Math.cos(v.rx))) };
+  }
+  /// Breaks `text` into lines of at most `maxChars` characters and `maxWords` words (0 = no limit). A word longer than the limit gets a line of its own. Existing line breaks are treated as spaces.
+  function wrapLines(text, maxChars = 0, maxWords = 0) {
+    const words = String(text ?? "").split(/\s+/).filter(Boolean);
+    const lines = [];
+    let cur = [];
+    for (const w of words) {
+      const len = cur.join(" ").length + (cur.length ? 1 : 0) + w.length;
+      if (cur.length && ((maxChars > 0 && len > maxChars) || (maxWords > 0 && cur.length >= maxWords))) { lines.push(cur.join(" ")); cur = []; }
+      cur.push(w);
+    }
+    if (cur.length) lines.push(cur.join(" "));
+    return lines.join("\n");
+  }
+  /// Gives captions the words of a script, in order, keeping each caption's own word count (so its timing still fits). The last caption takes any extra words; captions left over once the script runs out keep their text.
+  function alignScript(texts, script) {
+    const words = String(script ?? "").split(/\s+/).filter(Boolean);
+    let at = 0;
+    return texts.map((t, i) => {
+      if (at >= words.length) return t;
+      const n = Math.max(1, String(t ?? "").split(/\s+/).filter(Boolean).length);
+      const take = i === texts.length - 1 ? words.length - at : n;
+      const out = words.slice(at, at + take).join(" ");
+      at += take;
+      return out;
+    });
+  }
+  /// Animations that match the search (name or id), favourites first. `list` is [[id, label]].
+  function animFilter(list, favs, query) {
+    const q = String(query ?? "").trim().toLowerCase();
+    const hit = list.filter(([id, label]) => !q || label.toLowerCase().includes(q) || id.toLowerCase().includes(q));
+    const fav = new Set(favs || []);
+    return [...hit.filter(([id]) => fav.has(id)), ...hit.filter(([id]) => !fav.has(id))];
+  }
+  const AN_PAIRS = { slideL: "slideR", slideR: "slideL", slideU: "slideD", slideD: "slideU", zoomIn: "zoomOut", zoomOut: "zoomIn", rise: "drop", drop: "rise", grow: "shrink", shrink: "grow",
+    diagL: "diagR", diagR: "diagL", flipX: "flipBack", flipY: "flipBack", springL: "springL", springU: "springU", pop: "shrink", fade: "fade", blur: "blur", spin: "spin", whip: "whip", glitch: "glitch" };
+  /// The "end" animation that goes with a chosen "start" one (a slide in from the left leaves to the right), or "" when none fits.
+  function animOutFor(kind) { return AN_PAIRS[kind] || ""; }
+
+  /// Items tied to a clip (`lkClip` = its id, `lkStart` = where the clip was last seen) follow it when it moves; a link to a clip that is gone is dropped. Never moves an item before 0.
+  function syncLinks(items, clips) {
+    for (const it of items) {
+      if (it.lkClip == null) continue;
+      const c = clips.find((x) => x.id === it.lkClip);
+      if (!c) { delete it.lkClip; delete it.lkStart; continue; }
+      const d = Math.max(c.start - it.lkStart, -it.start);
+      if (Math.abs(c.start - it.lkStart) < 1e-6) continue;
+      it.start += d; it.end += d; it.lkStart += d;   // only what was really moved is used up: a clamped remainder stays owed
+    }
+  }
+  /// Adds `found` times to the markers `have`, skipping any within `gap` seconds of one already there. Returns the merged, sorted list.
+  function mergeMarks(have, found, gap = 0.5) {
+    const out = [...have];
+    for (const t of [...found].sort((x, y) => x - y)) if (!out.some((m) => Math.abs(m - t) < gap)) out.push(+t.toFixed(3));
+    return out.sort((x, y) => x - y);
+  }
   function markerStep(marks, t, dir) {
     const pts = dir < 0 ? marks.filter((m) => m < t - 0.01) : marks.filter((m) => m > t + 0.01);
     return pts.length ? (dir < 0 ? Math.max(...pts) : Math.min(...pts)) : null;
@@ -832,7 +1179,7 @@
   }
 
   /// Left edge dragged to timeline time t: the media start moves, the clip start follows.
-  function trimLeft(c, t) {
+  function trimLeftRaw(c, t) {
     const sp = c.speed || 1;
     if (c.rev && !c.freeze) {   // backwards: the left edge is the end of the source range
       const end = clipEnd(c), start = Math.max(0, Math.min(t, end - MIN_CLIP));
@@ -850,14 +1197,24 @@
   }
 
   /// Right edge dragged to timeline time t.
-  function trimRight(c, t) {
+  function trimRightRaw(c, t) {
     const sp = c.speed || 1;
     if (c.rev && !c.freeze) { c.in = clamp(toSource(c, t), 0, c.out - MIN_CLIP * sp); return; }
     c.out = clamp(toSource(c, t), c.in + MIN_CLIP * sp, c.mediaLen ?? Infinity);
   }
 
+  const trimLeft = (c, t) => { trimLeftRaw(c, t); clampFades(c); };
+  const trimRight = (c, t) => { trimRightRaw(c, t); clampFades(c); };
+
   /// Change speed, keeping the clip's start; the timeline length follows. A fixed speed replaces a speed line.
-  function setSpeed(c, speed) { c.speed = speed; if (c.auto) c.auto.speed = []; }
+  /// Keeps sound fades inside the clip (and not overlapping) after it gets shorter.
+  function clampFades(c) {
+    const len = clipEnd(c) - c.start;
+    for (const k of ["fadeIn", "fadeOut"]) if (c[k] > len) c[k] = Math.max(0, Math.floor(len * 10) / 10);
+    if ((c.fadeIn || 0) + (c.fadeOut || 0) > len && c.fadeOut) c.fadeOut = Math.max(0, Math.floor((len - (c.fadeIn || 0)) * 10) / 10);
+    for (const k of ["fadeIn", "fadeOut"]) if (!c[k]) delete c[k];
+  }
+  function setSpeed(c, speed) { c.speed = speed; if (c.auto) c.auto.speed = []; clampFades(c); }
 
   const cloneAuto = (a) => (a ? { speed: (a.speed || []).map((p) => ({ ...p })), zoom: (a.zoom || []).map((p) => ({ ...p })), aim: (a.aim || []).map((p) => ({ ...p })) } : undefined);
 
@@ -871,6 +1228,7 @@
       pts.push({ s: c.in, v: base }, { s: c.out, v: base });
     }
     const p = { s: clamp(s, c.in, c.out), v: clamp(v, lo, hi) };
+    if (replaceIndex != null && pts[replaceIndex]?.bz) p.bz = pts[replaceIndex].bz;   // moving a point keeps the curve into it
     if (replaceIndex != null) pts[replaceIndex] = p; else pts.push(p);
     c.auto[key] = sortPts(pts);
     return c.auto[key].indexOf(p);
@@ -931,7 +1289,7 @@
   /// What the saved video can be made of: recording clips (gaps are black + silent), then added videos
   /// (gaps between those are black + silent too). Returns the export request parts, or { ok:false, error }.
   /// `fxKeys(clip, secondsIntoClip, seconds)` (optional) gives the animation/transition samples of a part.
-  function exportPlan(clips, fxKeys, trackVols) {
+  function exportPlan(clips, fxKeys, trackVols, trackClean) {
     const by = byStart(clips), recs = by.filter((c) => c.media?.isRec), imps = by.filter((c) => !c.media?.isRec);
     const no = (error) => ({ ok: false, error });
     if (!recs.length) return no("Keep at least one clip of your recording on the timeline");
@@ -941,16 +1299,22 @@
       const gap = c.start - (i ? clipEnd(recs[i - 1]) : 0);
       const volume = c.mute ? 0 : (c.vol ?? 100) / 100;
       const tv = c.src && trackVols ? trackVols(c) : null;   // only a clip with its own source mix carries per-track volumes
-      const own = tv ? { tracks: tv } : {};
+      const cl = tv && trackClean ? trackClean(c) : [];
+      const own = tv ? { tracks: tv, ...(cl.length ? { clean: cl } : {}) } : {};
       // A clip with a speed or zoom line becomes several steady pieces; only the first carries the gap before the clip.
-      if (c.freeze) return [{ start: c.fz, end: c.fz + (c.out - c.in), speed: 1, zoom: 1, zx: 0.5, zy: 0.5, volume: 0, freeze: true, gap: gap > GAP ? gap : 0 }];
+      if (c.freeze) return [{ start: c.fz, end: c.fz + (c.out - c.in), speed: 1, zoom: 1, zx: 0.5, zy: 0.5, volume: 0, freeze: true, gap: gap > GAP ? gap : 0, ...(hasOrient(c) ? { edit: { flip_h: !!c.flipH, flip_v: !!c.flipV, rot: ((c.rot || 0) % 360 + 360) % 360 } } : {}) }];
       const parts = hasAuto(c, "speed") || hasAuto(c, "zoom") || hasAuto(c, "aim") ? autoPieces(c) : [{ start: c.in, end: c.out, speed: c.speed || 1, zoom: c.zoom || 1, ...aimXY(c, c.in) }];
       // A reversed clip is played last piece first, each piece backwards (and cut into pieces the backend can hold in memory).
       const ordered = c.rev ? reversedPieces(parts) : parts;
+      let off = 0;
+      const total = ordered.reduce((sum, p) => sum + (p.end - p.start) / p.speed, 0);
+      const fl = c.flipH || c.flipV || (c.rot || 0) % 360 || hasFade(c) ? { edit: { flip_h: !!c.flipH, flip_v: !!c.flipV, rot: ((c.rot || 0) % 360 + 360) % 360, fade_in: c.fadeIn || 0, fade_out: c.fadeOut || 0, fade_total: total } } : null;
       return ordered.map((p, k) => {
+        const mine = fl ? { edit: { ...fl.edit, fade_off: off } } : {};
+        off += (p.end - p.start) / p.speed;
         const look = lookOf(c), lk = hasLook(c) ? { look } : {};
         const tl0 = Math.min(toTimeline(c, p.start), toTimeline(c, p.end)) - c.start, keys = fxKeys ? fxKeys(c, tl0, (p.end - p.start) / p.speed) : [];
-        return { ...p, ...lk, ...own, ...(c.rev ? { reverse: true } : {}), volume, gap: k === 0 && gap > GAP ? gap : 0, ...(keys.length ? { fx: { keys } } : {}) };
+        return { ...p, ...lk, ...own, ...mine, ...(c.rev ? { reverse: true } : {}), volume, gap: k === 0 && gap > GAP ? gap : 0, ...(keys.length ? { fx: { keys } } : {}) };
       });
     });
     const extras = [];
@@ -958,7 +1322,7 @@
     for (const c of imps) {
       if (c.start < recEnd - GAP) return no("Added videos have to come after your recording clips");
       if ((c.speed || 1) !== 1) return no("Added videos can't be sped up or slowed down in the saved video yet");
-      extras.push({ path: c.media.path, offset: c.in, dur: c.out - c.in, start: Math.max(0, c.start - prev), fit: c.fit || "fit", volume: c.mute ? 0 : c.vol ?? 100, has_audio: !!c.media.info?.has_audio, ...(fxKeys && fxKeys(c, 0, c.out - c.in).length ? { fx: { keys: fxKeys(c, 0, c.out - c.in) } } : {}) });
+      extras.push({ path: c.media.path, offset: c.in, dur: c.out - c.in, start: Math.max(0, c.start - prev), fit: c.fit || "fit", volume: c.mute ? 0 : c.vol ?? 100, has_audio: !!c.media.info?.has_audio, ...(hasOrient(c) || hasFade(c) ? { edit: { flip_h: !!c.flipH, flip_v: !!c.flipV, rot: ((c.rot || 0) % 360 + 360) % 360, fade_in: c.fadeIn || 0, fade_out: c.fadeOut || 0, fade_off: 0, fade_total: c.out - c.in } } : {}), ...(fxKeys && fxKeys(c, 0, c.out - c.in).length ? { fx: { keys: fxKeys(c, 0, c.out - c.in) } } : {}) });
       prev = clipEnd(c);
     }
     return { ok: true, start: Math.min(...recs.map((c) => (c.freeze ? c.fz : c.in))), end: Math.max(...recs.map((c) => (c.freeze ? c.fz : c.out))), sections, extras };
@@ -977,6 +1341,6 @@
     return peaks[ev] < SILENT_PEAK && peaks.some((p, i) => i !== ev && p >= SILENT_PEAK);
   }
 
-  const api = { rangeClips, cutRange, silences, loudTimes, markerStep, EASES, ease, trackBase, trackPos, setFix, moveFix, keyItemAt, borderColor, refineAlpha, removeBackground, applyMatte, newFix, fixEmpty, stampFix, strokeFix, applyFix, fixToBase64, autoKey, removeFix, cutPath, mergePath, cloneTracks, screenOf, followOffset, followFor, pieceAt, boxCentre, fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, MAX_REVERSE, reversedPieces, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, wordSpans, wordAt, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, cloneSrc, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
+  const api = { motionCentroid, reframePath, simplifyPath, pathAt, relTime, exactTime, dayGroup, niceName, volAt, kfSplit, wrapLines, alignScript, animFilter, animOutFor, syncLinks, kfAt, kfSet, kfDel, CAM_REST, CAM_FIELDS, CAM_LIMIT, camNew, camClone, camAt, camSet, camIsRest, camSafe, camCss, camProject, camSamples, kfLook, kfSorted, KF_EASE, KF_REST, fontList, foulHits, isFoul, FOUL_DEFAULT, mergeMarks, bezier, BEZIERS, cleanBz, ROTS, hasOrient, hasFade, fadeMul, maxFade, rangeClips, cutRange, silences, loudTimes, markerStep, EASES, ease, trackBase, trackPos, setFix, moveFix, keyItemAt, borderColor, refineAlpha, removeBackground, applyMatte, newFix, fixEmpty, stampFix, strokeFix, applyFix, fixToBase64, autoKey, removeFix, cutPath, mergePath, cloneTracks, screenOf, followOffset, followFor, pieceAt, boxCentre, fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, MAX_REVERSE, reversedPieces, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, wordSpans, wordAt, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, cloneSrc, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -337,7 +337,7 @@ select.input option { background: var(--surface); color: var(--text); }
 .ed-timeline { position: relative; height: 40px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; touch-action: none; }
 .ed-range { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 18%, transparent); border-top: 2px solid var(--accent); border-bottom: 2px solid var(--accent); pointer-events: none; }
 .ed-handle { position: absolute; top: -3px; bottom: -3px; width: 12px; margin-left: -6px; border-radius: 4px; background: var(--accent); cursor: ew-resize; z-index: 2; }
-.ed-head { position: absolute; top: -6px; bottom: -6px; width: 2px; margin-left: -1px; background: #fff; pointer-events: none; z-index: 3; }
+.ed-head { position: absolute; top: -6px; bottom: -6px; width: calc(2px * var(--hs, 1)); margin-left: calc(-1px * var(--hs, 1)); background: #fff; pointer-events: none; z-index: 3; }
 .ed-lanes-in { position: relative; display: flex; flex-direction: column; gap: 4px; }
 .ed-main-track .ed-head { display: none; }
 .ed-lane-headbox { position: absolute; top: 0; bottom: 0; left: 158px; right: 0; pointer-events: none; }
@@ -982,7 +982,9 @@ html.resizing *, html.resizing *::before, html.resizing *::after { transition: n
 .ed-crop-w::after { top: 8px; height: 24px; width: 0; border-left-width: 3px; left: 4px; } .ed-crop-e::after { top: 8px; height: 24px; width: 0; border-left-width: 3px; right: 4px; }
 
 /* confirmed crop: the stage takes the crop's shape and only the framed part of the picture shows */
-.ed-stage.cropped > video, .ed-stage.cropped > .ed-canvas { inset: auto; left: var(--cl); top: var(--ct); width: var(--cw); height: var(--ch); }
+.ed-world { position: absolute; inset: 0; transform-origin: 50% 50%; }
+.ed-stage.cam-live .ed-canvas { pointer-events: none; }
+.ed-stage.cropped .ed-world > video, .ed-stage.cropped .ed-world > .ed-canvas { inset: auto; left: var(--cl); top: var(--ct); width: var(--cw); height: var(--ch); }
 .ed-marquee { position: fixed; z-index: 60; pointer-events: none; border: 1px solid var(--accent, #4D8DFF); background: color-mix(in srgb, var(--accent, #4D8DFF) 16%, transparent); border-radius: 2px; }
 .ed-item.on { box-shadow: 0 0 0 1px var(--accent, #4D8DFF); }
 .ed-keys { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; background: rgba(0,0,0,.55); }

@@ -144,6 +144,91 @@ fn geometry(keys: &[Key], cw: u32, ch: u32, fps: u32, pivot: [f64; 2]) -> String
     format!("perspective={}:sense=destination:eval=frame:interpolation=linear", persp.join(":"))
 }
 
+/// The 3D camera: one move for the whole finished picture. Rows are
+/// `[t, x, y, zoom, roll, pitch, yaw, fov]` (seconds from the start of the export, slide as a
+/// fraction of the picture, zoom, degrees, camera distance in picture widths).
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Camera {
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub keys: Vec<[f64; 8]>,
+}
+
+const CAMERA_MAX_KEYS: usize = 1500;
+/// Pixels of black added around the picture while the camera moves it.
+const CAMERA_PAD: f64 = 2.0;
+/// Per column after the time: the least and most it may be.
+const CAMERA_LIMITS: [(f64, f64); 7] = [(-2.0, 2.0), (-2.0, 2.0), (0.2, 8.0), (-180.0, 180.0), (-75.0, 75.0), (-75.0, 75.0), (0.4, 6.0)];
+
+/// The sorted, clamped rows; empty when the camera is off or never leaves the rest view.
+fn camera_rows(cam: &Camera) -> Vec<[f64; 8]> {
+    if !cam.on {
+        return Vec::new();
+    }
+    let mut rows: Vec<[f64; 8]> = cam.keys.iter().copied().filter(|r| r.iter().all(|v| v.is_finite())).take(CAMERA_MAX_KEYS).collect();
+    for r in &mut rows {
+        r[0] = r[0].max(0.0);
+        for (i, (lo, hi)) in CAMERA_LIMITS.iter().enumerate() {
+            r[i + 1] = r[i + 1].clamp(*lo, *hi);
+        }
+    }
+    rows.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    rows.dedup_by(|b, a| (b[0] - a[0]).abs() < 1e-4);
+    let at_rest = |r: &[f64; 8]| r[1].abs() < 1e-4 && r[2].abs() < 1e-4 && (r[3] - 1.0).abs() < 1e-4 && r[4].abs() < 1e-3 && r[5].abs() < 1e-3 && r[6].abs() < 1e-3;
+    if rows.iter().all(at_rest) {
+        return Vec::new();
+    }
+    rows
+}
+
+/// `,format=yuv420p,perspective=...` that moves the finished `cw` x `ch` picture like a camera:
+/// slide, then perspective, tilt (pitch, yaw), roll, zoom (the same maths as the editor preview).
+/// Empty (nothing is added at all) when the camera is off or never moves.
+pub fn camera_filter(cam: &Camera, cw: u32, ch: u32, fps: u32) -> String {
+    let rows = camera_rows(cam);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let (w, h) = (cw as f64, ch as f64);
+    let pt = format!("(on/{})", fps.max(1));
+    let col = |i: usize, scale: f64| -> String {
+        let samples: Vec<(f64, f64)> = rows.iter().map(|r| (r[0], r[i] * scale)).collect();
+        line_expr(&samples, &pt)
+    };
+    let rad = std::f64::consts::PI / 180.0;
+    // Registers: 0 slide x px, 1 slide y px, 2 zoom, 3 roll, 4 pitch, 5 yaw, 6 camera distance px; 7, 8, 9 are working space.
+    let pre = format!(
+        "st(0,{});st(1,{});st(2,{});st(3,{});st(4,{});st(5,{});st(6,{});",
+        col(1, w), col(2, h), col(3, 1.0), col(4, rad), col(5, rad), col(6, rad), col(7, w)
+    );
+    let corner = |u: f64, v: f64, horizontal: bool| -> String {
+        // The padded picture's corner, measured from the picture's middle.
+        let (a, b) = (u * (w + 2.0 * CAMERA_PAD) - CAMERA_PAD - w / 2.0, v * (h + 2.0 * CAMERA_PAD) - CAMERA_PAD - h / 2.0);
+        let turn = format!("st(7,({a:.1})*ld(2)*cos(ld(3))-({b:.1})*ld(2)*sin(ld(3)));st(8,({a:.1})*ld(2)*sin(ld(3))+({b:.1})*ld(2)*cos(ld(3)));");
+        let into_depth = "st(9,-ld(7)*sin(ld(5)));st(7,ld(7)*cos(ld(5)));";
+        if horizontal {
+            let c3 = "st(9,ld(8)*sin(ld(4))+ld(9)*cos(ld(4)));";
+            format!("{pre}{turn}{into_depth}{c3}{:.1}+ld(0)+ld(7)*ld(6)/max(ld(6)-ld(9),0.05*ld(6))", w / 2.0 + CAMERA_PAD)
+        } else {
+            let b3 = "st(7,ld(8)*cos(ld(4))-ld(9)*sin(ld(4)));st(9,ld(8)*sin(ld(4))+ld(9)*cos(ld(4)));";
+            format!("{pre}{turn}{into_depth}{b3}{:.1}+ld(1)+ld(7)*ld(6)/max(ld(6)-ld(9),0.05*ld(6))", h / 2.0 + CAMERA_PAD)
+        }
+    };
+    let persp: Vec<String> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(u, v))| [format!("x{i}='{}'", corner(u, v, true)), format!("y{i}='{}'", corner(u, v, false))])
+        .collect();
+    // The picture gets a thin black rim first: the filter repeats the edge pixels past the picture, so the rim is what shows outside it.
+    let (pw, ph) = (cw + 2 * CAMERA_PAD as u32, ch + 2 * CAMERA_PAD as u32);
+    format!(
+        ",format=yuv420p,pad={pw}:{ph}:{pad}:{pad}:black,perspective={persp}:sense=destination:eval=frame:interpolation=linear,crop={cw}:{ch}:{pad}:{pad}",
+        pad = CAMERA_PAD as u32,
+        persp = persp.join(":")
+    )
+}
+
 /// `a * b` as an expression of time `var`: the fade level times the brightness.
 fn level(keys: &[Key], var: &str) -> String {
     format!("({}*{})", channel(keys, OP, var), channel(keys, BR, var))
@@ -375,5 +460,76 @@ mod tests {
         assert!(c.starts_with("fps=25,format=gbrap,perspective="), "{c}");
         assert!(c.contains("alphaextract,eq=contrast=") && c.contains("alphamerge"), "{c}");
         assert!(c.contains("200.0+") && c.contains("300.0+"), "pivot in pixels: {c}");
+    }
+
+    #[test]
+    fn camera_off_or_resting_adds_nothing() {
+        let rest = [[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.5], [2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 3.0]];
+        assert_eq!(camera_filter(&Camera { on: false, keys: vec![[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.5]] }, 1280, 720, 60), "", "off switch");
+        assert_eq!(camera_filter(&Camera { on: true, keys: vec![] }, 1280, 720, 60), "", "no keys");
+        assert_eq!(camera_filter(&Camera { on: true, keys: rest.to_vec() }, 1280, 720, 60), "", "never leaves the rest view");
+        assert_eq!(camera_filter(&Camera { on: true, keys: vec![[0.0, f64::NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 1.5]] }, 1280, 720, 60), "", "bad numbers are dropped");
+    }
+
+    #[test]
+    fn camera_moves_all_four_corners_over_time() {
+        let cam = Camera { on: true, keys: vec![[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.5], [2.0, 0.1, 0.0, 1.5, 5.0, 0.0, 30.0, 1.5]] };
+        let f = camera_filter(&cam, 1280, 720, 60);
+        assert!(f.starts_with(",format=yuv420p,pad=1284:724:2:2:black,perspective=") && f.ends_with(",crop=1280:720:2:2"), "{f}");
+        for c in ["x0=", "y0=", "x1=", "y1=", "x2=", "y2=", "x3=", "y3="] {
+            assert!(f.contains(c), "missing {c}");
+        }
+        assert!(f.contains("sense=destination:eval=frame"), "{f}");
+        assert!(f.contains("(on/60)"), "time comes from the frame number");
+        assert!(!f.contains("NaN") && !f.contains("inf"), "{f}");
+    }
+
+    #[test]
+    fn camera_limits_wild_values_and_sorts_keys() {
+        let cam = Camera { on: true, keys: vec![[3.0, 0.0, 0.0, 99.0, 0.0, 500.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.5]] };
+        let rows = camera_rows(&cam);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], 0.0, "negative time becomes 0 and sorts first");
+        assert_eq!(rows[1][3], 8.0, "zoom limited");
+        assert_eq!(rows[1][5], 75.0, "tilt limited");
+        assert_eq!(rows[1][7], 0.4, "field of view limited");
+        let many = Camera { on: true, keys: (0..2000).map(|i| [i as f64, 0.1, 0.0, 1.0, 0.0, 0.0, 0.0, 1.5]).collect() };
+        assert_eq!(camera_rows(&many).len(), CAMERA_MAX_KEYS);
+    }
+
+    /// Renders one frame through real FFmpeg (needs `ffmpeg` on the PATH): `cargo test -- --ignored camera_render`.
+    fn render_pixels(cam: &Camera, w: u32, h: u32) -> Vec<u8> {
+        let f = camera_filter(cam, w, h, 30);
+        let graph = format!("color=c=white:s={w}x{h}:r=30:d=1[v];[v]format=yuv420p{f},format=gray[o]");
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-filter_complex", &graph, "-map", "[o]", "-frames:v", "1", "-f", "rawvideo", "-"])
+            .output()
+            .expect("ffmpeg runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn camera_render_zoom_out_shrinks_the_picture_about_the_middle() {
+        let (w, h) = (320usize, 180usize);
+        let cam = Camera { on: true, keys: vec![[0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.5]] };
+        let px = render_pixels(&cam, w as u32, h as u32);
+        let at = |x: usize, y: usize| px[y * w + x];
+        assert!(at(w / 2, h / 2) > 200, "middle stays picture");
+        assert!(at(w / 5, h / 2) < 40, "left of the shrunk picture is empty");
+        assert!(at(w * 3 / 10, h / 2) > 200, "inside the shrunk picture");
+        assert!(at(w / 2, h / 10) < 40, "above the shrunk picture is empty");
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn camera_render_yaw_makes_one_side_shorter() {
+        let (w, h) = (320usize, 180usize);
+        let cam = Camera { on: true, keys: vec![[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 40.0, 1.5]] };
+        let px = render_pixels(&cam, w as u32, h as u32);
+        let height_at = |x: usize| (0..h).filter(|&y| px[y * w + x] > 128).count();
+        let (left, right) = (height_at(w / 10), height_at(w * 9 / 10));
+        assert!(left != right && left.abs_diff(right) > 20, "one edge is nearer than the other: {left} vs {right}");
     }
 }

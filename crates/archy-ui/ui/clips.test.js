@@ -100,6 +100,9 @@ near(C.magnet([], [3.06], 0, 0.3, 0.1, 0.05), 0.04, 3.1);
 near(C.magnet([3.5], [3.04], 0, 0.3, 0.1, 0.05), -0.04, 3);     // far from the pin: still quantised
 near(C.magnet([3.12], [3.04], 0, 0.3, 0.1, 0.05), 0.08, 3.12);  // an edge pin beats the 0.1 s grid
 near(C.magnet([], [3], 0.2, 0.3, 0), 0.2, null);            // no grid step: free
+// editor setting (SNAP_STEP = 0): a 1 px trim (0.01 s) far from any edge must come through unchanged, never rounded back
+near(C.magnet([20], [3.01], 0, 0.15, 0, 0), 0, null);
+near(C.magnet([3.2], [3.01], 0, 0.15, 0, 0), 0, null);       // an edge just out of range: no pull, no grid
 near(C.magnet([4, 6], [5.1], 0, 2, 0), 0.9, 6);             // equal-ish: nearest pin wins (6 is 0.9, 4 is 1.1)
 // speed changes timeline length, not media range
 const s = mk(1, 0, 8, 0); C.setSpeed(s, 2);
@@ -131,7 +134,7 @@ assert.ok(Math.abs(C.toSource(au, C.toTimeline(au, 7.3)) - 7.3) < 1e-6); // the 
 assert.ok(Math.abs(C.toTimeline(au, au.out) - C.clipEnd(au)) < 1e-9);
 assert.strictEqual(C.speedAt(au, 5), 2);
 assert.strictEqual(C.speedAt(au, 2.5), 1.5);                        // straight line between points
-C.setPoint(au, "speed", 5, 99, 1);                                  // clamped to what the export can do
+C.setPoint(au, "speed", 5, 999, 1);                                  // clamped to what the export can do
 assert.strictEqual(au.auto.speed[1].v, C.RATE_MAX);
 C.setPoint(au, "zoom", 3, 0.2);
 assert.ok(C.zoomAt(au, 3) >= C.ZOOM_MIN);
@@ -722,3 +725,281 @@ console.log("range, dead air, markers ok");
   assert.strictEqual(C.clipAt([A, B], 9, 2), null);
   console.log("overlap pick ok");
 }
+
+// mirror / rotate / fades
+{
+  const rc = (id, a, b, start, extra = {}) => ({ id, in: a, out: b, start, speed: 1, zoom: 1, vol: 100, mute: false, media: { isRec: true, path: "r.mp4" }, ...extra });
+  const c = rc(1, 0, 10, 0, { fadeIn: 2, fadeOut: 4 });
+  const near2 = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
+  near2(C.fadeMul(c, 0), 0); near2(C.fadeMul(c, 1), 0.5); near2(C.fadeMul(c, 5), 1); near2(C.fadeMul(c, 8), 0.5); near2(C.fadeMul(c, 10), 0);
+  near2(C.fadeMul(rc(2, 0, 10, 0), 0), 1);                                    // no fades: untouched
+  const sp = rc(3, 0, 10, 0, { speed: 2, fadeOut: 2 });                       // 5 s on the timeline
+  near2(C.fadeMul(sp, 4), 0.5);
+  // export plan carries the settings, with the part's offset inside the clip
+  const plan = C.exportPlan([rc(4, 0, 6, 0, { flipH: true, rot: 90, fadeIn: 1, fadeOut: 1 })]);
+  assert.deepStrictEqual(plan.sections[0].edit, { flip_h: true, flip_v: false, rot: 90, fade_in: 1, fade_out: 1, fade_total: 6, fade_off: 0 });
+  assert.ok(!C.exportPlan([rc(5, 0, 6, 0)]).sections[0].edit, "plain clip: no edit block");
+  // added videos carry their own mirror, turn and fades
+  const imp2 = { id: 6, in: 0, out: 2, start: 6, speed: 1, vol: 100, fit: "fill", flipH: true, fadeOut: 1, media: { path: "x.mp4", info: { has_audio: true } } };
+  const ip = C.exportPlan([rc(7, 0, 6, 0), imp2]);
+  assert.ok(ip.ok);
+  assert.deepStrictEqual(ip.extras[0].edit, { flip_h: true, flip_v: false, rot: 0, fade_in: 0, fade_out: 1, fade_off: 0, fade_total: 2 });
+  assert.ok(!C.exportPlan([rc(7, 0, 6, 0), { ...imp2, flipH: false, fadeOut: 0 }]).extras[0].edit, "plain added video: no edit block");
+  // a cut keeps the fade-in on the left piece and the fade-out on the right one
+  const cs2 = [rc(8, 0, 10, 0, { fadeIn: 1, fadeOut: 1 })];
+  const [lft, rgt] = C.split(cs2, 5, 9);
+  assert.ok(lft.fadeIn === 1 && !lft.fadeOut && rgt.fadeOut === 1 && !rgt.fadeIn);
+  console.log("orient/fade ok");
+}
+
+// fades stay inside a shortened clip
+{
+  const c = { id: 1, in: 0, out: 10, start: 0, speed: 1, media: { isRec: true }, fadeIn: 5, fadeOut: 4 };
+  C.trimRight(c, 3);
+  assert.ok((c.fadeIn || 0) + (c.fadeOut || 0) <= 3 + 1e-9, JSON.stringify(c));
+  const d = { id: 2, in: 0, out: 10, start: 0, speed: 1, media: { isRec: true }, fadeIn: 5 };
+  const [l] = C.split([d], 2, 9);
+  assert.ok(l.fadeIn <= 2);
+  const fz = C.exportPlan([{ id: 3, in: 0, out: 2, start: 0, speed: 1, freeze: true, fz: 1, flipV: true, media: { isRec: true, path: "r.mp4" } }]);
+  assert.ok(fz.ok && fz.sections[0].edit.flip_v, "freeze clip keeps its mirror");
+  console.log("fade clamp ok");
+}
+
+// snap hysteresis: holds the pin until 1.5x the range away
+{
+  const m1 = C.magnet([10], [10.2], 0, 0.3, 0);               // in range: snaps
+  assert.strictEqual(m1.at, 10);
+  const m2 = C.magnet([10], [10.4], 0, 0.3, 0, 0.3, 10);      // out of range 0.3 but inside 0.45 while held: stays
+  assert.strictEqual(m2.at, 10);
+  const m3 = C.magnet([10], [10.5], 0, 0.3, 0, 0.3, 10);      // past 1.5x: released, no pull
+  assert.strictEqual(m3.at, null); assert.strictEqual(m3.d, 0);
+  const m4 = C.magnet([10], [10.4], 0, 0.3, 0);               // not held: not snapped
+  assert.strictEqual(m4.at, null);
+  console.log("hysteresis ok");
+}
+
+// bezier speed curve
+{
+  const near = (a, b, m = "") => assert.ok(Math.abs(a - b) < 1e-3, `${m} ${a} != ${b}`);
+  near(C.bezier(0.42, 0, 0.58, 1, 0), 0); near(C.bezier(0.42, 0, 0.58, 1, 1), 1); near(C.bezier(0.42, 0, 0.58, 1, 0.5), 0.5, "symmetric");
+  assert.ok(C.bezier(...C.BEZIERS.in, 0.25) < 0.25, "ease in starts slow");
+  assert.ok(C.bezier(...C.BEZIERS.out, 0.25) > 0.25, "ease out starts fast");
+  const c = { id: 1, in: 0, out: 10, start: 0, speed: 1, zoom: 1, media: { isRec: true }, auto: { speed: [{ s: 0, v: 1 }, { s: 10, v: 4, bz: [0.9, 0, 0.1, 1] }], zoom: [] } };
+  const plainMid = C.speedAt({ ...c, auto: { speed: [{ s: 0, v: 1 }, { s: 10, v: 4 }], zoom: [] } }, 2);
+  assert.ok(C.speedAt(c, 2) < plainMid, "a sharp curve lingers near the start value");
+  near(C.speedAt(c, 0), 1); near(C.speedAt(c, 10), 4); near(C.speedAt(c, 5), 2, "log-space midpoint of a symmetric curve");
+  // moving a point keeps its curve; the export pieces follow the curve
+  const i = C.setPoint(c, "speed", 9, 4, 1);
+  assert.deepStrictEqual(c.auto.speed[i].bz, [0.9, 0, 0.1, 1]);
+  const pieces = C.autoPieces(c);
+  assert.ok(pieces.length > 2 && pieces[0].speed < pieces[pieces.length - 1].speed);
+  assert.strictEqual(C.cleanBz([2, 0, 0, NaN]), null);
+  console.log("bezier ok");
+}
+
+// auto markers
+{
+  assert.deepStrictEqual(C.mergeMarks([], []), []);
+  assert.deepStrictEqual(C.mergeMarks([5], [1, 5.2, 9]), [1, 5, 9], "near an existing mark is skipped");
+  assert.deepStrictEqual(C.mergeMarks([2], [2]), [2], "running it twice adds nothing");
+  console.log("auto marks ok");
+}
+
+// auto-censor word finder
+{
+  const cap = (id, start, end, text) => ({ id, kind: "text", cap: true, start, end, text });
+  assert.deepStrictEqual(C.foulHits([], C.FOUL_DEFAULT), [], "no captions, no hits");
+  assert.deepStrictEqual(C.foulHits([cap(1, 0, 4, "hello there friend")], C.FOUL_DEFAULT), [], "clean text has no hits");
+  const h = C.foulHits([cap(1, 10, 14, "oh shit, that was close")], C.FOUL_DEFAULT, 0);
+  assert.strictEqual(h.length, 1); assert.strictEqual(h[0].word, "shit"); assert.ok(h[0].start >= 10 && h[0].end <= 14 && h[0].end > h[0].start);
+  assert.strictEqual(C.foulHits([cap(1, 0, 3, "fucking hell")], ["fuck"]).length, 1, "a stem matches longer forms");
+  assert.strictEqual(C.foulHits([cap(1, 0, 3, "classic assist")], ["ass"]).length, 0, "a short entry needs a whole word");
+  assert.strictEqual(C.foulHits([cap(1, 0, 3, "ass hat")], ["ass"]).length, 1);
+  assert.strictEqual(C.foulHits([{ ...cap(1, 0, 3, "shit"), cap: false }], C.FOUL_DEFAULT).length, 0, "only captions are scanned");
+  assert.strictEqual(C.foulHits([cap(1, 0, 2, "shit shit")], ["shit"], 0.2).length, 1, "touching hits merge");
+  console.log("foul hits ok");
+}
+
+// font picker order and search
+{
+  const F = [["Segoe UI", "Clean"], ["Impact", "Meme"], ["Georgia", "Classy"]];
+  assert.deepStrictEqual(C.fontList(F, [], "").map((x) => x[0]), ["Segoe UI", "Impact", "Georgia"], "no favourites keeps the order");
+  assert.deepStrictEqual(C.fontList(F, ["Georgia"], "").map((x) => x[0]), ["Georgia", "Segoe UI", "Impact"], "favourites first");
+  assert.deepStrictEqual(C.fontList(F, ["Georgia"], "me").map((x) => x[0]), ["Impact"], "search matches the label (Meme)");
+  assert.deepStrictEqual(C.fontList(F, [], "zzz"), [], "nothing matches");
+  assert.deepStrictEqual(C.fontList(F, ["Gone"], "GEO").map((x) => x[0]), ["Georgia"], "a stale favourite is harmless; search ignores case");
+  console.log("font list ok");
+}
+
+// keyframes
+{
+  assert.deepStrictEqual(C.kfAt([], 1), C.KF_REST, "no keys = the item's own look");
+  assert.deepStrictEqual(C.kfAt(undefined, 1), C.KF_REST);
+  let kf = C.kfSet([], 1, { op: 0 });
+  assert.strictEqual(kf.length, 1);
+  kf = C.kfSet(kf, 3, { op: 1, sc: 2, e: "linear" });
+  assert.strictEqual(C.kfAt(kf, 0).op, 0, "held before the first key");
+  assert.strictEqual(C.kfAt(kf, 9).sc, 2, "held after the last key");
+  assert.ok(Math.abs(C.kfAt(kf, 2).op - 0.5) < 1e-9, "linear middle");
+  assert.ok(Math.abs(C.kfAt(kf, 2).sc - Math.SQRT2) < 1e-9, "scale grows evenly (log space)");
+  assert.strictEqual(C.kfSet(kf, 3.02, { op: 0.3 }).length, 2, "a key within the gap is replaced");
+  assert.strictEqual(C.kfSet(kf, 3.02, { op: 0.3 })[1].op, 0.3);
+  assert.strictEqual(C.kfDel(kf, 0).length, 1);
+  assert.strictEqual(C.kfDel(kf, 7).length, 2, "deleting a missing key changes nothing");
+  assert.ok(Number.isFinite(C.kfAt([{ t: 1, op: 0.2 }, { t: 1, op: 0.9 }, { t: 2, op: 0 }], 1.5).op), "two keys at the same time do not divide by zero");
+  const far = C.kfLook([{ t: 0, z: 1 }], 0), near = C.kfLook([{ t: 0, z: -1 }], 0);
+  assert.ok(far.sc < 1 && near.sc > 1, "further away is smaller, closer is bigger");
+  assert.ok(C.kfLook([{ t: 0, ry: Math.PI / 3 }], 0).sx < 0.6, "tilt squeezes the width");
+  assert.ok(C.kfLook([{ t: 0, ry: Math.PI / 2 }], 0).sx > 0, "a full side-on tilt never reaches zero");
+  console.log("keyframes ok");
+}
+
+// linked sound follows its clip
+{
+  const clips = [{ id: 7, start: 5 }];
+  const items = [{ id: 1, start: 5, end: 9, lkClip: 7, lkStart: 5 }, { id: 2, start: 5, end: 9 }];
+  C.syncLinks(items, clips);
+  assert.deepStrictEqual([items[0].start, items[0].end], [5, 9], "clip did not move: nothing moves");
+  clips[0].start = 8;
+  C.syncLinks(items, clips);
+  assert.deepStrictEqual([items[0].start, items[0].end, items[0].lkStart], [8, 12, 8], "linked sound moves with its clip");
+  assert.deepStrictEqual([items[1].start, items[1].end], [5, 9], "unlinked sound stays");
+  clips[0].start = 0; items[0].start = 1; items[0].end = 5; items[0].lkStart = 8;
+  C.syncLinks(items, clips);
+  assert.strictEqual(items[0].start, 0, "never before the start");
+  C.syncLinks(items, []);
+  assert.strictEqual(items[0].lkClip, undefined, "clip gone: link dropped");
+  console.log("links ok");
+}
+
+// caption tidy, script import, animation search
+{
+  assert.strictEqual(C.wrapLines("one two three four five", 9), "one two\nthree\nfour five");
+  assert.strictEqual(C.wrapLines("a b c d e", 0, 2), "a b\nc d\ne");
+  assert.strictEqual(C.wrapLines("short", 0, 0), "short", "no limits: one line");
+  assert.strictEqual(C.wrapLines("supercalifragilistic hi", 5), "supercalifragilistic\nhi", "long word keeps its own line");
+  assert.strictEqual(C.wrapLines("a\nb  c", 0, 0), "a b c", "breaks are re-flowed");
+  assert.strictEqual(C.wrapLines("", 5, 2), "", "empty");
+  assert.deepStrictEqual(C.alignScript(["x y", "z"], "hello big wide world"), ["hello big", "wide world"], "last caption takes the rest");
+  assert.deepStrictEqual(C.alignScript(["a b", "c d", "e"], "one two"), ["one two", "c d", "e"], "script runs out: keep old text");
+  assert.deepStrictEqual(C.alignScript(["a"], ""), ["a"], "empty script changes nothing");
+  const L = [["fade", "Fade"], ["slideL", "Slide from left"], ["pop", "Pop"]];
+  assert.deepStrictEqual(C.animFilter(L, ["pop"], "").map((x) => x[0]), ["pop", "fade", "slideL"], "favourites first");
+  assert.deepStrictEqual(C.animFilter(L, [], "SLIDE").map((x) => x[0]), ["slideL"], "search is case-blind");
+  assert.deepStrictEqual(C.animFilter(L, [], "zzz"), [], "no match");
+  assert.strictEqual(C.animOutFor("slideL"), "slideR");
+  assert.strictEqual(C.animOutFor("none"), "");
+  console.log("captions tidy ok");
+}
+
+// keyframes follow a clip split
+{
+  const kf = [{ t: 0, op: 1 }, { t: 4, op: 0, e: "linear" }];
+  const k = C.kfSplit(kf, 1);
+  assert.strictEqual(k.left.length, 2); assert.strictEqual(k.left[1].t, 1); assert.ok(Math.abs(k.left[1].op - 0.75) < 1e-9, "left ends on the cut value");
+  assert.strictEqual(k.right[0].t, 0); assert.ok(Math.abs(k.right[0].op - 0.75) < 1e-9, "right starts on it");
+  assert.strictEqual(k.right[1].t, 3, "later keys shift left");
+  assert.deepStrictEqual(C.kfSplit(undefined, 1), { left: [], right: [] }, "no keys: nothing");
+  const cl = [{ id: 1, start: 0, in: 0, out: 4, speed: 1, vols: [], kf: [{ t: 0, op: 1 }, { t: 4, op: 0, e: "linear" }] }];
+  const parts = C.split(cl, 1, 2);
+  assert.ok(parts && parts[0].kf.length === 2 && parts[1].kf.length === 2, "split carries the keys to both halves");
+  console.log("kf split ok");
+}
+
+// volume points
+{
+  assert.strictEqual(C.volAt(undefined, 3), 1, "off state: steady");
+  assert.strictEqual(C.volAt([], 3), 1);
+  const vk = [{ t: 2, v: 100 }, { t: 4, v: 0 }];
+  assert.strictEqual(C.volAt(vk, 0), 1, "held before");
+  assert.strictEqual(C.volAt(vk, 3), 0.5, "glides");
+  assert.strictEqual(C.volAt(vk, 9), 0, "held after");
+  assert.strictEqual(C.volAt([{ t: 1, v: 150 }], 5), 1.5, "one point holds everywhere");
+  console.log("vol points ok");
+}
+
+// a link keeps its owed offset when the move was clamped at 0
+{
+  const items = [{ start: 1, end: 3, lkClip: 1, lkStart: 5 }], clips = [{ id: 1, start: 0 }];
+  C.syncLinks(items, clips);
+  assert.strictEqual(items[0].start, 0); assert.strictEqual(items[0].lkStart, 4, "4 s still owed");
+  clips[0].start = 5; C.syncLinks(items, clips);
+  assert.strictEqual(items[0].start, 1, "back where it was");
+  console.log("link clamp ok");
+}
+
+// names and "when" text
+{
+  const now = new Date(2026, 11, 12, 22, 0, 0).getTime(), at = (d, h, m) => new Date(2026, 11, d, h, m).getTime();
+  assert.strictEqual(C.relTime(now, now - 10e3), "just now");
+  assert.strictEqual(C.relTime(now, now - 5 * 60e3), "5 min ago");
+  assert.strictEqual(C.relTime(now, at(12, 19, 0)), "3 h ago");
+  assert.strictEqual(C.relTime(now, at(11, 21, 41)), "Yesterday 9:41 pm");
+  assert.strictEqual(C.relTime(now, at(9, 0, 5)), "Wed 12:05 am");
+  assert.strictEqual(C.relTime(now, at(1, 9, 5)), "1 Dec, 9:05 am");
+  assert.strictEqual(C.relTime(now, new Date(2025, 2, 3, 14, 30).getTime()), "3 Mar 2025, 2:30 pm");
+  assert.strictEqual(C.relTime(new Date(2026, 11, 12, 0, 10).getTime(), new Date(2026, 11, 11, 23, 50).getTime()), "Yesterday 11:50 pm", "20 min ago across midnight is yesterday by date");
+  assert.strictEqual(C.exactTime(at(12, 21, 41)), "Sat 12 Dec 2026, 9:41 pm");
+  assert.deepStrictEqual([now, at(11, 8, 0), at(8, 8, 0), at(2, 8, 0), new Date(2026, 9, 5).getTime()].map((t) => C.dayGroup(now, t)), ["Today", "Yesterday", "This week", "Earlier this month", "Oct 2026"]);
+  assert.strictEqual(C.niceName("Roblox 2026-12-12 21-41-05"), "Roblox · 12 Dec, 9:41 pm");
+  assert.strictEqual(C.niceName("Roblox 2026-12-12 21-41-05 (edit)"), "Roblox · 12 Dec, 9:41 pm (edit)");
+  assert.strictEqual(C.niceName("my best clutch"), "my best clutch", "typed names untouched");
+  assert.strictEqual(C.niceName("2026-12-12 21-41-05"), "2026-12-12 21-41-05", "no game: untouched");
+  assert.strictEqual(C.niceName(""), "");
+  console.log("names ok");
+}
+
+{ // auto-reframe: motion centre, camera-operator path, lookup
+  const w = 8, h = 4, a = new Uint8Array(w * h), b = new Uint8Array(w * h);
+  assert.strictEqual(C.motionCentroid(a, b, w, h), null, "still picture: no action");
+  b[1 * w + 6] = 200; b[2 * w + 6] = 200;
+  const m = C.motionCentroid(a, b, w, h);
+  assert.ok(Math.abs(m.x - 6.5 / 8) < 1e-9 && Math.abs(m.y - 0.5) < 1e-9, "centre of the changed pixels");
+  const still = Array.from({ length: 20 }, (_, i) => ({ t: i * 0.25, x: 0.5, y: 0.5 }));
+  const flat = C.reframePath(still, 0.3, 1);
+  assert.ok(flat.every((p) => Math.abs(p[1] - 0.35) < 1e-9), "action stays centred: frame never moves");
+  const run = Array.from({ length: 40 }, (_, i) => ({ t: i * 0.25, x: 0.2 + i * 0.015, y: 0.5 }));
+  const pth = C.reframePath(run, 0.3, 1);
+  assert.ok(pth[pth.length - 1][1] > pth[0][1] + 0.2, "frame follows the action to the right");
+  assert.ok(pth.every((p) => p[1] >= 0 && p[1] <= 0.7 + 1e-9), "frame stays inside the picture");
+  assert.ok(pth.length < run.length, "straight runs are simplified");
+  const lost = C.reframePath([{ t: 0, x: 0.8, y: 0.5 }, { t: 1, x: null }, { t: 2, x: null }], 0.3, 1);
+  assert.ok(lost.every((p) => Math.abs(p[1] - 0.65) < 1e-9), "action lost: frame holds its place");
+  assert.deepStrictEqual(C.pathAt([], 1), null, "off state: no path");
+  assert.deepStrictEqual(C.pathAt([[0, 0, 0], [2, 0.4, 0.2]], 1), [0.2, 0.1], "halfway");
+  assert.deepStrictEqual(C.pathAt([[1, 0.1, 0], [2, 0.4, 0]], 5), [0.4, 0], "holds after the last point");
+  console.log("reframe ok");
+}
+
+{
+  const C = require("./clips.js");
+  const rest = C.camAt([], 3);
+  assert.deepStrictEqual(rest, C.CAM_REST, "no keys: rest view");
+  assert.strictEqual(C.camCss(rest, 1280, 720), "", "off state: no transform at all");
+  assert.deepStrictEqual(C.camSamples({ on: false, kf: [{ t: 0, zoom: 2 }] }, 0, 5), [], "camera off: nothing sent to the export");
+  assert.deepStrictEqual(C.camSamples({ on: true, kf: [] }, 0, 5), [], "no keys: nothing sent");
+  assert.deepStrictEqual(C.camSamples({ on: true, kf: [{ t: 1, fov: 3 }] }, 0, 5), [], "only the field of view set: rest view, nothing sent");
+  const kf = C.camSet(C.camSet([], 0, { zoom: 1 }), 4, { zoom: 2, yaw: 20, x: 0.1 });
+  assert.strictEqual(kf.length, 2, "two keys");
+  assert.ok(Math.abs(C.camAt(kf, 2).zoom - Math.SQRT2) < 0.08 || C.camAt(kf, 2).zoom > 1.3, "zoom glides between keys");
+  assert.strictEqual(C.camAt(kf, 9).yaw, 20, "held after the last key");
+  assert.strictEqual(C.camAt(C.camSet([], 0, { zoom: 99, pitch: 500 }), 0).zoom, 8, "zoom is clamped");
+  assert.strictEqual(C.camAt(C.camSet([], 0, { pitch: 500 }), 0).pitch, 75, "tilt is clamped");
+  const rows = C.camSamples({ on: true, kf }, 1, 4);
+  assert.strictEqual(rows[0][0], 0, "export times start at the range start");
+  assert.ok(rows[rows.length - 1][0] === 3 && rows.length > 10, "sampled across the range");
+  const mid = C.camProject({ ...C.CAM_REST }, 1280, 720, 0.5, 0.5);
+  assert.deepStrictEqual(mid.map(Math.round), [640, 360], "rest: centre stays put");
+  const z = C.camProject({ ...C.CAM_REST, zoom: 2 }, 1280, 720, 1, 1);
+  assert.deepStrictEqual(z.map(Math.round), [1920, 1080], "2x zoom pushes the corner out");
+  const roll = C.camProject({ ...C.CAM_REST, roll: 90 }, 1000, 1000, 1, 0.5);
+  assert.deepStrictEqual(roll.map(Math.round), [500, 1000], "a quarter turn takes the right edge to the bottom");
+  const yaw = C.camProject({ ...C.CAM_REST, yaw: 40 }, 1000, 1000, 0, 0.5), yawR = C.camProject({ ...C.CAM_REST, yaw: 40 }, 1000, 1000, 1, 0.5);
+  assert.ok(Math.abs(yaw[1] - 500) < 1e-6 && yaw[0] !== 0 && yawR[0] - yaw[0] < 1000, "yaw narrows the picture and keeps the middle row");
+  const wild = { ...C.CAM_REST, zoom: 4, yaw: 75, fov: 0.4 }, safe = C.camSafe(wild, 9 / 16);
+  assert.ok(safe.yaw < 75 && safe.yaw > 0, "a tilt that would pass the camera is cut back");
+  assert.strictEqual(C.camSafe({ ...C.CAM_REST, yaw: 14 }, 9 / 16).yaw, 14, "a normal tilt is untouched");
+  assert.ok(C.camProject(wild, 1000, 562, 1, 0.5).every(Number.isFinite), "no corner lands at infinity");
+  console.log("camera ok");
+}
+
