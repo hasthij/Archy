@@ -45,7 +45,9 @@ function reportError(what) {
   lastErrorAt = Date.now();
   toast("Something went wrong inside Archy. Your clips are safe. If it keeps happening, open the log in Settings > General.");
 }
-window.addEventListener("error", (e) => reportError(e.error || e.message));
+// The browser says this when a resize takes more than one frame to settle. Nothing is broken, so it must not alarm anyone.
+const HARMLESS = /^ResizeObserver loop/;
+window.addEventListener("error", (e) => { if (!HARMLESS.test(e.message || "")) reportError(e.error || e.message); });
 window.addEventListener("unhandledrejection", (e) => reportError(e.reason));
 
 let toastTimer;
@@ -208,6 +210,9 @@ const ICO = {
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   share: '<path d="M12 3v12M7 8l5-5 5 5M5 14v5h14v-5"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  wrench: '<path d="M14.5 6.5a4 4 0 0 1 5-3l-2.7 2.7 1 2 2 1L22 6.7a4 4 0 0 1-5.3 4.6L8 20a2.1 2.1 0 0 1-3-3l8.7-8.7a4 4 0 0 1 .8-1.8z"/>',
+  pause: '<path d="M9 5v14M15 5v14"/>',
+  crop: '<path d="M7 4H4v16h3M17 4h3v16h-3M8 12h8M10 10l-2 2 2 2M14 10l2 2-2 2"/>',
   compress: '<path d="M4 9h16M4 15h16M12 3v4m0-4-2 2m2-2 2 2M12 21v-4m0 4-2-2m2 2 2-2"/>',
   download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   check: '<path d="m5 12 5 5 9-10"/>',
@@ -620,6 +625,7 @@ function renderInspector() {
     isShot ? null : fb("Open in editor", "scissors", () => openEditor(c), "btn primary"),
     starB,
     fb("Copy to clipboard", "share", async () => { try { await invoke("copy_clip", { path: c.path }); toast("Copied. Paste it into Discord or any chat"); } catch (e) { toast(String(e)); } }),
+    isShot ? null : fb("Quick crop", "crop", () => cropDialog(c)),
     isShot ? null : compress,
     fb("Show in folder", "folder", () => invoke("reveal_clip", { path: c.path }).catch((e) => toast(String(e)))),
     fb("Delete", "trash", () => deleteClip(c), "btn del"),
@@ -741,7 +747,7 @@ $("#ed-browse").addEventListener("click", async () => {
 $("#clip-search").addEventListener("input", (e) => { search = e.target.value; renderClips(); });
 
 /// A screenshot in the library: the picture is its own thumbnail.
-const ICON_D = {'copy': 'M9 9h10v10H9zM5 15V5h10', 'edit': 'M6 6a2.5 2.5 0 1 0 0 .01M6 18a2.5 2.5 0 1 0 0 .01M8 7.5L20 18M8 16.5L20 6',
+const ICON_D = {'wrench': 'M14.5 6.5a4 4 0 0 1 5-3l-2.7 2.7 1 2 2 1L22 6.7a4 4 0 0 1-5.3 4.6L8 20a2.1 2.1 0 0 1-3-3l8.7-8.7a4 4 0 0 1 .8-1.8z', 'crop': 'M7 4H4v16h3M17 4h3v16h-3M8 12h8M10 10l-2 2 2 2M14 10l2 2-2 2', 'copy': 'M9 9h10v10H9zM5 15V5h10', 'edit': 'M6 6a2.5 2.5 0 1 0 0 .01M6 18a2.5 2.5 0 1 0 0 .01M8 7.5L20 18M8 16.5L20 6',
   'pencil': 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4', 'gif': 'M4 5h16v14H4zM8 15l3-4 3 3 2-2 2 3', 'folder': 'M3 7h6l2 2h10v10H3z', 'trash': 'M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13', 'discord': 'M12 4v11M7 10l5 5 5-5M5 20h14', 'compress': 'M12 4v11M7 10l5 5 5-5M5 20h14', 'rename': 'M9 4h6M9 20h6M12 4v16M16 9h4v6h-4', 'star': 'M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z'};
 // Turns a text button into icon + label; CSS shows one of them (Appearance > Clip buttons).
 function iconize(btn, key) {
@@ -855,6 +861,7 @@ function clipMenu(e, card, c) {
   ctxMenu = el("div", { class: "ctx-menu", role: "menu" },
     item("rename", "Rename", () => nameEl?.dispatchEvent(new Event("rename"))),
     c.kind === "shot" ? null : item("edit", "Edit", () => openEditor(c)),
+    c.kind === "shot" ? null : item("crop", "Quick crop", () => cropDialog(c)),
     item("folder", "Show in folder", () => invoke("reveal_clip", { path: c.path }).catch((x) => toast(String(x)))),
     item("star", stars.has(c.path) ? "Unstar" : "Star", () => toggleStar(c)),
     c.kind === "shot" ? null : item("wrench", "Repair clip (makes a copy)", () => repairClip(c)),
@@ -950,6 +957,159 @@ function compressDialog(c, onDone) {
   document.body.append(back);
   show();
   range.focus();
+}
+
+const CROP_STRIP = 12;                 // pictures behind the crop handles
+const CROP_LASTS = [15, 30, 60];       // "Last N s" shortcuts
+/** Quick crop: keep one part of a clip and save it as a new file, without opening the editor. */
+function cropDialog(c) {
+  $("#crop-back")?.remove();
+  let duration = 0, cut = { start: 0, end: 0 }, running = false, stopping = false, off = null, closed = false;
+  const video = el("video", { class: "crop-video", src: fileSrc(c.path), preload: "auto", playsinline: true });
+  const playB = el("button", { class: "btn crop-play", title: "Play the part you keep (Space)", onclick: () => toggle() });
+  const handle = (edge, label) => el("div", { class: "crop-h " + edge, role: "slider", tabindex: 0, "data-edge": edge, "aria-label": label, "aria-valuemin": 0 });
+  const hs = { start: handle("start", "Start"), end: handle("end", "End") };
+  const pics = el("img", { class: "crop-pics", alt: "", draggable: "false", hidden: true });
+  const shadeL = el("div", { class: "crop-shade l" }), shadeR = el("div", { class: "crop-shade r" });
+  const keep = el("div", { class: "crop-keep" }), head = el("div", { class: "crop-head" });
+  const strip = el("div", { class: "crop-strip" }, pics, shadeL, shadeR, keep, head, hs.start, hs.end);
+  const timeBox = (edge, label) => el("input", { class: "cmp-num", type: "text", inputmode: "decimal", spellcheck: "false", "aria-label": label,
+    onchange: (e) => {
+      const t = Clips.parseCut(e.target.value);
+      if (Number.isNaN(t)) { show(); msg.textContent = "Type a time like 1:05.4"; return; }
+      move(edge, t);
+    } });
+  const boxes = { start: timeBox("start", "Start time"), end: timeBox("end", "End time") };
+  const hereB = (edge, text) => el("button", { class: "btn", text, title: `Use the moment on screen as the ${edge}`, onclick: () => move(edge, video.currentTime, false) });
+  const here = [hereB("start", "Start here"), hereB("end", "End here")];
+  const len = el("span", { class: "crop-len" });
+  const lasts = CROP_LASTS.map((n) => el("button", { class: "chip", "data-last": n, text: `Last ${n} s`, onclick: () => setCut({ start: duration - n, end: duration }, duration - n) }));
+  const allB = el("button", { class: "chip", text: "Whole clip", onclick: () => setCut({ start: 0, end: duration }, 0) });
+  const msg = el("p", { class: "sub cmp-msg", role: "status", text: "Reading the clip…" });
+  const fill = el("div", { class: "cmp-fill" }), bar = el("div", { class: "cmp-bar", hidden: true }, fill);
+  const go = el("button", { class: "btn primary", text: "Save and copy" });
+  const cancel = el("button", { class: "btn", text: "Close" });
+  const controls = [playB, ...Object.values(boxes), ...here, ...lasts, allB];
+
+  const whole = () => cut.start < 0.05 && cut.end > duration - 0.05;
+  const pct = (s) => (duration ? (100 * s) / duration : 0) + "%";
+  const showHead = () => { head.style.left = pct(Math.min(duration, video.currentTime || 0)); };
+  function show() {
+    for (const e of ["start", "end"]) {
+      hs[e].style.left = pct(cut[e]);
+      hs[e].setAttribute("aria-valuemax", duration.toFixed(1));
+      hs[e].setAttribute("aria-valuenow", cut[e].toFixed(1));
+      hs[e].setAttribute("aria-valuetext", Clips.fmtCut(cut[e]));
+      boxes[e].value = Clips.fmtCut(cut[e]);
+    }
+    shadeL.style.width = keep.style.left = pct(cut.start);
+    shadeR.style.width = keep.style.right = pct(duration - cut.end);
+    len.textContent = `Keeps ${Clips.fmtCut(cut.end - cut.start)} of ${Clips.fmtCut(duration)}`;
+    allB.setAttribute("aria-pressed", String(whole()));
+    for (const b of lasts) b.setAttribute("aria-pressed", String(!whole() && Math.abs(cut.end - duration) < 0.05 && Math.abs(cut.end - cut.start - b.dataset.last) < 0.05));
+    go.disabled = running || !duration || whole();
+    go.title = duration && whole() ? "Pick a shorter part first" : "";
+    showHead();
+  }
+  function setCut(next, seek) {
+    cut = next; msg.textContent = "";
+    if (seek != null) { video.pause(); video.currentTime = seek; }
+    show();
+  }
+  function move(edge, to, seek = true) {
+    if (!duration || running) return;
+    const next = Clips.moveCut(cut, edge, to, duration);
+    setCut(next, seek ? next[edge] : null);
+  }
+  function toggle() {
+    if (!duration || running) return;
+    if (!video.paused) { video.pause(); return; }
+    if (video.currentTime < cut.start - 0.05 || video.currentTime >= cut.end - 0.05) video.currentTime = cut.start;
+    video.play().catch(() => { msg.textContent = "This clip can't be previewed, but it can still be cropped."; });
+  }
+  const syncPlay = () => { playB.replaceChildren(ico(video.paused ? "play" : "pause"), el("span", { text: video.paused ? "Play" : "Pause" })); };
+  // The browser's own time events are too coarse to stop on the end; one frame loop runs only while playing.
+  const tick = () => {
+    if (closed || video.paused) return;
+    if (video.currentTime >= cut.end) { video.pause(); video.currentTime = cut.end; }
+    showHead();
+    requestAnimationFrame(tick);
+  };
+  video.addEventListener("play", () => { syncPlay(); tick(); });
+  video.addEventListener("pause", syncPlay);
+  video.addEventListener("seeked", showHead);
+  video.addEventListener("click", toggle);
+
+  strip.addEventListener("pointerdown", (e) => {
+    if (!duration || running || e.button) return;
+    const edge = e.target.dataset.edge, box = strip.getBoundingClientRect();
+    const at = (x) => Math.max(0, Math.min(1, (x - box.left) / box.width)) * duration;
+    const grab = edge ? at(e.clientX) - cut[edge] : 0;           // the handle keeps its place under the pointer
+    const drag = (ev) => { if (edge) move(edge, at(ev.clientX) - grab); else { video.pause(); video.currentTime = at(ev.clientX); showHead(); } };
+    e.preventDefault();
+    if (edge) hs[edge].focus(); else drag(e);
+    strip.setPointerCapture(e.pointerId);
+    const end = () => { strip.removeEventListener("pointermove", drag); strip.removeEventListener("pointerup", end); strip.removeEventListener("pointercancel", end); };
+    strip.addEventListener("pointermove", drag); strip.addEventListener("pointerup", end); strip.addEventListener("pointercancel", end);
+  });
+  strip.addEventListener("keydown", (e) => {
+    const edge = e.target.dataset.edge, step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
+    if (!edge) return;
+    if (step) move(edge, cut[edge] + step * (e.shiftKey ? 1 : 0.1));
+    else if (e.key === "Home") move(edge, 0);
+    else if (e.key === "End") move(edge, duration);
+    else return;
+    e.preventDefault();
+  });
+
+  const lock = (on) => { for (const n of controls) n.disabled = on; for (const h of Object.values(hs)) h.setAttribute("aria-disabled", String(on)); };
+  const close = () => { closed = true; video.pause(); video.removeAttribute("src"); video.load(); back.remove(); };
+  go.addEventListener("click", async () => {
+    running = true; stopping = false; video.pause(); lock(true); show();
+    cancel.textContent = "Cancel"; bar.hidden = false; fill.style.width = "0%"; msg.textContent = "Saving…";
+    try {
+      off = await tauri.event.listen("export-progress", (e) => {
+        fill.style.width = Math.round(e.payload * 100) + "%";
+        if (stopping) stop();                              // a Cancel pressed before the save had begun is forgotten by it: ask again
+      });
+      await invoke("quick_crop_clip", { path: c.path, start: cut.start, end: cut.end });
+      toast("Cropped copy saved and copied. The original is still there"); loadClips(); close();
+    } catch (e) {
+      running = false; lock(false); show();
+      cancel.textContent = "Close"; bar.hidden = true;
+      msg.textContent = String(e) === "cancelled" ? "Cancelled." : "Failed: " + e;
+    } finally { off?.(); }
+  });
+  const stop = () => { stopping = true; msg.textContent = "Stopping…"; invoke("cancel_export").catch(() => {}); };
+  cancel.addEventListener("click", () => { if (running) stop(); else close(); });
+
+  const box = el("div", { class: "upd-box crop-box", role: "dialog", "aria-modal": "true", "aria-label": "Quick crop" },
+    el("div", { class: "upd-top" }, el("h3", { text: "Quick crop" }), el("span", { class: "sub crop-name", text: shownName(c), title: c.name })),
+    el("div", { class: "upd-body" },
+      el("div", { class: "crop-stage" }, video), strip,
+      el("div", { class: "crop-row" }, playB, len, el("span", { class: "crop-chips" }, ...lasts, allB)),
+      el("div", { class: "crop-row" }, el("label", { class: "crop-t" }, "Start", boxes.start), here[0], el("label", { class: "crop-t" }, "End", boxes.end), here[1]),
+      msg, bar),
+    el("div", { class: "upd-actions" }, cancel, go));
+  const back = el("div", { class: "upd-back", id: "crop-back" }, box);
+  back.addEventListener("click", (e) => { if (e.target === back && !running) close(); });
+  back.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !running) { e.stopPropagation(); close(); }
+    else if (e.key === " " && !e.target.closest("button, input")) { e.preventDefault(); toggle(); }
+  });
+  document.body.append(back);
+  syncPlay(); lock(true); show(); cancel.focus();
+
+  invoke("clip_info", { path: c.path }).then((i) => {
+    if (closed) return;
+    if (!(i.duration > Clips.CUT_MIN)) { msg.textContent = "This clip is too short to crop."; return; }
+    duration = i.duration;
+    lock(false);
+    for (const b of lasts) b.hidden = +b.dataset.last >= duration;
+    setCut({ start: 0, end: duration });
+    hs.start.focus();
+    invoke("clip_strip", { path: c.path, duration, frames: CROP_STRIP }).then((p) => { if (!closed) { pics.src = fileSrc(p); pics.hidden = false; } }).catch(() => {});   // the pictures are only decoration
+  }).catch((e) => { if (!closed) msg.textContent = "Couldn't read this clip: " + e; });
 }
 
 let playing = null;
@@ -1827,7 +1987,7 @@ const voiceModel = { installed: null, frac: null };
 
 async function loadVoiceModel() {
   try { voiceModel.installed = !!(await invoke("captions_status")).parakeet110; } catch { voiceModel.installed = false; }
-  if (state.tab === "voice") renderVoice();
+  renderVoice();
 }
 
 async function downloadVoiceModel() {

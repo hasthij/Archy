@@ -12,6 +12,7 @@ mod bgkey;
 mod bgml;
 mod captions;
 mod editor;
+mod fonts;
 mod history;
 mod projects;
 mod timeline;
@@ -655,6 +656,7 @@ const OPENABLE: &[&str] = &[
     "https://ffmpeg.org/",
     "https://onnxruntime.ai/",
     "https://tauri.app/",
+    "https://fonts.google.com/",
     // Tester profiles shown on the About page (credits.js).
     "https://www.tiktok.com/@enviety6",
     "https://www.instagram.com/zxy.nehan",
@@ -747,6 +749,18 @@ async fn pick_folder(window: tauri::WebviewWindow, title: Option<String>) -> Opt
 
 /// Re-encodes a clip to fit Discord's free 10 MB upload limit and copies the
 /// result to the clipboard. Returns the new file's path.
+
+/// Quick crop: saves `start..end` seconds of a clip as a new file (the original stays) and copies it to the clipboard.
+/// Progress comes as `export-progress`; `cancel_export` stops it. Returns the new file's path.
+#[tauri::command]
+async fn quick_crop_clip(app: AppHandle, path: String, start: f64, end: f64) -> Result<String, String> {
+    let src = clip_path(&path)?;
+    let out = tauri::async_runtime::spawn_blocking(move || editor::quick_crop(&src, start, end, &|p| { let _ = app.emit("export-progress", p); }))
+        .await
+        .map_err(|_| "the cropper crashed".to_string())??;
+    archy_core::clipboard::copy_file(&out);
+    Ok(out.to_string_lossy().into_owned())
+}
 
 /// The one compressor: shrinks a clip to about `target_mb` MB keeping every
 /// audio track. Progress comes as `export-progress`; `cancel_export` stops it.
@@ -1141,6 +1155,34 @@ async fn assets_done(name: String, category: Option<String>) -> Result<assets::A
         added
     })
     .await
+}
+
+/// The fonts the user added.
+#[tauri::command]
+async fn fonts_list() -> Result<Vec<fonts::UserFont>, String> {
+    blocking(|| Ok(fonts::list(&fonts::dir()))).await
+}
+
+/// Keeps a copy of a font file (the body; `x-name` = its file name).
+#[tauri::command]
+async fn fonts_add(request: tauri::ipc::Request<'_>) -> Result<fonts::UserFont, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("no file was sent".into());
+    };
+    let name = request.headers().get("x-name").and_then(|v| v.to_str().ok()).map(percent_decode).unwrap_or_default();
+    let bytes = bytes.clone();
+    blocking(move || fonts::add(&fonts::dir(), &name, &bytes)).await
+}
+
+/// An added font's bytes, for the window to draw with.
+#[tauri::command]
+async fn fonts_read(file: String) -> Result<tauri::ipc::Response, String> {
+    blocking(move || fonts::read(&fonts::dir(), &file).map(tauri::ipc::Response::new)).await
+}
+
+#[tauri::command]
+async fn fonts_remove(file: String) -> Result<(), String> {
+    blocking(move || fonts::remove(&fonts::dir(), &file)).await
 }
 
 #[tauri::command]
@@ -1990,6 +2032,10 @@ fn main() {
             assets_state,
             assets_chunk,
             assets_done,
+            fonts_list,
+            fonts_add,
+            fonts_read,
+            fonts_remove,
             assets_cancel,
             assets_rename,
             assets_delete,
@@ -2015,6 +2061,7 @@ fn main() {
             editor_ready,
             export_clip,
             compress_clip,
+            quick_crop_clip,
             choose_export_path,
             cancel_export,
             track_object,

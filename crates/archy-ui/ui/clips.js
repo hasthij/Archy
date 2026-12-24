@@ -115,12 +115,36 @@
   /// Set how long a zoom move takes (seconds; 0 = the whole gap between points) and whether it eases.
   function setZoomMove(c, seconds, ease) {
     if (seconds != null) c.zoomRamp = seconds > 0 ? clamp(seconds, RAMP_MIN, RAMP_MAX) : 0;
+    if (seconds != null && c.regions) for (const g of c.regions) { delete g.tin; delete g.tout; }   // one length for every block again
     if (ease != null) c.zoomEase = !!ease;
   }
   // Zoom regions: c.regions = [{ s, e, zoom, x, y }] (media seconds). Inside [s, e] the picture is fully zoomed on (x, y); the move in takes
-  // c.zoomRamp seconds before s and the move out the same after e. Regions are the source of truth: the zoom and aim lines are derived from them.
+  // c.zoomRamp seconds before s and the move out the same after e, unless the region has its own `tin` / `tout` (0 = a hard cut). Regions are the source of truth: the zoom and aim lines are derived from them.
   const REGION_MIN = 0.3, REGION_GAP = 0.02, MOVE_DEFAULT = 0.5;
   const regionMove = (c) => (c.zoomRamp > 0 ? c.zoomRamp : MOVE_DEFAULT);
+  const RAMP_CUT = 0.002;              // a 0 s move still needs two points; short enough to land between two frames
+  const rampIn = (c, g) => Math.max(RAMP_CUT, g.tin ?? regionMove(c)), rampOut = (c, g) => Math.max(RAMP_CUT, g.tout ?? regionMove(c));
+  /// Does the picture travel straight from region `prev` to `g` (no zooming out between)? Only when the space is too short for both moves.
+  function regionsMeet(c, prev, g) {
+    const gap = g.s - prev.e;
+    return prev.tout != null || g.tin != null ? gap < rampOut(c, prev) + rampIn(c, g) + REGION_GAP : gap < 3 * regionMove(c);
+  }
+  /// How long the travel into `g` from a region it meets takes: the whole space unless a length was chosen.
+  const travelIn = (c, prev, g) => (prev.tout != null || g.tin != null ? Math.min(g.s - prev.e, rampIn(c, g)) : g.s - prev.e);
+  /// The moves of region `i` as they really play: seconds in and out (cut short by the clip edges), whether it joins its neighbours
+  /// (then the move belongs to the later region) and the longest each can be.
+  function regionRamps(c, i) {
+    const g = c.regions[i], prev = c.regions[i - 1], next = c.regions[i + 1];
+    const joinIn = !!prev && regionsMeet(c, prev, g), joinOut = !!next && regionsMeet(c, g, next);
+    const shown = (v) => (v <= RAMP_CUT + 1e-6 ? 0 : v);
+    return {
+      in: shown(joinIn ? travelIn(c, prev, g) : Math.min(rampIn(c, g), g.s - (prev ? prev.e : c.in))),
+      out: joinOut ? 0 : shown(Math.min(rampOut(c, g), (next ? next.s : c.out) - g.e)),
+      joinIn, joinOut,
+      maxIn: clamp(g.s - (prev ? prev.e : c.in), 0, RAMP_MAX),
+      maxOut: clamp((next ? next.s - rampIn(c, next) - REGION_GAP : c.out) - g.e, 0, RAMP_MAX),
+    };
+  }
   const hasRegions = (c) => !!(c && c.regions && c.regions.length);
   const cloneRegions = (r) => (r ? r.map((x) => ({ ...x })) : undefined);
   /// Rebuild c.auto.zoom and c.auto.aim from the regions. Close regions travel straight into each other; far apart ones zoom out between.
@@ -128,18 +152,18 @@
     c.auto ??= { speed: [], zoom: [] };
     if (!hasRegions(c)) { c.auto.zoom = []; c.auto.aim = []; return; }
     c.regions.sort((a, b) => a.s - b.s);
-    const rs = c.regions, r = regionMove(c), z = [], a = [];
+    const rs = c.regions, z = [], a = [];
     const zp = (s, v) => z.push({ s, v: clamp(v, ZOOM_MIN, ZOOM_MAX) });
     const ap = (s, x, y) => a.push({ s, x, y });
     rs.forEach((g, i) => {
-      const prev = rs[i - 1], next = rs[i + 1];
-      const direct = prev && g.s - prev.e < 3 * r;           // too close to zoom out and in again: travel straight across
-      if (!prev) { const t0 = Math.max(c.in, g.s - r); zp(t0, 1); ap(t0, g.x, g.y); }
-      else if (!direct) { zp(g.s - r, 1); ap(g.s - r, g.x, g.y); }
+      const prev = rs[i - 1], next = rs[i + 1], tin = rampIn(c, g), tout = rampOut(c, g);
+      if (!prev) { const t0 = Math.max(c.in, g.s - tin); zp(t0, 1); ap(t0, g.x, g.y); }
+      else if (regionsMeet(c, prev, g)) { const t0 = g.s - travelIn(c, prev, g); zp(t0, prev.zoom); ap(t0, prev.x, prev.y); }   // no room to zoom out and in again
+      else { zp(g.s - tin, 1); ap(g.s - tin, g.x, g.y); }
       zp(g.s, g.zoom); ap(g.s, g.x, g.y);
       zp(g.e, g.zoom); ap(g.e, g.x, g.y);
-      if (!next) { const t1 = Math.min(c.out, g.e + r); if (t1 > g.e) { zp(t1, 1); ap(t1, g.x, g.y); } }
-      else if (next.s - g.e >= 3 * r) { zp(g.e + r, 1); ap(g.e + r, g.x, g.y); ap(g.e + r + REGION_GAP, next.x, next.y); }
+      if (!next) { const t1 = Math.min(c.out, g.e + tout); if (t1 > g.e) { zp(t1, 1); ap(t1, g.x, g.y); } }
+      else if (!regionsMeet(c, g, next)) { zp(g.e + tout, 1); ap(g.e + tout, g.x, g.y); ap(g.e + tout + REGION_GAP / 2, next.x, next.y); }
     });
     const keep = (pts) => { const out = []; for (const p of sortPts(pts)) { const q = out[out.length - 1]; if (q && p.s - q.s < 1e-4) out[out.length - 1] = p; else out.push(p); } return out; };
     c.auto.zoom = keep(z);
@@ -157,7 +181,7 @@
     applyRegions(c);
     return true;
   }
-  /// Resize / move region `i`: `patch` may hold s, e, zoom, x, y. Times stay inside the clip, apart from the neighbours and at least REGION_MIN long.
+  /// Resize / move region `i`: `patch` may hold s, e, zoom, x, y, and tin / tout (seconds of the move in / out; null = the clip's own length). Times stay inside the clip, apart from the neighbours and at least REGION_MIN long.
   function setRegion(c, i, patch) {
     const g = c.regions && c.regions[i];
     if (!g) return false;
@@ -171,6 +195,7 @@
     if (patch.zoom != null) g.zoom = clamp(patch.zoom, ZOOM_MIN, ZOOM_MAX);
     if (patch.x != null) g.x = clamp(patch.x, 0, 1);
     if (patch.y != null) g.y = clamp(patch.y, 0, 1);
+    for (const k of ["tin", "tout"]) if (k in patch) { if (patch[k] == null) delete g[k]; else g[k] = clamp(patch[k], 0, RAMP_MAX); }
     applyRegions(c);
     return true;
   }
@@ -507,22 +532,20 @@
   }
   const cloneTracks = (t) => (t ? t.map((x) => ({ ...x, box: { ...x.box }, pts: (x.pts || []).map((p) => ({ ...p })), fix: (x.fix || []).map((k) => ({ ...k })) })) : undefined);
   /// The picture position (fractions of the frame) a point of the source lands on, given the clip's zoom and its aim at media time s.
-  /// `piece` (optional) is the saved video's steady piece holding s: the export zooms in steps, so the follower must follow the steps.
-  function screenOf(c, p, s, piece) {
-    const z = piece ? piece.zoom : zoomAt(c, s), a = piece ? { x: piece.zx, y: piece.zy } : aimAt(c, s);
+  function screenOf(c, p, s) {
+    const z = zoomAt(c, s), a = aimAt(c, s);
     return { x: a.x + z * (p.x - a.x), y: a.y + z * (p.y - a.y) };
   }
   /// How far a thing glued to the track has moved on screen since the track's `ref` frame, at media time s (fractions of the picture).
-  function followOffset(c, tr, s, piece) {
-    const now = screenOf(c, trackPos(tr, s), s, piece), then = screenOf(c, trackHome(tr), tr.ref);
+  function followOffset(c, tr, s) {
+    const now = screenOf(c, trackPos(tr, s), s), then = screenOf(c, trackHome(tr), tr.ref);
     return { dx: now.x - then.x, dy: now.y - then.y };
   }
   /// followOffset for the track with this id, zero when the track is missing or switched off (its off switch).
-  function followFor(c, id, s, piece) {
+  function followFor(c, id, s) {
     const tr = id != null && c && c.tracks ? c.tracks.find((x) => x.id === id && x.on !== false) : null;
-    return tr ? followOffset(c, tr, s, piece) : { dx: 0, dy: 0 };
+    return tr ? followOffset(c, tr, s) : { dx: 0, dy: 0 };
   }
-  const pieceAt = (pieces, s) => pieces.find((p) => s >= p.start && s < p.end) || pieces[pieces.length - 1];
 
   // Picture look: c.look = { bri, con, sat, hue, vig } (1 = unchanged, hue in degrees, vig = dark corners 0-1, drawn as an overlay in the preview). Same maths as CSS filters and the saved video.
   const LOOK_NEUTRAL = { bri: 1, con: 1, sat: 1, hue: 0, vig: 0 };
@@ -837,11 +860,14 @@
   }
 
   /// Copy of the timeline holding only [a, b], moved so it starts at 0 (for "export the in/out range only"). The originals are untouched.
+  /// A cut clip looks exactly as it did in place: it keeps its whole speed, zoom and aim lines (a move the edge falls in goes on from there), and
+  /// `whole` / `wholeAt` (the uncut clip, seconds into it) say where its animations, transitions and fades are.
   function rangeClips(clips, a, b) {
-    const copy = clips.map((c) => ({ ...c, vols: [...(c.vols || [])], auto: cloneAuto(c.auto), regions: cloneRegions(c.regions), tracks: cloneTracks(c.tracks) }));
+    const copy = clips.map((c) => ({ ...c, vols: [...(c.vols || [])], auto: cloneAuto(c.auto), regions: cloneRegions(c.regions), tracks: cloneTracks(c.tracks), whole: c }));
     let id = copy.reduce((m, c) => Math.max(m, c.id), 0) + 1;
     for (const t of [b, a]) if (split(copy, t, id)) id++;
-    return copy.filter((c) => { const mid = c.start + clipLen(c) / 2; return mid > a && mid < b; }).map((c) => ({ ...c, start: Math.max(0, c.start - a) })).sort((x, y) => x.start - y.start);
+    return copy.filter((c) => { const mid = c.start + clipLen(c) / 2; return mid > a && mid < b; })
+      .map((c) => ({ ...c, auto: cloneAuto(c.whole.auto), regions: cloneRegions(c.whole.regions), wholeAt: Math.max(0, c.start - c.whole.start), start: Math.max(0, c.start - a) })).sort((x, y) => x.start - y.start);
   }
 
   /// Takes [a, b] out of the timeline and closes the gap; returns the next free clip id. A cut that would leave a sliver under MIN_SPLIT takes the sliver too.
@@ -921,6 +947,43 @@
     return out;
   }
   /// Fonts to list: favourites first, then the rest, each group in the original order (so the list never shuffles itself). `query` keeps names or labels that contain it.
+  /// The font list in sections: [{ title, rows }], empty sections left out. Starred fonts sit first and only there; the recent ones are
+  /// shown a second time in front (not while searching), so nothing else moves when a font is picked.
+  /// `sets` = [[title, fonts]] with fonts = [family, label].
+  function fontGroups(sets, favs, recent, query = "") {
+    const all = sets.flatMap(([, f]) => f), fav = new Set(favs), byName = new Map(all.map((f) => [f[0], f]));
+    const groups = [
+      { title: "Recent", rows: String(query).trim() ? [] : recent.map((f) => byName.get(f)).filter(Boolean) },
+      { title: "Favourites", rows: fontList(all.filter((f) => fav.has(f[0])), [], query) },
+      ...sets.map(([title, f]) => ({ title, rows: fontList(f.filter((x) => !fav.has(x[0])), [], query) })),
+    ];
+    return groups.filter((g) => g.rows.length);
+  }
+  const RECENT_FONTS = 5;
+  const recentWith = (recent, f) => [f, ...recent.filter((x) => x !== f)].slice(0, RECENT_FONTS);
+
+  // A text's look, as saved in "My styles": every field with what it means when a text does not have it, so putting a style on replaces the whole look.
+  const TEXT_STYLE = { font: "Impact", size: 0.075, color: "#FFFFFF", bold: true, italic: false, shadow: false, upper: false, align: "center",
+    outline: false, outlineColor: "#000000", outlineW: 0.14, bg: null, spacing: 0, lineGap: 1, opacity: 1 };
+  const MAX_STYLES = 40, STYLE_NAME = 24;
+  const textStyleOf = (it) => Object.fromEntries(Object.entries(TEXT_STYLE).map(([k, d]) => [k, it[k] ?? d]));
+  // Fonts and colours go into a button's CSS, so only a plain font name and a plain colour are taken back.
+  const STYLE_FONT = /^[\p{L}\p{M}\p{N} ._&-]{1,80}$/u, STYLE_COLOR = /^(#[0-9a-f]{3,8}|rgba?\([\d.,%\s]+\))$/i;
+  const STYLE_OK = { font: (v) => STYLE_FONT.test(v), color: (v) => STYLE_COLOR.test(v), outlineColor: (v) => STYLE_COLOR.test(v), bg: (v) => v === null || (typeof v === "string" && STYLE_COLOR.test(v)) };
+  /// Saved styles as read back from disk: anything that is not a style (or a field of the wrong type) is dropped.
+  function readStyles(list) {
+    if (!Array.isArray(list)) return [];
+    const fits = (k, v, d) => (k === "bg" || typeof v === typeof d) && (!STYLE_OK[k] || STYLE_OK[k](v));
+    return list.filter((s) => s && typeof s.name === "string" && s.name.trim() && s.st && typeof s.st === "object").slice(0, MAX_STYLES)
+      .map((s) => ({ name: s.name.trim().slice(0, STYLE_NAME), st: Object.fromEntries(Object.entries(TEXT_STYLE).map(([k, d]) => [k, fits(k, s.st[k], d) ? s.st[k] : d])) }));
+  }
+  /// Adds a style, or replaces the one with the same name. Returns the new list, or null when it is full.
+  function putStyle(list, name, st) {
+    const n = String(name).trim().slice(0, STYLE_NAME) || `Style ${list.length + 1}`, i = list.findIndex((s) => s.name.toLowerCase() === n.toLowerCase());
+    if (i >= 0) return list.map((s, j) => (j === i ? { name: n, st } : s));
+    return list.length >= MAX_STYLES ? null : [...list, { name: n, st }];
+  }
+
   function fontList(fonts, favs, query = "") {
     const q = String(query).trim().toLowerCase();
     const hit = ([f, label]) => !q || f.toLowerCase().includes(q) || String(label).toLowerCase().includes(q);
@@ -1173,7 +1236,8 @@
     else if (clipLen(c) - d <= MIN_SPLIT) at = clipEnd(c);
     else split(clips, t, newId + 1);
     for (const o of clips) if (o.start >= at - 1e-6) o.start += len;
-    const f = { id: newId, media: c.media, in: 0, out: len, mediaLen: MAX_FREEZE, start: at, speed: 1, zoom: 1, fit: c.fit, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, freeze: true, fz, name: "Freeze frame" };
+    const zoom = zoomAt(c, fz), aim = aimAt(c, fz);   // the frame is held as it looked: still zoomed in when it was
+    const f = { id: newId, media: c.media, in: 0, out: len, mediaLen: MAX_FREEZE, start: at, speed: 1, zoom, ...(zoom > 1 ? { aim } : {}), fit: c.fit, vols: [...(c.vols || [])], mute: Array.isArray(c.mute) ? [...c.mute] : c.mute, tr: null, freeze: true, fz, name: "Freeze frame" };
     clips.push(f);
     return f;
   }
@@ -1251,26 +1315,70 @@
 
   const aimXY = (c, s) => { const a = aimAt(c, s); return { zx: +a.x.toFixed(4), zy: +a.y.toFixed(4) }; };
 
-  /// A clip cut into pieces of steady speed and zoom for the export: [{ start, end, speed, zoom }] in media seconds.
+  /// A clip cut into pieces of steady speed for the export: [{ start, end, speed, zoom, zx, zy }] in media seconds.
+  /// Only a moving speed cuts the clip; a moving zoom travels smoothly inside a piece (see zoomMove).
   function autoPieces(c) {
-    const cuts = new Set([c.in, c.out]);
-    const r = hasRegions(c) ? 0 : rampOf(c), fine = r > 0 || hasRegions(c);
-    for (const k of ["speed", "zoom", "aim"]) for (const p of autoPts(c, k) || []) {
-      if (p.s > c.in && p.s < c.out) cuts.add(p.s);
-      if (r > 0 && k !== "speed" && p.s - r > c.in && p.s - r < c.out) cuts.add(p.s - r);   // where a quick move starts
-    }
-    const edges = [...cuts].sort((a, b) => a - b), out = [];
+    const pts = autoPts(c, "speed");
+    const inside = (pts || []).map((p) => p.s).filter((s) => s > c.in && s < c.out);
+    const edges = [...new Set([c.in, ...inside, c.out])].sort((a, b) => a - b), out = [];
     for (let i = 1; i < edges.length; i++) {
       const a = edges[i - 1], b = edges[i];
-      const moving = (k) => { const p = autoPts(c, k); return !!p && Math.abs(ramp(p, a, k === "zoom" ? c : undefined) - ramp(p, b, k === "zoom" ? c : undefined)) > 1e-6; };
-      const aimMoves = hasAuto(c, "aim") && (zoomAt(c, a) > 1 || zoomAt(c, b) > 1) && !aimAtIs(c, a, aimAt(c, b));
-      const n = moving("speed") || moving("zoom") || aimMoves ? clamp(Math.ceil((b - a) / (fine ? 0.1 : 0.5)), 2, 12) : 1;
+      const moving = !!pts && Math.abs(ramp(pts, a) - ramp(pts, b)) > 1e-6;
+      const n = moving ? clamp(Math.ceil((b - a) / 0.5), 2, 12) : 1;
       for (let j = 0; j < n; j++) {
         const s0 = a + ((b - a) * j) / n, s1 = a + ((b - a) * (j + 1)) / n, mid = (s0 + s1) / 2;
         out.push({ start: s0, end: s1, speed: speedAt(c, mid), zoom: zoomAt(c, mid), ...aimXY(c, mid) });
       }
     }
     return out;
+  }
+
+  // ---- quick crop: the part of a clip to keep ----
+  const CUT_MIN = 0.5;                 // shortest part that can be saved (s); editor.rs MIN_CUT
+  /// Seconds as "1:05.4".
+  function fmtCut(s) {
+    const t = Math.round(Math.max(0, s) * 10);
+    return `${Math.floor(t / 600)}:${String(Math.floor(t / 10) % 60).padStart(2, "0")}.${t % 10}`;
+  }
+  /// "1:05.4", "65.4" or "1:02:03" as seconds; NaN when it is not a time.
+  function parseCut(text) {
+    const parts = String(text).trim().replace(",", ".").split(":");
+    if (parts.length > 3 || !parts.every((p, i) => (i === parts.length - 1 ? /^\d+(\.\d*)?$/ : /^\d+$/).test(p))) return NaN;
+    return parts.reduce((sum, p) => sum * 60 + Number(p), 0);
+  }
+  /// Moves one edge ("start" or "end") of { start, end } to time `to`: inside the clip and never closer than CUT_MIN to the other edge.
+  function moveCut(cut, edge, to, duration) {
+    return edge === "start"
+      ? { start: clamp(to, 0, Math.max(0, cut.end - CUT_MIN)), end: cut.end }
+      : { start: cut.start, end: clamp(to, Math.min(duration, cut.start + CUT_MIN), duration) };
+  }
+
+  const EASE_STEPS = 24, ZOOM_MAX_KEYS = 900;       // straight bits an eased move is drawn with; most samples sent for one piece
+  /// Media times inside [from, to] where the clip's zoom or aim turns, plus enough in between for an eased move to look round.
+  function zoomTimes(c, from, to) {
+    const r = hasRegions(c) ? 0 : rampOf(c), cuts = new Set([from, to]);
+    for (const k of ["zoom", "aim"]) for (const p of autoPts(c, k) || []) for (const s of r > 0 ? [p.s - r, p.s] : [p.s]) if (s > from && s < to) cuts.add(s);
+    const edges = [...cuts].sort((a, b) => a - b);
+    if (!c.zoomEase) return edges;
+    const still = (a, b) => Math.abs(zoomAt(c, a) - zoomAt(c, b)) < 1e-6 && aimAtIs(c, a, aimAt(c, b));
+    const moves = edges.filter((s, i) => i && !still(edges[i - 1], s)).length;
+    const n = clamp(Math.floor(ZOOM_MAX_KEYS / Math.max(1, moves)), 2, EASE_STEPS), out = [from];
+    for (let i = 1; i < edges.length; i++) {
+      const a = edges[i - 1], b = edges[i], m = b - a < 0.02 || still(a, b) ? 1 : n;
+      for (let j = 1; j <= m; j++) out.push(j === m ? b : a + ((b - a) * j) / m);
+    }
+    return out;
+  }
+  /// How the zoom travels over one exported piece: [[seconds into the piece as played, zoom, x, y]], empty when it stays put.
+  function zoomMove(c, p) {
+    if (!hasAuto(c, "zoom") && !hasAuto(c, "aim")) return [];
+    const keys = zoomTimes(c, p.start, p.end).map((s) => {
+      const a = aimXY(c, s);
+      return [+((c.rev ? p.end - s : s - p.start) / p.speed).toFixed(4), +zoomAt(c, s).toFixed(5), a.zx, a.zy];
+    });
+    if (c.rev) keys.reverse();
+    const zoomed = keys.some((k) => k[1] > 1), moves = keys.some((k) => k.some((v, i) => i && Math.abs(v - keys[0][i]) > 1e-6));
+    return zoomed && moves ? keys : [];
   }
 
   /// Gaps between clips (the first from 0): [{start, end}].
@@ -1285,6 +1393,37 @@
   }
 
   const GAP = 0.05; // gaps smaller than this are ignored
+
+  /// One clip as the export draws it, in playing order: steady-speed pieces [{ start, end, speed, zoom, zx, zy }] in media seconds,
+  /// each with whatever applies to it: `zoom_keys`, `look`, `edit` (mirror, turn, fades), `reverse`, `fx` (animations and transitions).
+  /// Recording clips and added videos both go through here, so nothing on a clip can reach one and miss the other.
+  function clipParts(c, fxKeys) {
+    const rev = !!c.rev && !c.freeze, len = c.out - c.in;
+    const whole = { start: c.in, end: c.out, speed: c.freeze ? 1 : c.speed || 1, zoom: c.freeze ? zoomAt(c, c.in) : c.zoom || 1, ...aimXY(c, c.in) };
+    const cut = !c.freeze && (hasAuto(c, "speed") || hasAuto(c, "zoom") || hasAuto(c, "aim")) ? autoPieces(c) : [whole];
+    // A reversed clip is played last piece first, each piece backwards (and cut into pieces the backend can hold in memory).
+    const parts = rev ? reversedPieces(cut) : cut, secs = (p) => (p.end - p.start) / p.speed;
+    const total = parts.reduce((sum, p) => sum + secs(p), 0);
+    const uncut = c.whole || c, fadeTotal = c.whole ? clipLen(c.whole) : total;   // a clip cut by the export range fades where the uncut one does
+    const edit = { flip_h: !!c.flipH, flip_v: !!c.flipV, rot: ((c.rot || 0) % 360 + 360) % 360, fade_in: uncut.fadeIn || 0, fade_out: uncut.fadeOut || 0, fade_total: fadeTotal };
+    let off = 0;
+    return parts.map((p) => {
+      const at = off, tl0 = c.freeze ? 0 : Math.min(toTimeline(c, p.start), toTimeline(c, p.end)) - c.start;
+      const keys = fxKeys ? fxKeys(c, tl0, secs(p)) : [], move = zoomMove({ ...c, rev }, p);
+      const mid = (p.start + p.end) / 2, still = c.freeze ? {} : { zoom: zoomAt(c, mid), ...aimXY(c, mid) };   // a long backwards piece is cut up after its zoom was read
+      off += secs(p);
+      return {
+        ...p,
+        ...still,
+        ...(c.freeze ? { start: c.fz, end: c.fz + len, freeze: true } : {}),
+        ...(move.length ? { zoom_keys: move } : {}),
+        ...(hasLook(c) ? { look: lookOf(c) } : {}),
+        ...(hasOrient(c) || hasFade(uncut) ? { edit: { ...edit, fade_off: at + (c.wholeAt || 0) } } : {}),
+        ...(rev ? { reverse: true } : {}),
+        ...(keys.length ? { fx: { keys } } : {}),
+      };
+    });
+  }
 
   /// What the saved video can be made of: recording clips (gaps are black + silent), then added videos
   /// (gaps between those are black + silent too). Returns the export request parts, or { ok:false, error }.
@@ -1301,29 +1440,18 @@
       const tv = c.src && trackVols ? trackVols(c) : null;   // only a clip with its own source mix carries per-track volumes
       const cl = tv && trackClean ? trackClean(c) : [];
       const own = tv ? { tracks: tv, ...(cl.length ? { clean: cl } : {}) } : {};
-      // A clip with a speed or zoom line becomes several steady pieces; only the first carries the gap before the clip.
-      if (c.freeze) return [{ start: c.fz, end: c.fz + (c.out - c.in), speed: 1, zoom: 1, zx: 0.5, zy: 0.5, volume: 0, freeze: true, gap: gap > GAP ? gap : 0, ...(hasOrient(c) ? { edit: { flip_h: !!c.flipH, flip_v: !!c.flipV, rot: ((c.rot || 0) % 360 + 360) % 360 } } : {}) }];
-      const parts = hasAuto(c, "speed") || hasAuto(c, "zoom") || hasAuto(c, "aim") ? autoPieces(c) : [{ start: c.in, end: c.out, speed: c.speed || 1, zoom: c.zoom || 1, ...aimXY(c, c.in) }];
-      // A reversed clip is played last piece first, each piece backwards (and cut into pieces the backend can hold in memory).
-      const ordered = c.rev ? reversedPieces(parts) : parts;
-      let off = 0;
-      const total = ordered.reduce((sum, p) => sum + (p.end - p.start) / p.speed, 0);
-      const fl = c.flipH || c.flipV || (c.rot || 0) % 360 || hasFade(c) ? { edit: { flip_h: !!c.flipH, flip_v: !!c.flipV, rot: ((c.rot || 0) % 360 + 360) % 360, fade_in: c.fadeIn || 0, fade_out: c.fadeOut || 0, fade_total: total } } : null;
-      return ordered.map((p, k) => {
-        const mine = fl ? { edit: { ...fl.edit, fade_off: off } } : {};
-        off += (p.end - p.start) / p.speed;
-        const look = lookOf(c), lk = hasLook(c) ? { look } : {};
-        const tl0 = Math.min(toTimeline(c, p.start), toTimeline(c, p.end)) - c.start, keys = fxKeys ? fxKeys(c, tl0, (p.end - p.start) / p.speed) : [];
-        return { ...p, ...lk, ...own, ...mine, ...(c.rev ? { reverse: true } : {}), volume, gap: k === 0 && gap > GAP ? gap : 0, ...(keys.length ? { fx: { keys } } : {}) };
-      });
+      // A clip with a speed line becomes several steady pieces; only the first carries the gap before the clip.
+      return clipParts(c, fxKeys).map((p, k) => ({ ...p, ...(c.freeze ? {} : own), volume: c.freeze ? 0 : volume, gap: k === 0 && gap > GAP ? gap : 0 }));
     });
     const extras = [];
-    let prev = recEnd;
     for (const c of imps) {
       if (c.start < recEnd - GAP) return no("Added videos have to come after your recording clips");
-      if ((c.speed || 1) !== 1) return no("Added videos can't be sped up or slowed down in the saved video yet");
-      extras.push({ path: c.media.path, offset: c.in, dur: c.out - c.in, start: Math.max(0, c.start - prev), fit: c.fit || "fit", volume: c.mute ? 0 : c.vol ?? 100, has_audio: !!c.media.info?.has_audio, ...(hasOrient(c) || hasFade(c) ? { edit: { flip_h: !!c.flipH, flip_v: !!c.flipV, rot: ((c.rot || 0) % 360 + 360) % 360, fade_in: c.fadeIn || 0, fade_out: c.fadeOut || 0, fade_off: 0, fade_total: c.out - c.in } } : {}), ...(fxKeys && fxKeys(c, 0, c.out - c.in).length ? { fx: { keys: fxKeys(c, 0, c.out - c.in) } } : {}) });
-      prev = clipEnd(c);
+      const base = { path: c.media.path, fit: c.fit || "fit", volume: c.mute ? 0 : c.vol ?? 100, has_audio: !!c.media.info?.has_audio };
+      let into = 0;   // seconds of the clip already covered by the pieces before
+      for (const { start, end, ...p } of clipParts(c, fxKeys)) {
+        extras.push({ ...base, ...p, offset: start, dur: end - start, start: Math.max(0, c.start - recEnd + into) });
+        into += (end - start) / p.speed;
+      }
     }
     return { ok: true, start: Math.min(...recs.map((c) => (c.freeze ? c.fz : c.in))), end: Math.max(...recs.map((c) => (c.freeze ? c.fz : c.out))), sections, extras };
   }
@@ -1341,6 +1469,6 @@
     return peaks[ev] < SILENT_PEAK && peaks.some((p, i) => i !== ev && p >= SILENT_PEAK);
   }
 
-  const api = { motionCentroid, reframePath, simplifyPath, pathAt, relTime, exactTime, dayGroup, niceName, volAt, kfSplit, wrapLines, alignScript, animFilter, animOutFor, syncLinks, kfAt, kfSet, kfDel, CAM_REST, CAM_FIELDS, CAM_LIMIT, camNew, camClone, camAt, camSet, camIsRest, camSafe, camCss, camProject, camSamples, kfLook, kfSorted, KF_EASE, KF_REST, fontList, foulHits, isFoul, FOUL_DEFAULT, mergeMarks, bezier, BEZIERS, cleanBz, ROTS, hasOrient, hasFade, fadeMul, maxFade, rangeClips, cutRange, silences, loudTimes, markerStep, EASES, ease, trackBase, trackPos, setFix, moveFix, keyItemAt, borderColor, refineAlpha, removeBackground, applyMatte, newFix, fixEmpty, stampFix, strokeFix, applyFix, fixToBase64, autoKey, removeFix, cutPath, mergePath, cloneTracks, screenOf, followOffset, followFor, pieceAt, boxCentre, fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, MAX_REVERSE, reversedPieces, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, wordSpans, wordAt, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, cloneSrc, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
+  const api = { motionCentroid, reframePath, simplifyPath, pathAt, relTime, exactTime, dayGroup, niceName, volAt, kfSplit, wrapLines, alignScript, animFilter, animOutFor, syncLinks, kfAt, kfSet, kfDel, CAM_REST, CAM_FIELDS, CAM_LIMIT, camNew, camClone, camAt, camSet, camIsRest, camSafe, camCss, camProject, camSamples, kfLook, kfSorted, KF_EASE, KF_REST, fontList, fontGroups, recentWith, textStyleOf, readStyles, putStyle, MAX_STYLES, foulHits, isFoul, FOUL_DEFAULT, mergeMarks, bezier, BEZIERS, cleanBz, ROTS, hasOrient, hasFade, fadeMul, maxFade, rangeClips, cutRange, silences, loudTimes, markerStep, EASES, ease, trackBase, trackPos, setFix, moveFix, keyItemAt, borderColor, refineAlpha, removeBackground, applyMatte, newFix, fixEmpty, stampFix, strokeFix, applyFix, fixToBase64, autoKey, removeFix, cutPath, mergePath, cloneTracks, screenOf, followOffset, followFor, zoomTimes, zoomMove, CUT_MIN, fmtCut, parseCut, moveCut, boxCentre, fitStartAt, everythingSilent, SILENT_PEAK, MAX_FREEZE, FREEZE_DEFAULT, MAX_REVERSE, reversedPieces, srcTime, freezeAt, hasRegions, cloneRegions, applyRegions, regionsFromDots, setRegion, regionRamps, addRegion, removeRegion, trimRegions, clearRegions, REGION_MIN, chartTimes, setZoomMove, rampOf, RAMP_MIN, RAMP_MAX, trimAuto, aimAt, setAim, pathFromDots, clearAim, removeAim, addAimPoint, moveAimPoint, lookOf, hasLook, lookCss, wordSpans, wordAt, LOOK_NEUTRAL, CENTRE, exportPlan, speedAt, zoomAt, hasAuto, setPoint, setZoomAt, removePoint, autoPieces, cloneAuto, cloneSrc, RATE_MIN, RATE_MAX, ZOOM_MIN, ZOOM_MAX, MIN_SPLIT, MIN_CLIP, clipLen, clipEnd, byStart, totalOf, clipAt, toSource, toTimeline, nextClip, pack, fixOverlap, reorder, magnet, split, trimLeft, trimRight, setSpeed, gaps };
   if (typeof module !== "undefined") module.exports = api; else root.Clips = api;
 })(typeof window !== "undefined" ? window : globalThis);

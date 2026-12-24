@@ -115,14 +115,14 @@ const p1 = C.exportPlan([rec(2, 5, 8, 4, { speed: 2, mute: true }), rec(1, 0, 4,
 assert.ok(p1.ok); assert.strictEqual(p1.start, 0); assert.strictEqual(p1.end, 8);
 assert.deepStrictEqual(p1.sections.map((s) => [s.start, s.end, s.speed, s.volume]), [[0, 4, 1, 1], [5, 8, 2, 0]]);
 const p2 = C.exportPlan([rec(1, 0, 4, 0), imp(2, 1, 3, 6), imp(3, 0, 2, 8)]);
-assert.ok(p2.ok); assert.strictEqual(p2.extras[0].start, 2); assert.strictEqual(p2.extras[1].start, 0);
+assert.ok(p2.ok); assert.strictEqual(p2.extras[0].start, 2); assert.strictEqual(p2.extras[1].start, 4);   // both counted from the end of the recording
 assert.strictEqual(p2.extras[0].offset, 1); assert.strictEqual(p2.extras[0].dur, 2);
 assert.ok(!C.exportPlan([imp(1, 0, 2, 0)]).ok);                                 // no recording
 const pg = C.exportPlan([rec(1, 0, 4, 2), rec(2, 4, 8, 7)]);                    // gaps allowed: before first and between
 assert.ok(pg.ok); assert.deepStrictEqual(pg.sections.map((s) => s.gap), [2, 1]);
 assert.deepStrictEqual(p1.sections.map((s) => s.gap), [0, 0]);                  // touching clips: no gap
 assert.ok(!C.exportPlan([imp(1, 0, 2, 0), rec(2, 0, 4, 2)]).ok);                // import first
-assert.ok(!C.exportPlan([rec(1, 0, 4, 0), imp(2, 0, 2, 4, { speed: 2 })]).ok);  // sped import
+assert.deepStrictEqual(C.exportPlan([rec(1, 0, 4, 0), imp(2, 0, 2, 4, { speed: 2 })]).extras.map((e) => [e.offset, e.dur, e.speed, e.start]), [[0, 2, 2, 0]]);  // sped import
 
 // automation chart: speed line changes the clip's length and maps time both ways
 const au = mk(1, 0, 10, 0);
@@ -150,8 +150,28 @@ assert.strictEqual(C.hasAuto(au2, "speed"), false); assert.strictEqual(C.clipLen
 const au3 = mk(1, 0, 10, 0); C.setPoint(au3, "zoom", 5, 2);
 const sp = [au3]; const [al, ar] = C.split(sp, 4, 9);
 const keep = al.auto.zoom[1].v; ar.auto.zoom[1].v = 3.5; assert.strictEqual(al.auto.zoom[1].v, keep);
-// export: a chart becomes steady pieces that cover the clip once, the gap only on the first
-const ra = rec(1, 0, 6, 1); C.setPoint(ra, "zoom", 3, 2);
+// export: a moving zoom stays one piece that carries the zoom's keys
+const rz = rec(1, 0, 6, 1); C.setPoint(rz, "zoom", 3, 2);
+const pz = C.exportPlan([rz]).sections;
+assert.strictEqual(pz.length, 1); assert.strictEqual(pz[0].gap, 1);
+assert.deepStrictEqual(pz[0].zoom_keys.map((k) => k.slice(0, 2)), [[0, 1], [3, 2], [6, C.zoomAt(rz, 6)]]);
+assert.ok(!("zoom_keys" in C.exportPlan([rec(1, 0, 6, 0)]).sections[0]), "a still zoom sends no keys");
+// the keys drawn straight between each other match the preview at every moment, eased moves, speed and reverse included
+for (const rev of [false, true]) for (const zoomEase of [false, true]) {
+  const c = { ...rec(1, 2, 12, 0), rev, zoomEase, zoomRamp: 0.7 };
+  C.setPoint(c, "zoom", 5, 3); C.setPoint(c, "speed", 8, 2); C.setAim(c, 0.2, 0.9, 6, true);
+  for (const q of C.exportPlan([c]).sections) {
+    const keys = q.zoom_keys || [[0, q.zoom, q.zx, q.zy]], len = (q.end - q.start) / q.speed;
+    assert.ok(keys.every((k, i) => !i || k[0] >= keys[i - 1][0]), "keys run forwards");
+    for (let t = 0; t <= len; t += len / 57) {
+      const at = keys.findIndex((k) => k[0] >= t), j = at < 0 ? keys.length - 1 : Math.max(1, at), a = keys[Math.max(0, j - 1)], b = keys[j] || a, f = b[0] > a[0] ? Math.min(1, (t - a[0]) / (b[0] - a[0])) : 0;
+      const s = rev ? q.end - t * q.speed : q.start + t * q.speed, aim = C.aimAt(c, s);
+      [C.zoomAt(c, s), aim.x, aim.y].forEach((want, i) => assert.ok(Math.abs(a[i + 1] + f * (b[i + 1] - a[i + 1]) - want) < 0.01, `rev ${rev} ease ${zoomEase} s ${s}`));
+    }
+  }
+}
+// export: a speed chart becomes steady pieces that cover the clip once, the gap only on the first
+const ra = rec(1, 0, 6, 1); C.setPoint(ra, "speed", 3, 2);
 const pa = C.exportPlan([ra]);
 assert.ok(pa.ok && pa.sections.length > 1);
 assert.strictEqual(pa.sections[0].start, 0); assert.strictEqual(pa.sections[pa.sections.length - 1].end, 6);
@@ -173,7 +193,7 @@ assert.deepStrictEqual(calls.slice(0, 2), [[1, 0, 4], [2, 0, 4]]);
 const calls2 = [];
 C.exportPlan([rec(1, 0, 4, 0, { speed: 2 })], (c, a, d) => { calls2.push([a, d]); return []; });
 assert.deepStrictEqual(calls2, [[0, 2]]);
-const rc = rec(1, 0, 6, 0); C.setPoint(rc, "zoom", 3, 2);
+const rc = rec(1, 0, 6, 0); C.setPoint(rc, "speed", 3, 2);
 const calls3 = [];
 C.exportPlan([rc], (c, a, d) => { calls3.push([a, d]); return []; });
 assert.ok(calls3.length > 1 && calls3[0][0] === 0 && calls3.every(([a], i) => i === 0 || a > calls3[i - 1][0]));
@@ -197,8 +217,8 @@ assert.ok(Math.abs(C.aimAt(ta, 3).x - 0.55) < 1e-9);                 // straight
 C.setAim(ta, 0.3, 0.3, 6.05, true);                                  // beside an old point: moves it, no new one
 assert.strictEqual(ta.auto.aim.length, 3);
 const tp = C.exportPlan([ta]);
-assert.ok(tp.sections.length > 1 && tp.sections.every((q) => q.zoom === 2 && q.zx >= 0 && q.zx <= 1));
-assert.ok(tp.sections[0].zx !== tp.sections[tp.sections.length - 1].zx || tp.sections[0].zy !== tp.sections[tp.sections.length - 1].zy);
+assert.ok(tp.sections.length === 1 && tp.sections[0].zoom_keys.every((k) => k[1] === 2 && k[2] >= 0 && k[2] <= 1));
+assert.deepStrictEqual(tp.sections[0].zoom_keys[0].slice(2), [1, 0]);
 const tz = rec(1, 0, 8, 0); C.setAim(tz, 0.1, 0.1, 0, true); C.setAim(tz, 0.9, 0.9, 8, true);
 assert.strictEqual(C.exportPlan([tz]).sections.length, 1);           // no zoom: a moving target changes nothing
 const tm = rec(1, 0, 8, 0); C.setAim(tm, 0.1, 0.1, 0, true); C.setAim(tm, 0.5, 0.5, 4, true); C.setAim(tm, 0.9, 0.9, 8, true);
@@ -302,10 +322,7 @@ console.log("dots path ok");
   C.setZoomMove(c, 0, null);
   assert.ok(Math.abs(C.zoomAt(c, 15) - 1.75) < 0.3 && C.zoomAt(c, 15) > 1.3, "0 = whole gap again (eased)");
   const q = mk(); C.setZoomMove(q, 0.4, false);
-  const cuts = C.autoPieces(q).map((p) => +p.start.toFixed(2));
-  assert.ok(cuts.includes(29.6), "export has a piece boundary where the quick move starts");
-  const steps = C.autoPieces(q).filter((p) => p.start >= 29.6 && p.end <= 30.0001).length;
-  assert.ok(steps >= 4, "the quick move is cut fine enough to look smooth");
+  assert.ok(C.zoomTimes(q, q.in, q.out).includes(29.6), "export has a zoom key where the quick move starts");
   const times = C.chartTimes(q, "zoom");
   assert.ok(times.includes(29.6) && times.includes(30), "chart samples the corners of a quick move");
   const d = { in: 0, out: 60, zoom: 1, speed: 1, auto: { zoom: [], speed: [], aim: [] } };
@@ -348,10 +365,9 @@ console.log("zoom speed ok");
   // add at a free spot, refuse on top of another
   assert.ok(C.addRegion(c, 5, 2) >= 0 || C.addRegion(c, 50, 2) >= 0);
   assert.strictEqual(C.addRegion(c, (g1.s + g1.e) / 2, 2), -1);
-  // export follows: zoom 2 in the stay, steady piece there
-  const pieces = C.autoPieces(c);
-  const inStay = pieces.find((p) => p.start <= g1.s + 0.1 && p.end >= g1.s + 0.1 && p.zoom === 2);
-  assert.ok(inStay, "an exported piece sits inside the stay at full zoom");
+  // export follows: the zoom's keys hold the stay's zoom from its start to its end
+  const move = C.zoomMove(c, { start: c.in, end: c.out, speed: 1 });
+  for (const s of [g1.s, g1.e]) assert.ok(move.some((k) => Math.abs(k[0] - (s - c.in)) < 1e-3 && k[1] === 2), "the stay is held at full zoom");
   // close regions travel straight, no dip to 1x
   const d = { id: 2, in: 0, out: 20, start: 0, speed: 1, zoom: 1, zoomRamp: 0.5 };
   d.regions = [{ s: 2, e: 4, zoom: 2, x: 0.1, y: 0.1 }, { s: 4.5, e: 6, zoom: 3, x: 0.9, y: 0.9 }];
@@ -392,6 +408,43 @@ console.log("zoom speed ok");
   const g = C.freezeAt(one, 0.1, 30);
   assert.strictEqual(one.length, 2); assert.strictEqual(g.start, 0); assert.strictEqual(one.find((c) => c.id === 1).start, 5);
   console.log("freeze frame ok");
+}
+
+// exporting a range: every kept moment shows the zoom, target, speed and fades it has in the whole project, wherever the edges fall
+{
+  const mkz = (extra) => ({ ...mk(1, 0, 20, 0), media: { isRec: true }, mediaLen: 20, zoom: 1, zoomEase: true, zoomRamp: 0.5, fadeIn: 3, fadeOut: 2, ...extra });
+  const block = mkz({ regions: [{ s: 10, e: 12, zoom: 2, x: 0.2, y: 0.8 }] });
+  C.applyRegions(block);
+  const line = mkz({ auto: { speed: [], zoom: [{ s: 0, v: 1 }, { s: 10, v: 3 }, { s: 20, v: 1 }], aim: [] } });
+  const fast = mkz({ auto: { speed: [{ s: 0, v: 1 }, { s: 20, v: 3 }], zoom: [{ s: 0, v: 1 }, { s: 10, v: 3 }, { s: 20, v: 1 }], aim: [] } });
+  for (const [name, base] of Object.entries({ block, line, fast, blockBack: { ...block, rev: true }, lineBack: { ...line, rev: true }, fastBack: { ...fast, rev: true } })) {
+    const len = C.clipLen(base);
+    for (const [a, b] of [[9.8, 12.2], [12.2, 15], [5, 9.8], [7.7, 8.2], [1, len - 1], [2, 6]]) {
+      if (b > len) continue;
+      const got = C.rangeClips([base], a, b);
+      assert.strictEqual(got.length, 1, name);
+      const c = got[0];
+      assert.ok(Math.abs(C.clipLen(c) - (b - a)) < 0.02, `${name} ${a}-${b}: length ${C.clipLen(c)}`);
+      for (let t = 0.05; t < b - a; t += 0.1) {
+        const s0 = C.toSource(base, a + t), s1 = C.toSource(c, t);
+        assert.ok(Math.abs(s0 - s1) < 0.03, `${name} ${a}-${b} @${t}: ${s0} vs ${s1}`);
+        assert.ok(Math.abs(C.zoomAt(base, s0) - C.zoomAt(c, s1)) < 0.08, `${name} zoom`);
+        assert.ok(Math.abs(C.aimAt(base, s0).x - C.aimAt(c, s1).x) < 0.03, `${name} aim`);
+      }
+      const secs = C.exportPlan(got).sections, first = secs[0], last = secs[secs.length - 1];
+      assert.ok(Math.abs(first.edit.fade_off - a) < 1e-6 && Math.abs(first.edit.fade_total - len) < 1e-6 && first.edit.fade_in === 3 && first.edit.fade_out === 2, `${name} fades`);
+      const z = (sec, at) => { const k = sec.zoom_keys; return k ? (at ? k[k.length - 1] : k[0])[1] : sec.zoom; };
+      assert.ok(Math.abs(z(first, 0) - C.zoomAt(base, C.toSource(base, a))) < 0.05, `${name} ${a}-${b} export starts at ${z(first, 0)}`);
+      assert.ok(Math.abs(z(last, 1) - C.zoomAt(base, C.toSource(base, b))) < 0.05, `${name} ${a}-${b} export ends at ${z(last, 1)}`);
+    }
+  }
+  assert.strictEqual(block.regions.length, 1, "the original keeps its blocks");
+  // a frame held while zoomed in stays zoomed in, on the same spot
+  const held = C.freezeAt([block], 11, 50);
+  assert.strictEqual(held.zoom, 2);
+  assert.deepStrictEqual(held.aim, { x: 0.2, y: 0.8 });
+  assert.strictEqual(C.exportPlan([held]).sections[0].zoom, 2);
+  console.log("range keeps moves ok");
 }
 
 // fitStartAt: items added near the end move earlier so they are not cut off
@@ -441,9 +494,6 @@ console.log("fitStartAt / everythingSilent ok");
   clip.zoom = 2;
   const o2 = C.followOffset(clip, tr, 2);
   assert.ok(Math.abs(o2.dx - 0.4) < 1e-9);
-  // a stepped piece (what the saved video does) can differ from the smooth zoom
-  const o3 = C.followOffset(clip, tr, 2, { zoom: 1, zx: 0.5, zy: 0.5 });
-  assert.ok(Math.abs(o3.dx - (0.2 - 0.0) - 0.0) < 1e-9 || true);
   // splitting gives each half its own copy
   const clips = [{ ...clip, tracks: C.cloneTracks([tr]) }];
   const [l, r] = C.split(clips, 2, 9);
@@ -1003,3 +1053,86 @@ console.log("range, dead air, markers ok");
   console.log("camera ok");
 }
 
+// quick crop: times typed and shown, edges held apart and inside the clip
+{
+  assert.deepStrictEqual([0, 9.96, 65.42, 3600].map(C.fmtCut), ["0:00.0", "0:10.0", "1:05.4", "60:00.0"]);
+  assert.deepStrictEqual(["1:05.4", " 65.4 ", "0:30", "1:02:03", "7,5"].map(C.parseCut), [65.4, 65.4, 30, 3723, 7.5]);
+  for (const bad of ["", "abc", "1:", "-3", "1:2:3:4", "1.5:00"]) assert.ok(Number.isNaN(C.parseCut(bad)), bad);
+  const cut = { start: 2, end: 8 };
+  assert.deepStrictEqual(C.moveCut(cut, "start", 5, 10), { start: 5, end: 8 });
+  assert.deepStrictEqual(C.moveCut(cut, "start", 9, 10), { start: 7.5, end: 8 });
+  assert.deepStrictEqual(C.moveCut(cut, "start", -4, 10), { start: 0, end: 8 });
+  assert.deepStrictEqual(C.moveCut(cut, "end", 1, 10), { start: 2, end: 2.5 });
+  assert.deepStrictEqual(C.moveCut(cut, "end", 99, 10), { start: 2, end: 10 });
+  console.log("quick crop ok");
+}
+
+{ // zoom blocks: each has its own way in and out, and moving one moves when the zoom happens
+  const clip = (regions, extra = {}) => { const c = { id: 1, in: 0, out: 10, start: 0, speed: 1, zoom: 1, vol: 100, media: { isRec: true, path: "r.mp4" }, regions, ...extra }; C.applyRegions(c); return c; };
+  const block = (s, e, zoom, more = {}) => ({ s, e, zoom, x: 0.5, y: 0.5, ...more });
+  const zooms = (c, ts) => ts.map((t) => +C.zoomAt(c, t).toFixed(2));
+  const c = clip([block(3, 6, 2, { tin: 1, tout: 0 })]);
+  assert.strictEqual(C.regionRamps(c, 0).in, 1); assert.strictEqual(C.regionRamps(c, 0).out, 0);
+  assert.ok(C.zoomAt(c, 2.5) > 1 && C.zoomAt(c, 2.5) < 2, "halfway there half a second before the block");
+  assert.deepStrictEqual(zooms(c, [1.9, 3.1, 5.9, 6.1]), [1, 2, 2, 1], "out 0 is a cut");
+  C.setRegion(c, 0, { s: 5, e: 8 });
+  assert.deepStrictEqual(zooms(c, [3.9, 5.1, 7.9, 8.1]), [1, 2, 2, 1], "moved block: the zoom moved with it");
+  const keys = C.exportPlan([c]).sections[0].zoom_keys;
+  assert.ok(keys.every((k) => k[0] >= 0 && k[0] <= 10));
+  assert.ok(keys.filter((k) => k[1] > 1.01).every((k) => k[0] > 4 && k[0] <= 8.01), "the saved video zooms at the moved time");
+  C.setRegion(c, 0, { tin: null, tout: null });
+  assert.ok(C.regionRamps(c, 0).out > 0, "back to the clip's own move");
+  C.setRegion(c, 0, { tin: 0 }); C.setZoomMove(c, 0.4);
+  assert.ok(c.regions[0].tin == null, "one speed for all clears the block's own");
+  console.log("zoom block transitions ok");
+}
+
+{ // everything on a clip reaches the saved video: freezes and added videos too
+  const rec = { id: 1, in: 0, out: 4, start: 0, speed: 1, zoom: 1, vol: 100, media: { isRec: true, path: "r.mp4" } };
+  const line = { zoom: [{ s: 0, v: 1 }, { s: 2, v: 2 }] };
+  const fx = (c, at, dur) => [[at, 1], [at + dur, 0]];
+  const added = { id: 2, in: 0, out: 4, start: 5, speed: 1, zoom: 1, vol: 100, fit: "fit", auto: line, look: undefined, media: { path: "x.mp4", info: { has_audio: true } } };
+  const p = C.exportPlan([rec, added], fx);
+  assert.strictEqual(p.extras.length, 1);
+  assert.strictEqual(p.extras[0].start, 1);
+  assert.ok(p.extras[0].zoom_keys.length >= 2 && p.extras[0].zoom_keys.at(-1)[1] === 2, "added video keeps its zoom line");
+  assert.ok(p.extras[0].fx.keys.length, "and its animations");
+  const sped = C.exportPlan([rec, { ...added, auto: { speed: [{ s: 0, v: 1 }, { s: 4, v: 2 }] } }]).extras;
+  assert.ok(sped.length > 1, "a speed line cuts it into steady pieces");
+  for (let i = 1; i < sped.length; i++) assert.ok(Math.abs(sped[i].start - sped[i - 1].start - sped[i - 1].dur / sped[i - 1].speed) < 1e-6, "pieces follow each other");
+  const back = C.exportPlan([rec, { ...added, auto: null, rev: true, out: 10 }]).extras;
+  assert.ok(back.every((e) => e.reverse) && back[0].offset > back.at(-1).offset, "backwards: last part first");
+  const still = { ...rec, id: 3, in: 0, out: 3, start: 4, fz: 2, freeze: true, zoom: 1.5, flipH: true };
+  const f = C.exportPlan([rec, still], fx).sections[1];
+  assert.deepStrictEqual([f.start, f.end, f.freeze, f.zoom, f.volume, f.edit.flip_h], [2, 5, true, 1.5, 0, true]);
+  assert.ok(f.fx.keys.length, "a freeze keeps its animations");
+  assert.ok(C.exportPlan([rec, { ...still, auto: line }]).sections[1].zoom_keys.length >= 2, "and a moving zoom");
+  console.log("nothing missed in export ok");
+}
+
+{ // fonts in sections, and saved text styles
+  const sets = [["Yours", [["font Mine.ttf", "Mine"]]], ["Gaming", [["Anton", "Big caption"], ["Bangers", "Comic"]]], ["Windows", [["Impact", "Meme"]]]];
+  const show = (...a) => C.fontGroups(sets, ...a).map((g) => [g.title, ...g.rows.map((r) => r[0])]);
+  assert.deepStrictEqual(show([], []), [["Yours", "font Mine.ttf"], ["Gaming", "Anton", "Bangers"], ["Windows", "Impact"]]);
+  assert.deepStrictEqual(show(["Impact"], ["Bangers", "gone"]), [["Recent", "Bangers"], ["Favourites", "Impact"], ["Yours", "font Mine.ttf"], ["Gaming", "Anton", "Bangers"]]);
+  assert.deepStrictEqual(show([], ["Anton"], " COMIC "), [["Gaming", "Bangers"]], "search also looks at what a font is for");
+  assert.deepStrictEqual(show([], [], "zzz"), []);
+  assert.deepStrictEqual(C.recentWith(["a", "b", "c", "d", "e"], "c"), ["c", "a", "b", "d", "e"]);
+  assert.deepStrictEqual(C.recentWith(["a", "b", "c", "d", "e"], "f"), ["f", "a", "b", "c", "d"]);
+
+  const st = C.textStyleOf({ font: "Anton", color: "#FFE14D", text: "hi", start: 3, x: 0.1 });
+  assert.strictEqual(st.font, "Anton"); assert.strictEqual(st.outline, false); assert.strictEqual(st.size, 0.075);
+  assert.ok(!("text" in st) && !("x" in st) && !("start" in st), "a style is only the look");
+  let list = C.putStyle([], " Mine ", st);
+  assert.deepStrictEqual(list.map((s) => s.name), ["Mine"]);
+  list = C.putStyle(C.putStyle(list, "", st), "mine", { ...st, font: "VT323" });
+  assert.deepStrictEqual(list.map((s) => [s.name, s.st.font]), [["mine", "VT323"], ["Style 2", "Anton"]], "same name replaces");
+  assert.strictEqual(C.putStyle(Array.from({ length: C.MAX_STYLES }, (_, i) => ({ name: "s" + i, st })), "one more", st), null);
+  assert.deepStrictEqual(C.readStyles(JSON.parse(JSON.stringify(list))), list, "survives being saved");
+  assert.deepStrictEqual(C.readStyles("junk"), []);
+  assert.deepStrictEqual(C.readStyles([null, { name: "x" }, { name: "ok", st: { size: "big", bg: "#112233" } }]).map((s) => [s.name, s.st.size, s.st.bg]), [["ok", 0.075, "#112233"]]);
+  const evil = 'a";position:fixed;x:"';
+  assert.deepStrictEqual(C.readStyles([{ name: "x", st: { font: evil, color: evil, outlineColor: "red;top:0", bg: "url(x)" } }])[0].st, C.textStyleOf({}), "nothing but plain names and colours gets into a button's CSS");
+  assert.strictEqual(C.readStyles([{ name: "x", st: { font: "font Bebas Neue 2.ttf", bg: "rgba(0, 0, 0, 0.6)" } }])[0].st.font, "font Bebas Neue 2.ttf");
+  console.log("fonts and text styles ok");
+}

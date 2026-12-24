@@ -734,6 +734,22 @@ html:root[data-theme="dark"][data-oled="1"] {
 .ed-reg i { position: absolute; top: 0; bottom: 0; width: 9px; background: rgba(255, 255, 255, .22); cursor: ew-resize; }
 .ed-reg i:hover { background: rgba(255, 255, 255, .5); }
 .ed-reg i.l { left: 0; } .ed-reg i.r { right: 0; }
+/* the moves in and out: a tail on each side, its outer end is the grip */
+.ed-ramp { position: absolute; top: 22px; height: 52px; box-sizing: border-box; pointer-events: none; }
+.ed-ramp::before { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--accent, #4D8DFF) 24%, transparent); clip-path: polygon(0 100%, 100% 0, 100% 100%); }
+.ed-ramp.right::before { clip-path: polygon(0 0, 100% 100%, 0 100%); }
+.ed-ramp.joined::before { clip-path: none; }
+.ed-ramp span { position: absolute; bottom: 3px; right: 5px; font-size: 10px; color: #fff; white-space: nowrap; text-shadow: 0 1px 2px #000; }
+.ed-ramp.right span { right: auto; left: 5px; }
+.ed-ramp.nolabel:not(.drag):not(:hover) span { display: none; }
+.ed-ramp.nolabel span { z-index: 3; background: #10151f; padding: 1px 4px; bottom: -17px; right: 0; }
+.ed-ramp.nolabel.right span { left: 0; }
+.ed-ramp i { position: absolute; top: 0; bottom: 0; left: 0; width: 10px; pointer-events: auto; cursor: ew-resize; background: linear-gradient(var(--accent, #4D8DFF), var(--accent, #4D8DFF)) center / 3px 22px no-repeat; }
+.ed-ramp.right i { left: auto; right: 0; }
+.ed-ramp.thin i { left: -10px; }
+.ed-ramp.right.thin i { left: auto; right: -10px; }
+.ed-ramp i:hover, .ed-ramp.drag i { background-color: rgba(255, 255, 255, .22); }
+.ed-auto-add { border-style: dashed; }
 .ed-reg-empty { position: absolute; left: 10px; top: 30px; font-size: 11px; color: var(--mu); pointer-events: none; }
 .ed-tlin .ed-auto .ed-lane-track.ed-auto-track { height: 96px; }
 .ed-tlin .ed-auto .ed-lane-name { align-self: stretch; padding-top: 6px; align-items: flex-start; }
@@ -1033,9 +1049,10 @@ input[type="checkbox"]:disabled { opacity: .4; cursor: not-allowed; transform: n
 .ed-trkover .trk-dot { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: var(--accent, #4D8DFF); border: 2px solid #fff; box-shadow: 0 0 0 2px #0A0C11, 0 2px 8px #0008; pointer-events: auto; cursor: grab; }
 .ed-trkover .trk-dot:active { cursor: grabbing; }
 .ed-trkover .trk-dot[hidden], .ed-trkover .trk-box[hidden] { display: none; }
-.ed-auto { display: flex; flex-direction: column; gap: 10px; }
-.ed-auto-head { display: flex; align-items: center; gap: 10px; }
-.ed-auto-head small, .ed-trkedit small { color: #9AA3B5; font-size: 11px; }
+.ed-hide { display: flex; flex-direction: column; gap: 10px; }
+.ed-hide-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.ed-hide .ed-empty { min-height: 0; padding: 14px; }
+.ed-hide-head small, .ed-trkedit small { color: #9AA3B5; font-size: 11px; }
 .ed-trkcard { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line-strong, #2A3040); border-radius: 6px; }
 .ed-trkcard.on { border-color: var(--accent, #4D8DFF); }
 .ed-trkcard .ed-aimrow { border: 0; padding: 0; cursor: default; grid-template-columns: 1fr auto auto; }
@@ -1195,7 +1212,15 @@ input[type="checkbox"]:disabled { opacity: .4; cursor: not-allowed; transform: n
 .ed-words { width: 100%; box-sizing: border-box; background: var(--surface, #11151E); color: var(--text, #E8ECF3); border: 1px solid var(--line-strong, #2A3245); border-radius: 6px; padding: 6px 8px; font: inherit; resize: vertical; }
 .ed-words:focus-visible { outline: 2px solid var(--accent, #4D8DFF); outline-offset: 1px; }
 .ed-fontq { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
-.ed-fonts { max-height: 168px; overflow-y: auto; }
+.ed-fonts { max-height: 240px; overflow-y: auto; }
+.ed-fontset { flex: 0 0 100%; font-size: 11px; color: var(--muted, #9AA3B5); margin-top: 4px; }
+.ed-fonthead { flex-wrap: nowrap; margin-bottom: 6px; }
+.ed-fonthead .ed-fontq { flex: 1 1 0; min-width: 0; margin: 0; }
+.ed-fonthead .btn { flex: none; }
+.ed-slider .ed-exact { width: 64px; flex: none; font-variant-numeric: tabular-nums; }
+.ed-styles .ed-stname { flex: 1 1 0; min-width: 0; }
+.ed-stchip { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ed-chips .chip:disabled { opacity: .4; cursor: default; }
 .ed-fontrow { display: inline-flex; align-items: center; gap: 2px; }
 .ed-star { background: none; border: 0; color: var(--faint, #6F7A8F); cursor: pointer; font-size: 14px; padding: 2px 4px; border-radius: 4px; }
 .ed-star:hover { color: var(--warn, #FFB547); }
@@ -1244,3 +1269,20 @@ time[data-ts] { font-variant-numeric: tabular-nums; }
 .ed-camhead { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #fff; pointer-events: none; }
 .ed-world { backface-visibility: hidden; }
 @media (prefers-reduced-motion: reduce) { .ed-finder { animation: none; } .ed-spot { animation: none; outline: 3px solid var(--accent, #4D8DFF); } }
+
+/* Fonts that come with Archy (free licences beside each file in fonts/). A one-weight font covers every weight, so "bold" never smears it. */
+@font-face { font-family: "Montserrat"; src: url("fonts/Montserrat.ttf"); font-weight: 100 900; }
+@font-face { font-family: "Anton"; src: url("fonts/Anton.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Bebas Neue"; src: url("fonts/BebasNeue.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Bangers"; src: url("fonts/Bangers.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Lilita One"; src: url("fonts/LilitaOne.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Luckiest Guy"; src: url("fonts/LuckiestGuy.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Titan One"; src: url("fonts/TitanOne.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Bungee"; src: url("fonts/Bungee.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Press Start 2P"; src: url("fonts/PressStart2P.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "VT323"; src: url("fonts/VT323.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Orbitron"; src: url("fonts/Orbitron.ttf"); font-weight: 400 900; }
+@font-face { font-family: "Audiowide"; src: url("fonts/Audiowide.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Russo One"; src: url("fonts/RussoOne.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Black Ops One"; src: url("fonts/BlackOpsOne.ttf"); font-weight: 1 1000; }
+@font-face { font-family: "Permanent Marker"; src: url("fonts/PermanentMarker.ttf"); font-weight: 1 1000; }

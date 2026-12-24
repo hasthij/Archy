@@ -27,25 +27,29 @@ pub struct TlClip {
     /// Mirror, turn and sound fade.
     #[serde(default)]
     pub edit: crate::editor::ClipEdit,
+    /// Where a steady zoom aims (fractions of the picture), or the keys of one that travels.
+    #[serde(default = "crate::editor::half")]
+    pub zx: f64,
+    #[serde(default = "crate::editor::half")]
+    pub zy: f64,
+    #[serde(default)]
+    pub zoom_keys: Vec<[f64; 4]>,
+    #[serde(default)]
+    pub look: Option<crate::editor::Look>,
+    #[serde(default)]
+    pub reverse: bool,
 }
+
+/// Slowest and fastest playback, as for the parts of the recording.
+const SPEED: std::ops::RangeInclusive<f64> = 0.1..=100.0;
 
 impl TlClip {
     fn len(&self) -> f64 {
-        (self.to - self.from) / self.speed.clamp(0.25, 4.0)
+        (self.to - self.from) / self.speed.clamp(*SPEED.start(), *SPEED.end())
     }
     fn end(&self) -> f64 {
         self.start + self.len()
     }
-}
-
-/// `atempo` chain for `speed` (each step 0.5-2).
-fn tempo(speed: f64) -> String {
-    let mut s = speed.clamp(0.25, 4.0);
-    let mut v = Vec::new();
-    while s < 0.5 { v.push("atempo=0.5".to_string()); s /= 0.5; }
-    while s > 2.0 { v.push("atempo=2".to_string()); s /= 2.0; }
-    if (s - 1.0).abs() > 1e-6 { v.push(format!("atempo={s:.4}")); }
-    v.join(",")
 }
 
 /// Scale one clip to the canvas: fit pads with black, fill crops the overflow.
@@ -73,16 +77,20 @@ pub fn timeline_filters(clips: &[TlClip], cw: u32, ch: u32, fps: u32) -> (Vec<St
     };
     for c in order {
         if c.start - at > 0.01 { gap(&mut f, &mut segs, &mut n, c.start - at); }
-        let sp = c.speed.clamp(0.25, 4.0);
-        let zoom = if c.zoom > 1.001 { format!(",crop=iw/{z:.3}:ih/{z:.3}", z = c.zoom) } else { String::new() };
+        let sp = c.speed.clamp(*SPEED.start(), *SPEED.end());
+        // The zoom comes after the fit: it covers the whole picture, bars included, like the preview.
+        let zoom = crate::editor::zoom_part(&c.zoom_keys, (c.zoom, c.zx, c.zy), cw, ch, fps);
+        let look = c.look.map(|l| l.filter()).unwrap_or_default();
         f.push(format!(
-            "[{i}:v]trim=start={a:.3}:end={b:.3},setpts=(PTS-STARTPTS)/{sp:.4}{zoom}{orient},{fit},fps={fps},setsar=1{fx}[cv{n}]",
+            "[{i}:v]trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS{orient},{fit}{rev},setpts=(PTS-STARTPTS)/{sp:.4},fps={fps}{zoom},setsar=1{look}{fx}[cv{n}]",
+            rev = if c.reverse { ",reverse" } else { "" },   // after the fit, so it holds canvas-sized frames
             i = c.input, a = c.from, b = c.to, orient = crate::editor::orient_basic(&c.edit), fit = fit_filter(&c.fit, cw, ch), fx = crate::animfx::fx_filter(&c.fx, cw, ch, fps)
         ));
         let vol = if c.mute { 0.0 } else { c.volume / 100.0 };
         if c.has_audio {
-            let t = tempo(sp);
+            let t = crate::editor::tempo_chain(sp);
             let t = if t.is_empty() { String::new() } else { format!(",{t}") };
+            let t = if c.reverse { format!(",areverse{t}") } else { t };
             f.push(format!(
                 "[{i}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS{t},aresample=48000,aformat=channel_layouts=stereo,volume={vol:.3}{fade}[ca{n}]",
                 i = c.input, a = c.from, b = c.to, fade = crate::editor::fade_filter(&c.edit)
@@ -103,7 +111,7 @@ mod tests {
     use super::*;
 
     fn clip(input: usize, from: f64, to: f64, start: f64) -> TlClip {
-        TlClip { input, from, to, start, speed: 1.0, zoom: 1.0, fit: "fit".into(), volume: 100.0, mute: false, has_audio: true, fx: Default::default(), edit: Default::default() }
+        TlClip { input, from, to, start, speed: 1.0, zoom: 1.0, fit: "fit".into(), volume: 100.0, mute: false, has_audio: true, fx: Default::default(), edit: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: Vec::new(), look: None, reverse: false }
     }
 
     #[test]

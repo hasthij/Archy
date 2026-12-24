@@ -19,6 +19,26 @@ const FONTS = [
   ["Courier New", "Typewriter"], ["Lucida Console", "Terminal"], ["Franklin Gothic Medium", "News"], ["Ink Free", "Marker"],
   ["Segoe Print", "Pen"], ["Gabriola", "Fancy"], ["Candara", "Light"], ["Constantia", "Warm"],
 ];
+/// Fonts that come with Archy (ui/fonts, @font-face in hybrid.css): [family, what it suits].
+const GAME_FONTS = [
+  ["Montserrat", "Captions"],
+  ["Anton", "Big caption"],
+  ["Bebas Neue", "Tall"],
+  ["Bangers", "Comic"],
+  ["Lilita One", "Mobile game"],
+  ["Luckiest Guy", "Cartoon"],
+  ["Titan One", "Chunky"],
+  ["Bungee", "Arcade sign"],
+  ["Press Start 2P", "Pixel"],
+  ["VT323", "Old terminal"],
+  ["Orbitron", "Sci-fi"],
+  ["Audiowide", "Racing"],
+  ["Russo One", "Esports"],
+  ["Black Ops One", "Army"],
+  ["Permanent Marker", "Marker pen"],
+];
+/// The ones drawn at a single weight: bold makes no difference to them.
+const ONE_WEIGHT = new Set(GAME_FONTS.map(([f]) => f).filter((f) => f !== "Montserrat" && f !== "Orbitron"));
 const COLORS = ["#FFFFFF", "#FFE14D", "#4D8DFF", "#FF5C5C", "#5CFF8F", "#000000"];
 const GIF_SIZES = [[320, "Small"], [480, "Medium"], [640, "Large"]];
 const TRACK_INFO = {
@@ -453,6 +473,7 @@ async function openEditor(clip, opts = {}) {
     busy: false, dirty: true, sig: "", lastT: -1, lastLabel: "", driftAt: 0, dom: {},
   };
   buildEditor(); setWave(waveMode(), true); setThumbs(thumbsOn(), true);
+  loadUserFonts();
   loadPreviewAudio();
   loadBookmarks();
   if (!localStorage.getItem("archy.editorTips2")) {
@@ -843,7 +864,7 @@ function buildEditor() {
     ["trans", "Transitions", (d.trBox = el("div")), "swap"],
     ["crop", "Crop", (d.cropBox = el("div")), "crop"],
     ["bgless", "BG-less", (d.bgBox = el("div")), "wand"],
-    ["automate", "Hide things", (d.autoBox = el("div", { class: "ed-auto" })), "eyeoff"],
+    ["automate", "Hide things", (d.autoBox = el("div", { class: "ed-hide" })), "eyeoff"],
     ["clip", "Trim & split", el("div", {}, section("Split, magnet, speed and zoom", d.secPanel)), "cut"],
   ], "media");
   d.leftBox = el("div", { class: "ed-left" }, left.bar, el("div", { class: "ed-lpanel" }, ...left.panes));
@@ -2984,6 +3005,11 @@ const fxRate = (...types) => (types.some((t) => FX_STEPPED.has(t)) ? FX_RATE_STE
 
 /// The animation / transition keys for `dur` seconds of clip `c` starting `tl0` seconds into it (the export's part).
 function clipFxKeys(c, tl0, dur) {
+  if (c.whole) {   // cut by the export range: sampled from the uncut clip on the real timeline, so nothing restarts or goes missing at the edge
+    const cut = ed.clips;
+    ed.clips = ed.wholeClips;
+    try { return clipFxKeys(c.whole, tl0 + c.wholeAt, dur); } finally { ed.clips = cut; }
+  }
   const len = Clips.clipLen(c), an = anOf(c), by = Clips.byStart(ed.clips), next = by[by.indexOf(c) + 1];
   const wins = []; // [from, to] in seconds into the clip where something moves
   if (hasAnim(c)) {
@@ -3568,12 +3594,15 @@ function renderTools() {
   const d = ed.dom;
   if (!d.txtBox) return;
   const it = selectedItem();
-  d.txtBox.replaceChildren(
-    el("div", { class: "ed-grid" }, TEXT_PRESETS.map(([label, st]) => tryOn(el("button", {
-      class: "ed-pre", style: `font-family:"${st.font}";color:${st.color}${st.outline ? `;-webkit-text-stroke:1px ${st.outlineColor || "#000"}` : ""}${st.bg ? `;background:${st.bg}` : ""}${st.italic ? ";font-style:italic" : ""}${st.bold === false ? ";font-weight:400" : ""}${st.shadow ? ";text-shadow:1px 1px 3px #000" : ""}${st.spacing ? `;letter-spacing:${Math.min(3, st.spacing * 10)}px` : ""}`, text: "Aa Text",
+  const saved = myStyles();
+  const styleGrid = (list, mine) => el("div", { class: "ed-grid" }, list.map(([label, st]) => tryOn(el("button", {
+      class: "ed-pre", style: styleCss(st), text: mine ? label : "Aa Text",
       title: `Add ${label} text at the playhead. Hover to see it on this frame.`, "aria-label": `Add ${label} text`,
     }), () => ({ id: -1, kind: "text", lane: 0, start: ed.t, end: ed.t + 3, text: "Your text", font: "Impact", size: 0.075, color: "#FFFFFF", outline: true, x: 0.5, y: 0.85, ...st, name: label }),
-    () => { addText(0); const t = selectedItem(); if (t) Object.assign(t, st); ed.dirty = true; renderProps(); }))),
+    () => { addText(0); const t = selectedItem(); if (t) Object.assign(t, st); ed.dirty = true; renderProps(); })));
+  d.txtBox.replaceChildren(
+    ...(saved.length ? [el("b", { text: "My styles" }), styleGrid(saved.map((s) => [s.name, s.st]), true), el("b", { text: "Ready-made" })] : []),
+    styleGrid(TEXT_PRESETS, false),
     el("p", { class: "ed-note", text: "Hover a style to see it on the picture. Click to put it on the video at the playhead. Change the words, size and rotation in Selected." }),
     previewToggle());
   const pick = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
@@ -4270,10 +4299,25 @@ const autoVal = (key, y) => {
 const svgNode = (tag, attrs = {}) => { const n = document.createElementNS(SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
 const autoText = (key, v) => (key === "speed" ? `${(+v).toFixed(2)}×` : `${(+v).toFixed(2)}× zoom`);
 
-function autoHead(key) {
+/// The zoom changed: redraw the preview even when the playhead stands still.
+function zoomTouched() { ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; }
+
+/// A new 2 s zoom block at the playhead; `redo` redraws the caller's view.
+function addZoomBlock(c, redo) {
+  if (ed.t < c.start || ed.t > Clips.clipEnd(c)) { toast("Move the playhead onto this clip first"); return; }
+  snap();
+  const i = Clips.addRegion(c, Clips.toSource(c, ed.t), 2);
+  if (i < 0) { ed.undo.pop(); toast("No room here. Move the playhead to a gap between regions"); return; }
+  ed.regSel = i; zoomTouched(); redo();
+}
+
+function autoHead(key, c) {
   const tab = (k, label) => el("button", { class: "ed-auto-tab" + (k === key ? " on" : ""), text: label, "aria-pressed": String(k === key), title: `Chart the clip's ${label.toLowerCase()} over time`, onclick: () => { ed.autoKey = k; renderLanes(); } });
+  // A clip whose zoom was drawn with points keeps its points; every other clip can get blocks.
+  const canBlock = key === "zoom" && c && (Clips.hasRegions(c) || !(c.auto?.zoom?.length || c.auto?.aim?.length));
+  const addBlock = canBlock ? el("button", { class: "ed-auto-tab ed-auto-add", text: "+ Zoom block", title: "Zoom in for 2 seconds at the playhead. Drag the block to change when, and its In and Out tails to change how fast", onclick: () => addZoomBlock(c, clipsChanged) }) : null;
   return el("div", { class: "ed-lane-name ed-auto-head", title: "Click the line to add a point, drag a point to move it, double-click it to remove it" },
-    el("span", { text: "Chart" }), tab("zoom", "Zoom"), tab("speed", "Speed"));
+    el("span", { text: "Chart" }), tab("zoom", "Zoom"), tab("speed", "Speed"), addBlock);
 }
 
 /// The Aim X·Y chart: two lines over the clip, X (left to right) and Y (top to bottom) of the zoom target, from 0% to 100%.
@@ -4355,63 +4399,107 @@ function chartDotAt(e) {
 }
 
 /// The Zoom row of a clip that has zoom regions: one block per stay, like clips. Drag a block to move it, drag its ends to make the stay
-/// shorter or longer (the zoom moves in just before it and out just after). The faint line behind shows the zoom that results.
+/// shorter or longer. The tail on each side is the move in or out: drag its outer end to make that move slower or faster (nothing = a hard cut).
+/// The faint line behind shows the zoom that results.
+const RAMP_SNAP = 0.05, RAMP_GRIP = 10, RAMP_LABEL_MIN = 46;   // seconds under which a move becomes a cut; px of the drag grip; px a label needs
+const rampText = (v) => (v > 0 ? `${v.toFixed(2).replace(/0$/, "")}s` : "cut");
 function regionsRow(c) {
   const lane = el("div", { class: "ed-reg-lane", style: `width:${Math.max(1, Math.round(axisLen() * ed.pps))}px` });
   const at = (s) => Clips.toTimeline(c, s) * ed.pps;
   const svg = svgNode("svg", { class: "ed-auto-svg", width: Math.max(1, Math.round(axisLen() * ed.pps)), height: AUTO_H });
-  const blocks = c.regions.map((g, i) => {
-    const b = el("div", { class: "ed-reg", tabindex: "0", "data-i": String(i), title: "Drag to move · drag the ends to make it shorter or longer · double-click to remove" },
-      el("i", { class: "l", "data-edge": "l" }), el("b"), el("small"), el("i", { class: "r", "data-edge": "r" }));
-    return b;
-  });
+  const back = !!c.rev;                       // a reversed clip plays the block from its end: left and right swap, and so do In and Out
+  const blocks = c.regions.map((g, i) => el("div", { class: "ed-reg", tabindex: "0", role: "group", "data-i": String(i), title: "Drag to move · drag the ends to make it shorter or longer · arrow keys nudge · double-click or Delete to remove" },
+    el("i", { class: "l", "data-edge": back ? "e" : "s" }), el("b"), el("small"), el("i", { class: "r", "data-edge": back ? "s" : "e" })));
+  // [move in, move out] of each region in media order
+  const ramps = c.regions.map((g, i) => ["in", "out"].map((k) => {
+    const said = (k === "in") !== back ? "In" : "Out";
+    return el("div", { class: `ed-ramp ${said.toLowerCase()}`, "data-i": String(i), "data-ramp": k, "data-said": said }, el("span"), el("i", { "data-ramp": k }));
+  }));
   const layout = () => {
-    const x0 = at(c.in), x1 = at(c.out), kids = [svgNode("rect", { class: "ed-auto-clip", x: x0, y: 0, width: Math.max(1, x1 - x0), height: AUTO_H })];
+    const x0 = at(c.in), x1 = at(c.out), kids = [svgNode("rect", { class: "ed-auto-clip", x: Math.min(x0, x1), y: 0, width: Math.max(1, Math.abs(x1 - x0)), height: AUTO_H })];
     const line = [];
     for (const s of Clips.chartTimes(c, "zoom")) line.push(`${at(s).toFixed(1)},${autoY("zoom", Clips.zoomAt(c, s)).toFixed(1)}`);
     kids.push(svgNode("polyline", { class: "ed-auto-line", points: line.join(" ") }));
     svg.replaceChildren(...kids);
     blocks.forEach((b, i) => {
-      const g = c.regions[i], l = at(g.s), w = Math.max(10, at(g.e) - l);
-      b.style.left = `${l}px`; b.style.width = `${w}px`;
+      const g = c.regions[i], xs = at(g.s), xe = at(g.e), r = Clips.regionRamps(c, i);
+      b.style.left = `${Math.min(xs, xe)}px`; b.style.width = `${Math.max(10, Math.abs(xe - xs))}px`;
       b.classList.toggle("on", i === Math.min(ed.regSel ?? 0, c.regions.length - 1));
       b.querySelector("b").textContent = `Zoom ${Math.round(g.zoom * 100)}%`;
       b.querySelector("small").textContent = `${fmt(g.s - c.in)} · stays ${(g.e - g.s).toFixed(1)}s`;
+      ramps[i].forEach((n, k) => {
+        const len = k ? r.out : r.in, edge = k ? xe : xs, far = at(k ? g.e + len : g.s - len), w = Math.abs(far - edge);
+        const joined = k ? r.joinOut : r.joinIn, said = n.getAttribute("data-said");
+        n.hidden = k ? r.joinOut || r.maxOut < RAMP_SNAP : r.maxIn < RAMP_SNAP;      // a shared move belongs to the later block
+        n.classList.toggle("right", far > edge || (far === edge && (k === 1) !== back));
+        n.classList.toggle("joined", joined);
+        n.style.left = `${Math.min(far, edge)}px`; n.style.width = `${w}px`;
+        n.classList.toggle("thin", w < RAMP_GRIP * 2);
+        n.classList.toggle("nolabel", w < RAMP_LABEL_MIN);
+        n.querySelector("span").textContent = `${joined ? "Move" : said} ${rampText(len)}`;
+        n.title = joined ? `Moves straight from one zoom to the next in ${rampText(len)}. Drag the end to change how long that takes` : `Zoom ${said.toLowerCase()}: ${len > 0 ? `takes ${rampText(len)}` : "a hard cut"}. Drag the end to make it slower or faster`;
+      });
     });
   };
-  lane.append(svg, ...blocks);
+  lane.append(svg, ...ramps.flat(), ...blocks);
   const place = (e, base) => Clips.toSource(base, (e.clientX - lane.getBoundingClientRect().left) / ed.pps);
   lane.addEventListener("pointerdown", (e) => {
-    const blk = e.target.closest?.(".ed-reg");
-    if (e.button !== 0 || !blk) return;
+    const blk = e.target.closest?.(".ed-reg"), grip = e.target.getAttribute?.("data-ramp") && e.target.closest(".ed-ramp");
+    if (e.button !== 0 || !(blk || grip)) return;
     e.preventDefault(); e.stopPropagation();
-    const i = Number(blk.getAttribute("data-i")), edge = e.target.getAttribute?.("data-edge");
-    if (dotDoubleTap(`${c.id}:reg:${i}`)) return dropRegion(i);
+    const i = Number((blk || grip).getAttribute("data-i")), edge = blk && e.target.getAttribute?.("data-edge"), side = grip && grip.getAttribute("data-ramp");
+    if (blk && dotDoubleTap(`${c.id}:reg:${i}`)) return dropRegion(i);
     snap();
-    const base = { ...c, auto: Clips.cloneAuto(c.auto) }, from = place(e, base), g = c.regions[i], orig = { s: g.s, e: g.e };
+    const base = { ...c, auto: Clips.cloneAuto(c.auto) }, from = place(e, base), g = c.regions[i], orig = { s: g.s, e: g.e, ...Clips.regionRamps(c, i) };
     ed.regSel = i;
     lane.setPointerCapture(e.pointerId);
+    grip?.classList.add("drag");
     let moved = false;
     const move = (ev) => {
       const dt = place(ev, base) - from;
       if (!moved && Math.abs(dt) * ed.pps < 3) return;
       moved = true;
-      Clips.setRegion(c, i, edge === "l" ? { s: orig.s + dt } : edge === "r" ? { e: orig.e + dt } : { s: orig.s + dt, e: orig.e + dt });
-      ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = "";
+      if (side) {
+        const to = clamp(side === "in" ? orig.in - dt : orig.out + dt, 0, side === "in" ? orig.maxIn : orig.maxOut), v = to < RAMP_SNAP ? 0 : Math.round(to * 100) / 100;
+        Clips.setRegion(c, i, side === "in" ? { tin: v } : { tout: v });
+      } else Clips.setRegion(c, i, edge ? { [edge]: orig[edge] + dt } : { s: orig.s + dt, e: orig.e + dt });
+      zoomTouched();
       layout();
     };
     const up = () => {
-      lane.removeEventListener("pointermove", move); lane.removeEventListener("pointerup", up);
+      lane.removeEventListener("pointermove", move); lane.removeEventListener("pointerup", up); lane.removeEventListener("pointercancel", up);
       if (!moved) ed.undo.pop();                                 // a plain click only selects: no undo step
       ed.aimSig = ""; clipsChanged();
     };
-    lane.addEventListener("pointermove", move); lane.addEventListener("pointerup", up);
+    lane.addEventListener("pointermove", move); lane.addEventListener("pointerup", up); lane.addEventListener("pointercancel", up);
   });
-  const dropRegion = (i) => { snap(); Clips.removeRegion(c, i); ed.regSel = 0; ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; clipsChanged(); };
+  // Keyboard on a focused block: arrows nudge it (Shift = a second), Delete removes it.
+  let nudged = false;
+  lane.addEventListener("keydown", (e) => {
+    const blk = e.target.closest?.(".ed-reg");
+    if (!blk || e.ctrlKey || e.altKey || e.metaKey) return;
+    const i = Number(blk.getAttribute("data-i")), g = c.regions[i], dir = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+    if (!dir && e.key !== "Delete" && e.key !== "Backspace") return;
+    e.preventDefault(); e.stopPropagation();
+    if (!dir) return dropRegion(i);
+    if (!nudged) { snap(); nudged = true; }
+    const by = dir * (back ? -1 : 1) * (e.shiftKey ? 1 : 0.1);
+    ed.regSel = i;
+    Clips.setRegion(c, i, { s: g.s + by, e: g.e + by });
+    zoomTouched(); layout();
+  });
+  lane.addEventListener("keyup", (e) => {
+    if (!nudged || !e.key.startsWith("Arrow")) return;
+    nudged = false;
+    const i = ed.regSel;
+    clipsChanged();
+    document.querySelector(`.ed-reg[data-i="${i}"]`)?.focus();
+  });
+  const dropRegion = (i) => { snap(); Clips.removeRegion(c, i); ed.regSel = 0; zoomTouched(); clipsChanged(); };
   layout();
   const track = el("div", { class: "ed-lane-track ed-auto-track" }, lane,
-    el("div", { class: "ed-auto-note", text: "Drag a block to move it · drag its ends to shorten or lengthen the zoom · double-click to remove" }));
-  return el("div", { class: "ed-tl ed-auto" }, autoHead("zoom"), track);
+    el("div", { class: "ed-auto-note", text: "Drag a block to change when it zooms · drag its ends to change how long it stays · drag the In and Out tails to change how fast it gets there" }));
+  return el("div", { class: "ed-tl ed-auto" }, autoHead("zoom", c), track);
 }
 
 /// The chart row for one clip: a line you click to add points to, drag to change, double-click to remove.
@@ -4453,7 +4541,7 @@ function autoRow(c, forced) {
     let i = hit != null ? Number(hit) : Clips.setPoint(c, key, q.s, q.v);
     svg.setPointerCapture(e.pointerId);
     draw();
-    const move = (ev) => { const m = place(ev, base); i = Clips.setPoint(c, key, m.s, m.v, i); ed.dirty = true; draw(); };
+    const move = (ev) => { const m = place(ev, base); i = Clips.setPoint(c, key, m.s, m.v, i); zoomTouched(); draw(); };
     const up = () => { svg.removeEventListener("pointermove", move); svg.removeEventListener("pointerup", up); clipsChanged(); };
     svg.addEventListener("pointermove", move); svg.addEventListener("pointerup", up);
   });
@@ -4461,8 +4549,8 @@ function autoRow(c, forced) {
   const drop = (e) => { const hit = chartDotAt(e); if (hit != null) { e.preventDefault(); dropAt(hit); } };
   svg.addEventListener("dblclick", drop); svg.addEventListener("contextmenu", drop);
   draw();
-  const head = autoHead(shown);
-  const note = el("div", { class: "ed-auto-note", text: "Click the line to add a point · drag to move · double-click a point to remove. The saved video follows the line in short steps." });
+  const head = autoHead(shown, c);
+  const note = el("div", { class: "ed-auto-note", text: "Click the line to add a point · drag to move · double-click a point to remove. The saved video follows the line smoothly." });
   return el("div", { class: "ed-tl ed-auto" }, head, el("div", { class: "ed-lane-track ed-auto-track" }, svg, note));
 }
 
@@ -4554,7 +4642,7 @@ function renderLanes() {
   const kept = clipById(ed.chartId);
   const hasLines = (x) => x && (Clips.hasRegions(x) || x.auto?.zoom?.length || x.auto?.aim?.length || x.auto?.speed?.length);
   const chartClip = picked || (hasLines(kept) ? kept : null);
-  if (chartClip && chartClip.media.isRec) {
+  if (chartClip) {
     // Two charts: Zoom (with the aim X·Y lines of a moving zoom right under it) and Speed.
     if (ed.autoKey === "speed") rows.push(autoRow(chartClip, "speed"));
     else rows.push(autoRow(chartClip, "zoom"), ...(!Clips.hasRegions(chartClip) && chartClip.auto?.aim?.length ? [autoRow(chartClip, "aim")] : []));
@@ -5541,28 +5629,130 @@ function chipGroup(label, options, current, pick) {
     }, text)));
 }
 
+// ---------- your own fonts and text styles ----------
+/// Fonts the user added: [{ file, name, weight, variable }], copies kept by the app (src/fonts.rs). `file` is also the family name they are drawn with.
+let userFonts = [];
+let userFontsReady = null;
+const BOLD_FROM = 600;                                           // a font this heavy is not thickened again by "Bold"
+const isUserFont = (family) => /^font .+\.(ttf|otf)$/i.test(family);
+async function loadUserFont(f) {
+  const face = new FontFace(f.file, await invoke("fonts_read", { file: f.file }), { weight: f.variable || f.weight >= BOLD_FROM ? "1 1000" : "400" });
+  await face.load();
+  document.fonts.add(face);
+  f.face = face;
+}
+/// Loads the added fonts, once per run. One that will not load is left out of the list.
+function loadUserFonts() {
+  return (userFontsReady ??= (async () => {
+    const all = await invoke("fonts_list");
+    const got = await Promise.allSettled(all.map(loadUserFont));
+    userFonts = all.filter((_, i) => got[i].status === "fulfilled");
+    if (ed) { ed.dirty = true; ed.lastT = -1; if (userFonts.length) renderProps(); }
+  })().catch((e) => { userFontsReady = null; toast(`Couldn't load your fonts: ${e?.message || e}`); }));
+}
+/// Waits until every font the texts use can be drawn, so nothing is saved in a stand-in font.
+async function fontsReady(items) {
+  await loadUserFonts();
+  const texts = items.filter((it) => it.kind === "text");
+  await Promise.all(texts.map((it) => document.fonts.load(textFont(it, 100), it.text || "A").catch(() => {})));
+}
+document.fonts.addEventListener("loadingdone", () => { if (ed) { ed.dirty = true; ed.lastT = -1; } });
+
+async function addFonts(files) {
+  const added = [], failed = [];
+  for (const file of files) {
+    let f = null;
+    try {
+      f = await invoke("fonts_add", await file.arrayBuffer(), { headers: { "x-name": encodeURIComponent(file.name) } });
+      if (!userFonts.some((x) => x.file === f.file)) {
+        await loadUserFont(f);
+        userFonts = [...userFonts, f].sort((a, b) => a.name.localeCompare(b.name));
+      }
+      added.push(f);
+    } catch (e) {
+      // Saved but the window cannot draw it: do not keep it.
+      if (f) await invoke("fonts_remove", { file: f.file }).catch(() => {});
+      failed.push(f ? `${file.name}: this font is damaged and can't be used` : `${file.name}: ${e?.message || e}`);
+    }
+  }
+  const done = !added.length ? [] : [added.length === 1 ? `Added ${added[0].name}` : `Added ${added.length} fonts`];
+  if (added.length || failed.length) toast([...done, ...failed].join(". "));   // one message: a second would cover the first
+  return added;
+}
+async function removeFont(f) {
+  if (ed && (ed.items.some((it) => it.font === f.file) || ed.cap.spk.some((sp) => sp.font === f.file))) { toast(`${f.name} is used in this edit. Give those texts another font first`); return false; }
+  try { await invoke("fonts_remove", { file: f.file }); } catch (e) { toast(String(e)); return false; }
+  document.fonts.delete(f.face);
+  userFonts = userFonts.filter((x) => x !== f);
+  return true;
+}
+
+const STYLES_KEY = "archy.editor.textStyles";
+const myStyles = () => { try { return Clips.readStyles(JSON.parse(localStorage.getItem(STYLES_KEY))); } catch { return []; } };
+const keepStyles = (list) => localStorage.setItem(STYLES_KEY, JSON.stringify(list));
+/// How a text style looks on a button.
+const styleCss = (st) => `font-family:"${st.font}";color:${st.color}${st.outline ? `;-webkit-text-stroke:1px ${st.outlineColor || "#000"}` : ""}${st.bg ? `;background:${st.bg}` : ""}${st.italic ? ";font-style:italic" : ""}${st.bold === false ? ";font-weight:400" : ""}${st.shadow ? ";text-shadow:1px 1px 3px #000" : ""}${st.spacing ? `;letter-spacing:${Math.min(3, st.spacing * 10)}px` : ""}`;
+/// "My styles" for the selected text: put a saved look on it, save its look, remove one.
+function stylesRow(it) {
+  const list = myStyles();
+  const name = el("input", { class: "ed-num ed-stname", maxlength: "24", placeholder: "Name this style", "aria-label": "Name for the new style" });
+  const save = () => {
+    const next = Clips.putStyle(myStyles(), name.value, Clips.textStyleOf(it));
+    if (!next) { toast(`You have ${Clips.MAX_STYLES} styles already. Remove one first`); return; }
+    keepStyles(next); toast("Style saved. It is also in the Text tab"); renderTools(); renderProps();
+  };
+  name.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") save(); });
+  return el("div", { class: "ed-styles" },
+    el("div", { class: "t2", text: "My styles" }),
+    list.length ? el("div", { class: "chips ed-chips", role: "group", "aria-label": "My styles" }, list.map((s) => el("span", { class: "ed-fontrow" },
+      el("button", { class: "chip ed-stchip", style: styleCss(s.st), title: `Give this text the look "${s.name}"`, text: s.name,
+        onclick: () => { snap(); Object.assign(it, s.st); if (it.cap) it.own = true; ed.dirty = true; renderProps(); } }),
+      el("button", { class: "ed-star", "aria-label": `Remove style ${s.name}`, title: "Remove this style", text: "×",
+        onclick: () => { keepStyles(myStyles().filter((x) => x.name !== s.name)); renderTools(); renderProps(); } }))))
+      : el("p", { class: "ed-note", text: "Save this text's font, size, colours and outline, then use them again on any clip." }),
+    el("div", { class: "ed-row" }, name, el("button", { class: "btn", text: "Save style", onclick: save })));
+}
+
 /// Fonts you starred (kept on this PC): they sit first in every font list.
 const FAV_FONTS_KEY = "archy.editor.favFonts";
 const favFonts = () => { try { const v = JSON.parse(localStorage.getItem(FAV_FONTS_KEY)); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
-let fontQuery = "";
-/// Font chips with a search box and a star on each: starred fonts come first, the rest keep a fixed order.
+const RECENT_FONTS_KEY = "archy.editor.recentFonts";
+const recentFonts = () => { try { const v = JSON.parse(localStorage.getItem(RECENT_FONTS_KEY)); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
+let fontQuery = "", fontScroll = 0;
+/// Every font by name, drawn in itself: search, stars, the recent ones, and your own font files.
 function fontPicker(current, pick) {
   const list = el("div", { class: "chips ed-chips ed-fonts", role: "group", "aria-label": "Font" });
-  const fill = () => {
-    const rows = Clips.fontList(FONTS, favFonts(), fontQuery);
-    list.replaceChildren(...(rows.length ? rows.map(([f, label]) => {
-      const starred = favFonts().includes(f);
+  list.addEventListener("scroll", () => { fontScroll = list.scrollTop; });
+  const fill = (now = current) => {
+    current = now;
+    const favs = favFonts(), groups = Clips.fontGroups([["Your fonts", userFonts.map((u) => [u.file, u.name])], ["Gaming and captions", GAME_FONTS], ["Windows", FONTS]], favs, recentFonts(), fontQuery);
+    const row = ([f, label]) => {
+      const starred = favs.includes(f), mine = userFonts.find((u) => u.file === f), shown = mine ? mine.name : f;
       return el("span", { class: "ed-fontrow" },
-        el("button", { class: "chip", "aria-pressed": String(f === current), style: `font-family:"${f}"`, onclick: () => { pick(f); ed.dirty = true; renderProps(); } }, label),
-        el("button", { class: "ed-star" + (starred ? " on" : ""), "aria-pressed": String(starred), "aria-label": `${starred ? "Unstar" : "Star"} ${f}`, title: starred ? "Remove from favourites" : "Keep near the top",
-          onclick: () => { const now = favFonts(); localStorage.setItem(FAV_FONTS_KEY, JSON.stringify(starred ? now.filter((x) => x !== f) : [...now, f])); fill(); } }, starred ? "★" : "☆"));
-    }) : [el("p", { class: "ed-note", text: "No font matches that." })]));
+        el("button", { class: "chip", "aria-pressed": String(f === current), style: `font-family:"${f}"`, title: mine ? "Your font" : label,
+          onclick: () => { snap(); localStorage.setItem(RECENT_FONTS_KEY, JSON.stringify(Clips.recentWith(recentFonts(), f))); pick(f); ed.dirty = true; fill(f); renderProps(); } }, shown),
+        el("button", { class: "ed-star" + (starred ? " on" : ""), "aria-pressed": String(starred), "aria-label": `${starred ? "Unstar" : "Star"} ${shown}`, title: starred ? "Remove from favourites" : "Keep near the top",
+          onclick: () => { const now = favFonts(); localStorage.setItem(FAV_FONTS_KEY, JSON.stringify(starred ? now.filter((x) => x !== f) : [...now, f])); fill(); } }, starred ? "★" : "☆"),
+        ...(mine ? [el("button", { class: "ed-star", "aria-label": `Remove ${shown}`, title: "Remove this font from Archy", text: "×", onclick: (e) => {
+          const b = e.currentTarget;
+          if (b.textContent === "×") { b.textContent = "Remove?"; b.addEventListener("blur", () => { b.textContent = "×"; }, { once: true }); return; }
+          removeFont(mine).then((gone) => { if (gone) fill(); });
+        } })] : []));
+    };
+    list.replaceChildren(...(groups.length ? groups.flatMap((g) => [el("div", { class: "ed-fontset", text: g.title }), ...g.rows.map(row)]) : [el("p", { class: "ed-note", text: "No font matches that." })]));
   };
   const q = el("input", { class: "ed-num ed-fontq", type: "search", placeholder: "Search fonts", "aria-label": "Search fonts", value: fontQuery });
   q.addEventListener("keydown", (e) => e.stopPropagation());
   q.addEventListener("input", () => { fontQuery = q.value; fill(); });
   fill();
-  return el("div", { class: "ed-fontpick" }, q, list);
+  const at = fontScroll;
+  requestAnimationFrame(() => { list.scrollTop = at; });          // stays where it was when the panel is drawn again
+  const file = el("input", { type: "file", accept: ".ttf,.otf", multiple: true, hidden: true });
+  file.addEventListener("change", async () => { const picked = [...file.files]; file.value = ""; if ((await addFonts(picked)).length && ed) { fontScroll = 0; list.scrollTop = 0; fill(); } });
+  const lost = isUserFont(current) && !userFonts.some((u) => u.file === current);
+  return el("div", { class: "ed-fontpick" },
+    el("div", { class: "ed-row ed-fonthead" }, q, el("button", { class: "btn", text: "Add font", title: "Use your own .ttf or .otf font. Archy keeps a copy on this PC.", onclick: () => file.click() }), file),
+    lost ? el("p", { class: "ed-note", text: "This text's font isn't on this PC, so a plain one is shown. Pick another or add the font again." }) : null, list);
 }
 
 /// A checkbox that writes through `set`.
@@ -5571,6 +5761,14 @@ function checkBox(label, value, set) {
   b.checked = value;
   b.addEventListener("change", () => { set(b.checked); ed.dirty = true; });
   return el("label", { class: "ed-check" }, b, label);
+}
+
+/// "Bold" for a text; greyed out for a font that has only one weight.
+function boldBox(it) {
+  const box = checkBox("Bold", it.bold !== false, (v) => { it.bold = v; });
+  const mine = userFonts.find((u) => u.file === it.font);
+  if (ONE_WEIGHT.has(it.font) || (mine && !mine.variable && mine.weight >= BOLD_FROM)) { box.querySelector("input").disabled = true; box.title = "This font only comes in one thickness"; }
+  return box;
 }
 
 /// Swatches plus a free colour picker. `none` adds a "no colour" swatch (for the background box).
@@ -5608,10 +5806,22 @@ function timeInputs(it) {
       el("button", { class: "btn", text: "Whole clip", onclick: () => { it.start = 0; it.end = ed.total; changed(); } })));
 }
 
-function sizeSlider(label, value, min, max, set) {
-  const range = el("input", { type: "range", min: String(min), max: String(max), step: "1", value: String(Math.round(value)), "aria-label": label });
-  range.addEventListener("input", () => { set(Number(range.value)); ed.dirty = true; });
-  return el("div", { class: "ed-slider ed-row" }, el("span", { text: label }), range);
+/// A slider with a box to type the exact number in. `most` = the largest number the box takes when that is more than the slider reaches.
+function sizeSlider(label, value, min, max, set, most = max) {
+  const tidy = (v) => String(Math.round(v * 10) / 10);
+  const range = el("input", { type: "range", min: String(min), max: String(max), step: "0.5", value: String(value), "aria-label": label });
+  const box = el("input", { type: "number", class: "ed-num ed-exact", min: String(min), max: String(most), step: "0.5", value: tidy(value), "aria-label": `${label}: exact number`, title: `Type an exact number (${min} to ${most})` });
+  let last = value;
+  range.addEventListener("pointerdown", () => snap());   // one undo step per drag
+  range.addEventListener("input", () => { last = Number(range.value); box.value = tidy(last); set(last); ed.dirty = true; });
+  box.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") box.blur(); });
+  box.addEventListener("change", () => {
+    const v = box.value.trim() === "" ? NaN : Number(box.value);
+    if (!Number.isFinite(v)) { box.value = tidy(last); return; }   // not a number: back to what it was
+    snap();
+    last = clamp(v, min, most); box.value = tidy(last); range.value = String(last); set(last); ed.dirty = true;
+  });
+  return el("div", { class: "ed-slider ed-row" }, el("span", { text: label }), range, box);
 }
 
 /// Slider with a number readout; `set` gets the value.
@@ -5689,26 +5899,26 @@ const ZERO_OFF = Object.freeze({ dx: 0, dy: 0 });
 const BOX_MIN = 0.02;                                    // smallest box (share of the picture) the tracker gets
 const TRK_EASE_LABEL = { linear: "Straight", in: "Ease in", out: "Ease out", inout: "Smooth", hold: "Jump" };
 /// How far (fractions of the picture) a glued item has moved at timeline time t.
-function followOff(it, t, stepped) {
+function followOff(it, t) {
   if (!it.trk) return ZERO_OFF;
   const c = Clips.clipAt(ed.clips, t, ed.selClip);
   if (!c || c.freeze) return ZERO_OFF;
   const s = Clips.toSource(c, clamp(t, c.start, Clips.clipEnd(c)));
-  // The saved video zooms in steady pieces, so the glued item follows those, not the smooth preview.
-  const piece = stepped && (Clips.hasAuto(c, "zoom") || Clips.hasAuto(c, "aim")) ? Clips.pieceAt(Clips.autoPieces(c), s) : undefined;
-  return Clips.followFor(c, it.trk, s, piece);
+  return Clips.followFor(c, it.trk, s);
+}
+/// Timeline times in [from, to] where the clips' zoom turns, so a glued item is sampled there and keeps up with a quick zoom.
+function zoomTurns(from, to) {
+  return ed.clips.filter((c) => !c.freeze && (Clips.hasAuto(c, "zoom") || Clips.hasAuto(c, "aim")))
+    .flatMap((c) => Clips.zoomTimes(c, c.in, c.out).map((s) => Clips.toTimeline(c, s))).filter((t) => t > from && t < to);
 }
 /// Share of the picture height to the width, as the saved video has it (a y move in the keys is a share of the width).
 const exportAspect = () => { const g = ed.dom && ed.dom.stage; return g && g.clientWidth ? g.clientHeight / g.clientWidth : 0.5625; };
 /// A glued video's path for the export: [seconds, x shift, y shift] sampled while it shows (empty when it stays put).
 function glideOf(it) {
   if (!it.trk || !followMoves(it)) return [];
-  const len = it.end - it.start, step = Math.max(1 / FX_RATE, len / FX_MAX_KEYS), out = [];
-  for (let u = 0; u < len + step; u += step) {
-    const t = it.start + Math.min(u, len), o = followOff(it, t, true);
-    out.push([+t.toFixed(4), o.dx, o.dy]);
-  }
-  return out;
+  const len = it.end - it.start, step = Math.max(1 / FX_RATE, len / FX_MAX_KEYS), times = new Set(zoomTurns(it.start, it.end));
+  for (let u = 0; u < len + step; u += step) times.add(it.start + Math.min(u, len));
+  return [...times].sort((a, b) => a - b).map((t) => { const o = followOff(it, t); return [+t.toFixed(4), o.dx, o.dy]; });
 }
 /// Does the track of this item move it at all while it shows?
 function followMoves(it) {
@@ -6222,8 +6432,8 @@ function renderAutomate() {
   const box = ed.dom.autoBox;
   if (!box) return;
   const covers = ed.items.filter((it) => it.kind === "cover").sort((a, b) => a.start - b.start);
-  const head = el("div", { class: "ed-auto-head" }, el("small", { text: "Add a cover-up at the playhead:" }));
-  const adders = el("div", { class: "ed-auto-head" }, ...COVER_MODES.map(([mode, label, tip]) => el("button", { class: "btn primary", text: `+ ${label}`, title: tip, onclick: () => addCover(mode) })));
+  const head = el("div", { class: "ed-hide-head" }, el("small", { text: "Add a cover-up at the playhead:" }));
+  const adders = el("div", { class: "ed-hide-head" }, ...COVER_MODES.map(([mode, label, tip]) => el("button", { class: "btn primary", text: `+ ${label}`, title: tip, onclick: () => addCover(mode) })));
   const cards = covers.map((it) => {
     const f = itemTrack(it), on = ed.selected === it.id;
     const how = !f ? "Stays where you put it" : f.tr.manual && !(f.tr.pts || []).length ? `Moves with keyframes (${(f.tr.fix || []).length})` : `Follows ${f.tr.name}`;
@@ -6415,9 +6625,9 @@ function zoomMoveSpeed(c, redo) {
   range.addEventListener("change", () => { snapped = false; redo(); });
   const chips = (Clips.hasRegions(c) ? REGION_PICKS : MOVE_PICKS).map(([label, v]) => el("button", { class: "chip" + (Math.abs((secs || (Clips.hasRegions(c) ? 0.5 : 0)) - v) < 0.01 ? " on" : ""), text: label, title: v ? `Each zoom move takes ${v} s` : "Each move takes all the time between two stops (slowest)", onclick: () => { snapped = false; apply(v); snapped = false; redo(); } }));
   return el("div", { class: "ed-aimwrap" },
-    el("div", { class: "ed-stopzoom" }, el("span", { text: Clips.hasRegions(c) ? "Move in/out" : "Zoom speed" }), range, out, el("div", { class: "chips ed-chips" }, chips)),
+    el("div", { class: "ed-stopzoom" }, el("span", { text: Clips.hasRegions(c) ? "All moves" : "Zoom speed" }), range, out, el("div", { class: "chips ed-chips" }, chips)),
     checkBox("Ease in and out (starts and stops gently)", !!c.zoomEase, (v) => { snap(); Clips.setZoomMove(c, null, v); if (Clips.hasRegions(c)) Clips.applyRegions(c); ed.dirty = true; ed.lastT = -1; ed.fxKey = ""; ed.aimSig = ""; redo(); }),
-    el("p", { class: "ed-note", text: Clips.hasRegions(c) ? "How long the zoom takes to move in before a region and out after it. Shorter = snappier. How long it stays is set by the block on the timeline." : "How long each zoom takes to get to the next stop, however far apart they are. A stop is where the zoom has arrived, so the move happens just before it and then holds. Shorter = snappier; Whole gap = slow glide the entire way." }));
+    el("p", { class: "ed-note", text: Clips.hasRegions(c) ? "All moves sets every zoom in and out of this clip to one length at once. Shorter = snappier." : "How long each zoom takes to get to the next stop, however far apart they are. A stop is where the zoom has arrived, so the move happens just before it and then holds. Shorter = snappier; Whole gap = slow glide the entire way." }));
 }
 
 /// How close the picture is at one stop: a slider and quick sizes, saved as a point on the Zoom line.
@@ -6458,6 +6668,18 @@ function regionsPanel(c) {
   const stay = el("input", { type: "range", min: String(Clips.REGION_MIN * 10), max: String(Math.max(Clips.REGION_MIN * 10 + 1, Math.floor(room * 10))), step: "1", value: String(Math.round((g.e - g.s) * 10)), "aria-label": "How long this zoom stays" });
   stay.addEventListener("input", () => { edit({ e: g.s + Number(stay.value) / 10 }); stayOut.textContent = `${(g.e - g.s).toFixed(1)}s`; });
   stay.addEventListener("change", done);
+  // How long this one region takes to zoom in and out. 0 is a hard cut.
+  const rampRow = (k) => {
+    const len = Clips.regionRamps(c, sel), back = !!c.rev, said = (k === "in") !== back ? "in" : "out", joined = k === "in" ? len.joinIn : len.joinOut, max = k === "in" ? len.maxIn : len.maxOut;
+    const key = k === "in" ? "tin" : "tout", read = () => Clips.regionRamps(c, sel)[k];
+    const out = el("span", { class: "ed-vol", text: rampText(read()) });
+    const range = el("input", { type: "range", min: "0", max: String(Math.max(5, Math.floor(max * 100))), step: "5", value: String(Math.round(read() * 100)), "aria-label": `How long zoom ${said} takes`, title: joined ? "This region joins its neighbour, so the picture moves straight across" : `0 = a hard cut` });
+    range.disabled = max < RAMP_SNAP;
+    range.addEventListener("input", () => { edit({ [key]: Number(range.value) / 100 }); out.textContent = rampText(read()); });
+    range.addEventListener("change", done);
+    const chips = [["Cut", 0], ...REGION_PICKS].map(([label, v]) => el("button", { class: "chip" + (!joined && Math.abs(read() - v) < 0.01 ? " on" : ""), text: label, disabled: v > max + 1e-6 ? "" : undefined, title: v ? `Zoom ${said} takes ${v} s` : `Zoom ${said} at once`, onclick: () => { snapped = false; edit({ [key]: v }); done(); } }));
+    return el("div", { class: "ed-stopzoom" }, el("span", { text: `Zoom ${said} takes` }), range, out, el("div", { class: "chips ed-chips" }, chips));
+  };
   const zOut = el("span", { class: "ed-vol", text: pct(g.zoom) });
   const zr = el("input", { type: "range", min: "100", max: String(Clips.ZOOM_MAX * 100), step: "5", value: String(Math.round(g.zoom * 100)), "aria-label": "Zoom of this region" });
   zr.addEventListener("input", () => { edit({ zoom: Number(zr.value) / 100 }); zOut.textContent = pct(g.zoom); });
@@ -6465,20 +6687,15 @@ function regionsPanel(c) {
   const zChips = [150, 200, 300].map((v) => el("button", { class: "chip", text: `${v}%`, onclick: () => { snapped = false; edit({ zoom: v / 100 }); done(); } }));
   return el("div", { class: "ed-aimwrap" },
     el("p", { class: "ed-note" }, el("b", { text: "Zoom regions" })),
-    el("p", { class: "ed-note", text: "Each block on the Zoom row is how long the zoom stays. Drag a block to move it, drag its ends to make it shorter or longer, like a clip. The zoom moves in just before it and out just after." }),
+    el("p", { class: "ed-note", text: "Each block on the Zoom row is how long the zoom stays. Drag a block to move it, drag its ends to make it shorter or longer, like a clip. The tails on each side are the zoom in and the zoom out: drag their ends to make them slower or faster." }),
     el("div", { class: "ed-row" }, eye),
     list,
     el("div", { class: "ed-stopzoom" }, el("span", { text: `Region ${sel + 1} stays` }), stay, stayOut),
     el("div", { class: "ed-stopzoom" }, el("span", { text: `Region ${sel + 1} zoom` }), zr, zOut, el("div", { class: "chips ed-chips" }, zChips)),
+    ...(c.rev ? ["out", "in"] : ["in", "out"]).map(rampRow),
     zoomMoveSpeed(c, redo),
     el("div", { class: "ed-row" },
-      el("button", { class: "btn", text: "+ Add region at playhead", title: "A new 2 s region where the playhead is, if there is room", onclick: () => {
-        if (ed.t < c.start || ed.t > Clips.clipEnd(c)) { toast("Move the playhead onto this clip first"); return; }
-        snap();
-        const i = Clips.addRegion(c, Clips.toSource(c, ed.t), 2);
-        if (i < 0) { ed.undo.pop(); toast("No room here. Move the playhead to a gap between regions"); return; }
-        ed.regSel = i; redo();
-      } }),
+      el("button", { class: "btn", text: "+ Add region at playhead", title: "A new 2 s region where the playhead is, if there is room", onclick: () => addZoomBlock(c, redo) }),
       el("button", { class: "btn", text: "Redraw zoom regions", title: "Pick the zoom amount and click new dots in order, replacing these regions", onclick: () => startDraw(c) }),
       el("button", { class: "btn danger", text: "Remove all", title: "Back to no zoom regions", onclick: () => { snap(); Clips.clearRegions(c); ed.regSel = 0; redo(); } })));
 }
@@ -6824,11 +7041,12 @@ function renderProps() {
       ...(it.cap ? [chipGroup("Who says this", [...ed.cap.spk.map((sp, i) => [i, sp.name, ""]), [ed.cap.spk.length, "New person", ""]], it.speaker, (v) => {
         snap(); it.speaker = v; it.moved = false; styleCaption(it); ed.dirty = true; renderLanes(); renderCaptions(); renderProps();
       })] : []),
+      stylesRow(it),
       fontPicker(it.font, (v) => (it.font = v)),
-      sizeSlider("Size", it.size * 100, 2, 30, (v) => (it.size = v / 100)),
+      sizeSlider("Size", it.size * 100, 2, 30, (v) => (it.size = v / 100), 100),
       colorRow("Text colour", it.color, (v) => { it.color = v; }, false),
       el("div", { class: "ed-row" },
-        checkBox("Bold", it.bold !== false, (v) => { it.bold = v; }),
+        boldBox(it),
         checkBox("Italic", !!it.italic, (v) => { it.italic = v; }),
         checkBox("Shadow", !!it.shadow, (v) => { it.shadow = v; }),
         ...(it.cap ? [checkBox("Keep this line's own look", !!it.own, (v) => { it.own = v; if (!v) styleCaption(it); })] : []),
@@ -7414,7 +7632,7 @@ function audioFxPanel() {
 function untouched() {
   const sound = ed.main === 100 && !ed.mmute && !sourcesTouched() && !ed.clips.some((c) => c.src) && (ed.ev >= 0 || ed.sep.every((v, i) => v === 100 && !ed.mute[i]));
   const c = ed.clips[0];
-  const plain = ed.clips.length === 1 && !Clips.hasOrient(c) && !Clips.hasFade(c) && c.media.isRec && c.in < 0.05 && c.out > ed.info.duration - 0.05 && c.speed === 1 && c.zoom === 1 && !c.auto?.speed && !c.auto?.zoom && !c.mute && (c.vol ?? 100) === 100 && !hasAnim(c) && !c.kf?.length && !Clips.hasLook(c);
+  const plain = ed.clips.length === 1 && !c.rev && !c.freeze && !Clips.hasOrient(c) && !Clips.hasFade(c) && c.media.isRec && c.in < 0.05 && c.out > ed.info.duration - 0.05 && c.speed === 1 && c.zoom === 1 && !c.auto?.speed && !c.auto?.zoom && !c.mute && (c.vol ?? 100) === 100 && !hasAnim(c) && !c.kf?.length && !Clips.hasLook(c);
   return !ed.range && !Clips.camSamples(ed.cam, 0, ed.total, camAspect()).length && !audioFxOn() && !ed.censor.on && ed.formats.length === 1 && ed.format === "mp4" && ed.aspect === "original" && plain && !ed.items.length && sound;
 }
 
@@ -7428,6 +7646,9 @@ function overlayImage(it) {
 
 /// Most pictures one typed-out text may split into (one per letter shown).
 const TYPE_MAX_PARTS = 90;
+
+/// The part of item `it` that lands inside the exported video, as seconds into the item.
+const visibleSpan = (it) => ({ lo: Math.max(0, -it.start), hi: Math.min(it.end, ed.total) - it.start });
 
 /// The export overlay(s) for one text / picture: one still, moved by its animation keys; a typed-out text is
 /// a still per run of letters shown, each moved the same way.
@@ -7448,12 +7669,13 @@ function itemFxKeys(it, from, to) {
     times.add(+hi.toFixed(4)); times.add(+Math.max(from, lo - 1e-3).toFixed(4));
   }
   if (!times.size) return [];
+  if (moves) for (const t of zoomTurns(it.start + from, it.start + to)) times.add(+(t - it.start).toFixed(4));
   if (keyed) for (const k of it.kf) if (k.t > from && k.t < to) times.add(+k.t.toFixed(4));   // sample exactly on every key so a sharp one is not rounded off
   times.add(+from.toFixed(4)); times.add(+to.toFixed(4));
   const hw = exportAspect();
   return [...times].sort((p, q) => p - q).map((lt) => {
     const a = an ? animState(an, lt, len, 1) : { ...NO_STATE };
-    if (moves) { const o = followOff(it, it.start + lt, true); a.tx += o.dx; a.ty += o.dy * hw; }
+    if (moves) { const o = followOff(it, it.start + lt); a.tx += o.dx; a.ty += o.dy * hw; }
     if (keyed) applyKeyLook(a, it, lt);
     return fxRow(+(it.start + lt - Math.max(0, it.start + from)).toFixed(4), a, { ...NO_STATE, cut: [0, 0, 0, 0], circ: 9, dia: 9, blinds: 0 });
   });
@@ -7461,9 +7683,11 @@ function itemFxKeys(it, from, to) {
 
 function overlayParts(it) {
   const len = it.end - it.start, an = hasAnim(it) ? anOf(it) : null;
-  const keysFor = (from, to) => itemFxKeys(it, from, to);
-  const part = (from, to, frac, hlw) => {
-    const keys = keysFor(from, to), shown = { ...it, ...(frac == null ? {} : { _frac: frac }), ...(hlw == null ? {} : { _hlw: hlw }) };
+  const { lo, hi } = visibleSpan(it);
+  const part = (a, b, frac, hlw) => {
+    const from = Math.max(a, lo), to = Math.min(b, hi);
+    if (to - from < 1e-3) return null;   // outside the exported range
+    const keys = itemFxKeys(it, from, to), shown = { ...it, ...(frac == null ? {} : { _frac: frac }), ...(hlw == null ? {} : { _hlw: hlw }) };
     return { png: overlayImage(shown), start: it.start + from, end: it.start + to, ...(keys.length ? { fx: { keys, pivot: [it.x, it.y] } } : {}) };
   };
   const typed = it.kind === "text" && an && (an.in === "type" || an.out === "type");
@@ -7493,11 +7717,11 @@ function withRange(fn) {
   if (!r) return fn();
   const keep = { clips: ed.clips, items: ed.items, total: ed.total };
   try {
+    ed.wholeClips = keep.clips;
     ed.clips = Clips.rangeClips(ed.clips, r.a, r.b);
-    ed.items = ed.items.filter((it) => it.end > r.a && it.start < r.b).map((it) => {
-      const cut = Math.max(0, r.a - it.start);   // an item already running when the range starts joins part-way in
-      return { ...it, start: it.start + cut - r.a, offset: (it.offset || 0) + cut, end: Math.min(it.end, r.b) - r.a };
-    });
+    // An item the range cuts keeps its own times (so it can start before 0 or end after the total): its animations and keyframes stay
+    // where they were, and visibleSpan() picks the part that shows.
+    ed.items = ed.items.filter((it) => it.end > r.a && it.start < r.b).map((it) => ({ ...it, start: it.start - r.a, end: it.end - r.a }));
     ed.total = r.b - r.a;
     return fn();
   } finally { Object.assign(ed, keep); }
@@ -7508,16 +7732,16 @@ function buildTracks(mine) {
   const used = drawOrder().filter((it) => it.end > 0 && it.start < mine.total);
   const stack = drawOrder();
   const rankOf = (it) => stack.indexOf(it);
-  const overlays = used.filter((it) => it.kind === "image" || (it.kind === "text" && it.text.trim())).flatMap((it) => overlayParts(it).map((p) => ({ ...p, rank: rankOf(it) })));
+  const overlays = used.filter((it) => it.kind === "image" || (it.kind === "text" && it.text.trim())).flatMap((it) => overlayParts(it).filter(Boolean).map((p) => ({ ...p, rank: rankOf(it) })));
   const sounds = ed.items.filter((it) => it.kind === "audio" && it.end > 0 && it.start < mine.total);
-  const media = [...used.filter((it) => it.kind === "video"), ...sounds].map((it) => ({
-    kind: it.kind, path: it.media.info.path, start: it.start, end: it.end, offset: it.offset || 0,
+  const media = [...used.filter((it) => it.kind === "video"), ...sounds].map((it) => ({ it, ...visibleSpan(it) })).map(({ it, lo, hi }) => ({
+    kind: it.kind, path: it.media.info.path, start: it.start + lo, end: it.start + hi, offset: (it.offset || 0) + lo,
     x: it.x ?? 0.5, y: it.y ?? 0.5, w: it.w ?? 0.1, aspect: it.aspect ?? 1,
     volume: effectiveVolume(it), has_audio: it.media.info.has_audio, rank: it.kind === "video" ? rankOf(it) : 0, opacity: it.opacity ?? null,
     glide: it.kind === "video" ? glideOf(it) : [],
     vol_keys: (it.vk || []).map((k) => [k.t, k.v / 100]),
     mask: it.kind === "video" && it.mask ? it.mask : null,
-    fx: it.kind === "video" ? { keys: itemFxKeys(it, 0, it.end - it.start) } : { keys: [] } }));
+    fx: it.kind === "video" ? { keys: itemFxKeys(it, lo, hi) } : { keys: [] } }));
   const censors = used.filter((it) => it.kind === "cover").map((it) => ({
     mode: it.mode, start: Math.max(0, it.start), end: Math.min(mine.total, it.end), x: it.x, y: it.y, w: it.w, h: it.h, amount: it.amount ?? 0.6, glide: glideOf(it) }));
   return { overlays, media, censors };
@@ -7561,6 +7785,7 @@ async function runExport(toClipboard) {
   } catch {}
   try { unlistenNotice = await tauri.event.listen("export-notice", (e) => toast(String(e.payload))); } catch {}
   try {
+    await fontsReady(mine.items);
     const built = withRange(() => buildTracks(mine));
     const { overlays, media, censors } = built;
     const names = { gif: "GIF", mp3: "MP3", mp4: "Video" };

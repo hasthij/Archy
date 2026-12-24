@@ -769,6 +769,31 @@ input[type="color"] { width: 32px; height: 32px; padding: 0; border: 1px solid v
 .app-opt span { font: 12px var(--mono); color: var(--muted); }
 .game-find { width: 100%; margin: 0 0 6px; box-sizing: border-box; }
 
+.crop-box { width: min(720px, 100%); }
+.crop-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crop-stage { display: grid; place-items: center; margin-top: 8px; border-radius: 10px; overflow: hidden; background: #000; }
+.crop-video { display: block; width: 100%; height: min(38vh, 360px); object-fit: contain; cursor: pointer; }
+.crop-strip { position: relative; height: 48px; margin: 12px 12px 4px; border-radius: 6px; background: var(--thumb); cursor: pointer; touch-action: none; user-select: none; }
+.crop-pics { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; border-radius: 6px; pointer-events: none; }
+.crop-shade { position: absolute; top: 0; bottom: 0; background: var(--overlay); pointer-events: none; }
+.crop-shade.l { left: 0; border-radius: 6px 0 0 6px; }
+.crop-shade.r { right: 0; border-radius: 0 6px 6px 0; }
+.crop-keep { position: absolute; top: 0; bottom: 0; border: solid var(--accent); border-width: 2px 0; pointer-events: none; }
+.crop-head { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--text); pointer-events: none; }
+.crop-h { position: absolute; top: 0; bottom: 0; width: 12px; background: var(--accent); cursor: ew-resize; }
+.crop-h.start { margin-left: -12px; border-radius: 6px 0 0 6px; }
+.crop-h.end { border-radius: 0 6px 6px 0; }
+.crop-h::before { content: ""; position: absolute; inset: 0 -4px; }
+.crop-h::after { content: ""; position: absolute; left: 5px; top: 16px; bottom: 16px; width: 2px; border-radius: 1px; background: var(--on-accent); }
+.crop-h:hover { filter: brightness(1.15); }
+.crop-h:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.crop-h[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+.crop-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.crop-play { min-width: 92px; }
+.crop-len { font-variant-numeric: tabular-nums; }
+.crop-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.crop-t { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+.crop-t:nth-of-type(2) { margin-left: auto; }
 .cmp-box { width: min(460px, 100%); }
 .cmp-box input[type="range"] { width: 100%; margin: 12px 0 8px; }
 .cmp-row { display: flex; align-items: center; gap: 8px; }

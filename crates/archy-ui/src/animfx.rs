@@ -115,6 +115,22 @@ fn prepared(fx: &Fx) -> Vec<Key> {
     keys
 }
 
+/// Filters (comma first) for a zoom that travels: `[seconds, zoom, x, y]` keys, scaling about (x, y) worked out for every frame,
+/// the same as the preview. The picture is brought to `cw` x `ch` first.
+pub fn zoom_filter(keys: &[[f64; 4]], cw: u32, ch: u32, fps: u32) -> String {
+    let at = format!("((on-1)/{fps})"); // perspective counts its first frame as 1
+    let line = |i: usize| line_expr(&keys.iter().map(|k| (k[0], k[i])).collect::<Vec<_>>(), &at);
+    let (zoom, x, y) = (line(1), line(2), line(3));
+    // A corner at `end` (0 or 1) of a side: aim * side * (1 - zoom) + end * side * zoom.
+    let corner = |aim: &str, side: u32, end: u32| format!("st(0,{zoom});{side}*({aim}*(1-ld(0))+{end}*ld(0))");
+    let sides: Vec<String> = [(0, 0), (1, 0), (0, 1), (1, 1)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(h, v))| format!("x{i}='{}':y{i}='{}'", corner(&x, cw, h), corner(&y, ch, v)))
+        .collect();
+    format!(",fps={fps},scale={cw}:{ch},format=yuv420p,perspective={}:sense=destination:eval=frame:interpolation=linear", sides.join(":"))
+}
+
 /// The `perspective=...` filter that moves, scales, skews and turns the picture about `pivot`.
 fn geometry(keys: &[Key], cw: u32, ch: u32, fps: u32, pivot: [f64; 2]) -> String {
     let pt = format!("(on/{fps})");

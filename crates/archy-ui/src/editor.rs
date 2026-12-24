@@ -1076,7 +1076,7 @@ pub struct Extra {
     #[serde(default)]
     pub offset: f64,
     pub dur: f64,
-    /// Seconds after the edited clip ends (a gap in between is black + silence).
+    /// Seconds after the end of the edited recording (gaps in between are black + silence).
     pub start: f64,
     /// "fit" (black bars) or "fill" (crop to cover).
     #[serde(default)]
@@ -1087,29 +1087,65 @@ pub struct Extra {
     /// How the picture is animated over the part (start/end animation, loop, transition).
     #[serde(default)]
     pub fx: crate::animfx::Fx,
-    /// Mirror, turn and sound fades (the fade covers the whole added video).
+    /// Mirror, turn and sound fades (no `fade_total`: the fade covers this part alone).
     #[serde(default)]
     pub edit: ClipEdit,
+    #[serde(default = "one")]
+    pub speed: f64,
+    /// Steady zoom and its aim; `zoom_keys` instead when it travels (same shape as a section's).
+    #[serde(default = "one")]
+    pub zoom: f64,
+    #[serde(default = "half")]
+    pub zx: f64,
+    #[serde(default = "half")]
+    pub zy: f64,
+    #[serde(default)]
+    pub zoom_keys: Vec<[f64; 4]>,
+    #[serde(default)]
+    pub look: Option<Look>,
+    /// Play this part backwards (at most `MAX_REVERSE` seconds of source).
+    #[serde(default)]
+    pub reverse: bool,
 }
 
-/// The extras as timeline clips (their ffmpeg inputs start at `first_input`, in order).
+/// Shortest piece of an added video (a fast speed line can cut very short ones).
+const MIN_EXTRA: f64 = 0.04;
+
+/// How an extra's file is opened: already at the part used, so a video cut into many pieces is not decoded from its start for each.
+fn extra_input_args(e: &Extra) -> Vec<String> {
+    let secs = e.dur.max(MIN_EXTRA) + 0.5; // a little more than the part, `trim` cuts it exactly
+    vec!["-ss".into(), format!("{:.3}", e.offset.max(0.0)), "-t".into(), format!("{secs:.3}")]
+}
+
+/// The extras as timeline clips (their ffmpeg inputs, opened with `extra_input_args`, start at `first_input`, in order).
 fn extras_as_clips(extras: &[Extra], first_input: usize) -> Vec<crate::timeline::TlClip> {
     extras
         .iter()
         .enumerate()
-        .map(|(i, e)| crate::timeline::TlClip {
+        .map(|(i, e)| {
+            let dur = e.dur.max(MIN_EXTRA);
+            let dur = if e.reverse { dur.min(MAX_REVERSE) } else { dur };
+            let speed = e.speed.clamp(0.1, 100.0);
+            let whole = e.edit.fade_total <= 0.0;
+            crate::timeline::TlClip {
             input: first_input + i,
-            from: e.offset.max(0.0),
-            to: e.offset.max(0.0) + e.dur.max(0.1),
+            from: 0.0,
+            to: dur,
             start: e.start.max(0.0),
-            speed: 1.0,
-            zoom: 1.0,
+            speed,
+            zoom: e.zoom.clamp(1.0, 4.0),
+            zx: e.zx.clamp(0.0, 1.0),
+            zy: e.zy.clamp(0.0, 1.0),
+            zoom_keys: shifted_zoom(&e.zoom_keys, 0.0),
+            look: e.look,
+            reverse: e.reverse,
             fit: e.fit.clone(),
             volume: e.volume.clamp(0.0, 200.0),
             mute: e.volume <= 0.0,
             has_audio: e.has_audio,
             fx: e.fx.clone(),
-            edit: ClipEdit { fade_off: 0.0, fade_total: e.dur.max(0.1), ..e.edit.clone() },
+            edit: if whole { ClipEdit { fade_off: 0.0, fade_total: dur / speed, ..e.edit.clone() } } else { e.edit.clone() },
+            }
         })
         .collect()
 }
@@ -1202,6 +1238,10 @@ pub struct Section {
     pub zx: f64,
     #[serde(default = "half")]
     pub zy: f64,
+    /// A zoom that travels over this part: `[output seconds from the part's start, zoom, x, y]`, straight between keys.
+    /// Empty: the steady `zoom`, `zx`, `zy` above.
+    #[serde(default)]
+    pub zoom_keys: Vec<[f64; 4]>,
     /// Brightness, contrast, saturation and hue of the picture (None: unchanged).
     #[serde(default)]
     pub look: Option<Look>,
@@ -1283,7 +1323,7 @@ const MAX_FREEZE: f64 = 60.0;
 const MAX_REVERSE: f64 = 8.0;
 
 fn unit_volume() -> f64 { 1.0 }
-fn half() -> f64 { 0.5 }
+pub(crate) fn half() -> f64 { 0.5 }
 fn one() -> f64 { 1.0 }
 
 /// Picture look in the same terms as CSS filters: 1 = unchanged, hue in degrees.
@@ -1305,7 +1345,7 @@ pub struct Look {
 impl Look {
     /// FFmpeg filters for this look (empty when nothing changes), each meant to follow a `,`.
     /// Brightness multiplies and contrast pivots on mid-grey, like the CSS `brightness()` / `contrast()` the preview uses.
-    fn filter(&self) -> String {
+    pub(crate) fn filter(&self) -> String {
         let (b, c, s, h) = (self.bri.clamp(0.0, 2.0), self.con.clamp(0.0, 2.0), self.sat.clamp(0.0, 3.0), self.hue.clamp(-180.0, 180.0));
         let mut f = String::new();
         if (b - 1.0).abs() > 1e-3 {
@@ -1330,8 +1370,20 @@ impl Look {
     }
 }
 
+/// The zoom of one part, to follow a `,`-less filter: travelling when it has `keys`, else the steady `(zoom, x, y)`; empty when there is none.
+pub(crate) fn zoom_part(keys: &[[f64; 4]], (zoom, zx, zy): (f64, f64, f64), cw: u32, ch: u32, fps: u32) -> String {
+    if !keys.is_empty() {
+        crate::animfx::zoom_filter(keys, cw, ch, fps)
+    } else if zoom > 1.001 {
+        // Scaling about (zx, zy) keeps that point where it is: the window slides toward it as the zoom grows.
+        format!(",crop=iw/{zoom:.3}:ih/{zoom:.3}:(iw-ow)*{zx:.4}:(ih-oh)*{zy:.4},scale={cw}:{ch}")
+    } else {
+        String::new()
+    }
+}
+
 /// `atempo` steps for `speed` (each step must be 0.5-2): 0.25 = two halvings.
-fn tempo_chain(speed: f64) -> String {
+pub(crate) fn tempo_chain(speed: f64) -> String {
     let mut s = speed.clamp(0.1, 100.0);
     let mut steps = Vec::new();
     while s < 0.5 {
@@ -1348,6 +1400,14 @@ fn tempo_chain(speed: f64) -> String {
     steps.join(",")
 }
 
+/// Zoom keys moved `by` seconds earlier, with bad numbers dropped and the values kept in range.
+fn shifted_zoom(keys: &[[f64; 4]], by: f64) -> Vec<[f64; 4]> {
+    keys.iter()
+        .filter(|k| k.iter().all(|v| v.is_finite()))
+        .map(|k| [k[0] - by, k[1].clamp(1.0, 4.0), k[2].clamp(0.0, 1.0), k[3].clamp(0.0, 1.0)])
+        .collect()
+}
+
 /// Sections relative to the trimmed start, inside it, non-empty. `None` when
 /// they change nothing (one section, the whole range, normal speed and zoom).
 fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
@@ -1360,16 +1420,20 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
             let end = if c.freeze { start + (c.end - c.start).clamp(0.0, MAX_FREEZE) } else { (c.end - req.start).clamp(0.0, length) };
             let reverse = c.reverse && !c.freeze;
             let end = if reverse { end.min(start + MAX_REVERSE) } else { end };
+            let speed = if c.freeze { 1.0 } else { c.speed.clamp(0.1, 100.0) };
+            // Cutting off the side that plays first moves the zoom's keys earlier by as much.
+            let cut = if reverse { c.end - req.start - end } else { start - (c.start - req.start) };
             Section {
             start,
             end,
-            speed: if c.freeze { 1.0 } else { c.speed.clamp(0.1, 100.0) },
+            speed,
             zoom: c.zoom.clamp(1.0, 4.0),
             volume: c.volume.clamp(0.0, 2.0),
             gap: c.gap.clamp(0.0, 3600.0),
             fx: c.fx.clone(),
             zx: c.zx.clamp(0.0, 1.0),
             zy: c.zy.clamp(0.0, 1.0),
+            zoom_keys: shifted_zoom(&c.zoom_keys, if c.freeze { 0.0 } else { cut / speed }),
             look: c.look,
             freeze: c.freeze,
             reverse,
@@ -1392,6 +1456,7 @@ fn kept_sections(req: &ExportRequest, length: f64) -> Option<Vec<Section>> {
         && v[0].end > length - 0.05
         && (v[0].speed - 1.0).abs() < 1e-6
         && (v[0].zoom - 1.0).abs() < 1e-6
+        && v[0].zoom_keys.is_empty()
         && (v[0].volume - 1.0).abs() < 1e-6
         && v[0].gap < 0.05
         && v[0].fx.keys.is_empty()
@@ -1482,12 +1547,7 @@ fn section_filters_with(sections: &[Section], video: &str, audio: Option<&str>, 
                 joined.push_str(&format!("[ga{i}]"));
             }
         }
-        let zoom = if c.zoom > 1.001 {
-            // Scaling about (zx, zy) keeps that point where it is: the window slides toward it as the zoom grows.
-            format!(",crop=iw/{z:.3}:ih/{z:.3}:(iw-ow)*{zx:.4}:(ih-oh)*{zy:.4},scale={cw}:{ch}", z = c.zoom, zx = c.zx, zy = c.zy)
-        } else {
-            String::new()
-        };
+        let zoom = zoom_part(&c.zoom_keys, (c.zoom, c.zx, c.zy), cw, ch, fps);
         let look = c.look.map(|l| l.filter()).unwrap_or_default();
         let orient = orient_filter(&c.edit, cw, ch);
         if c.freeze {
@@ -1981,7 +2041,7 @@ pub fn export_with_notice(src: &Path, req: &ExportRequest, progress: &dyn Fn(f64
             if !inside {
                 return Err("a video added to the timeline couldn't be found; add it again".into());
             }
-            inputs.push((Vec::new(), short_name(&work, inputs.len(), &path)));
+            inputs.push((extra_input_args(e), short_name(&work, inputs.len(), &path)));
         }
         let fps = info(src)?.fps.round().clamp(1.0, 120.0) as u32;
         let first = inputs.len() - req.extras.len() + 1; // +1: the clip itself is input 0
@@ -2173,6 +2233,130 @@ fn rate_args(enc: &str, bps: u64) -> Vec<String> {
     a
 }
 
+/// One re-encode of a clip into a new file with every sound track kept (compress and quick crop).
+/// `graph` must leave the picture in `[vout]` and the tracks in `[a0]`, `[a1]`...
+struct CopyJob<'a> {
+    src: &'a Path,
+    /// Start and length in seconds, None for the whole clip.
+    range: Option<(f64, f64)>,
+    graph: &'a str,
+    tracks: usize,
+    /// Length of the result, for the progress.
+    dur: f64,
+    /// AAC bitrate of the first track and of each other one.
+    audio_rates: [&'a str; 2],
+    partial: &'a Path,
+}
+
+impl CopyJob<'_> {
+    /// Runs ffmpeg, trying the encoder that worked last time first. Leaves no partial file behind when it fails.
+    fn run(&self, video_args: &dyn Fn(&str) -> Vec<String>, progress: &dyn Fn(f64)) -> Result<(), String> {
+        let known = *ENCODER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_error = String::new();
+        for enc in known.into_iter().chain(ENCODERS.iter().copied().filter(|e| Some(*e) != known)) {
+            let mut cmd = tool("ffmpeg.exe")?;
+            cmd.args(["-y", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+            if let Some((start, len)) = self.range {
+                cmd.args(["-ss", &format!("{start:.3}"), "-t", &format!("{len:.3}")]);
+            }
+            cmd.arg("-i").arg(self.src).args(["-filter_complex", self.graph, "-map", "[vout]"]);
+            for t in 0..self.tracks {
+                cmd.args(["-map", &format!("[a{t}]")]);
+            }
+            cmd.args(["-c:v", codec_of(enc)]).args(video_args(enc));
+            for t in 0..self.tracks {
+                cmd.args([format!("-c:a:{t}"), "aac".into(), format!("-b:a:{t}"), self.audio_rates[t.min(1)].into()]);
+            }
+            cmd.args(["-movflags", "+faststart"]).arg(self.partial).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
+            tie_to_archy(&child);
+            let stderr = child.stderr.take();
+            let errors = std::thread::spawn(move || {
+                let mut s = String::new();
+                if let Some(mut e) = stderr {
+                    let _ = e.read_to_string(&mut s);
+                }
+                s
+            });
+            let mut cancelled = false;
+            if let Some(stdout) = child.stdout.take() {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if CANCEL.swap(false, Ordering::AcqRel) {
+                        cancelled = true;
+                        let _ = child.kill();
+                    }
+                    if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
+                        progress((us / 1e6 / self.dur).clamp(0.0, 1.0));
+                    }
+                }
+            }
+            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            let err = errors.join().unwrap_or_default();
+            if ok && !cancelled {
+                *ENCODER.lock().unwrap_or_else(|e| e.into_inner()) = Some(enc);
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(self.partial);
+            if cancelled {
+                return Err("cancelled".into());
+            }
+            last_error = err.lines().last().unwrap_or("unknown error").to_string();
+        }
+        Err(last_error)
+    }
+}
+
+/// Shortest piece quick crop will save, in seconds.
+const MIN_CUT: f64 = 0.5;
+
+/// The part to keep, held inside the clip; an error in plain words when it is too short or nonsense.
+fn cut_range(start: f64, end: f64, duration: f64) -> Result<(f64, f64), String> {
+    if !start.is_finite() || !end.is_finite() {
+        return Err("pick where the clip should start and end".into());
+    }
+    let (start, end) = (start.clamp(0.0, duration), end.clamp(0.0, duration));
+    if end - start < MIN_CUT - 1e-6 {
+        return Err(format!("keep at least {MIN_CUT} seconds"));
+    }
+    Ok((start, end))
+}
+
+/// Quick crop: saves `start..end` (seconds) of a clip as a new file next to it, same size and all sound tracks.
+/// Re-encoded, because a plain copy could only start on a keyframe. The original is never touched.
+pub fn quick_crop(src: &Path, start: f64, end: f64, progress: &dyn Fn(f64)) -> Result<PathBuf, String> {
+    let i = info(src)?;
+    let (start, end) = cut_range(start, end, i.duration)?;
+    let (dur, tracks) = (end - start, i.tracks.len());
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let out = free_name(src.parent().unwrap_or(Path::new(".")), &stem, "cropped", "mp4");
+    let partial = out.with_extension("partial.mp4");
+    // the encoders refuse odd sizes, so an odd source loses its last row or column
+    let mut graph = vec!["[0:v:0]crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,format=yuv420p[vout]".to_string()];
+    graph.extend((0..tracks).map(|t| format!("[0:a:{t}]aresample=48000[a{t}]")));
+
+    BUSY.store(true, Ordering::Release);
+    CANCEL.store(false, Ordering::Release);
+    let _busy = BusyGuard;
+    let job = CopyJob { src, range: Some((start, dur)), graph: &graph.join(";"), tracks, dur, audio_rates: ["192k", "128k"], partial: &partial };
+    job.run(&|enc| encoder_args(enc).iter().map(|s| s.to_string()).collect(), progress)
+        .map_err(|e| if e == "cancelled" { e } else { format!("couldn't crop the clip: {e}") })?;
+    let bad = match verify_output(&partial, dur, tracks > 0, "mp4") {
+        Check::Good => None,
+        Check::Cancelled => Some("cancelled".to_string()),
+        Check::Damaged(why) => Some(format!("the cropped copy came out damaged ({why}); your clip is untouched")),
+    };
+    if let Some(why) = bad {
+        let _ = std::fs::remove_file(&partial);
+        return Err(why);
+    }
+    std::fs::rename(&partial, &out).map_err(|e| e.to_string())?;
+    if tracks > 0 {
+        let names: Vec<&str> = i.tracks.iter().map(|s| s.as_str()).collect();
+        archy_core::recorder::append_track_names(&out, &names);
+    }
+    Ok(out)
+}
+
 /// Re-encodes a whole clip to about `target` bytes (never more). Every audio
 /// track is kept: track 1 (what you heard) plays everywhere, the stems stay
 /// as extra tracks so the editor's per-app mix still works on the result.
@@ -2199,7 +2383,6 @@ pub fn compress(src: &Path, target: u64, progress: &dyn Fn(f64)) -> Result<PathB
     CANCEL.store(false, Ordering::Release);
     let _busy = BusyGuard;
     let mut budget = 0.93f64;
-    let mut last_error = String::new();
     for _attempt in 0..3 {
         let total_bps = (target as f64 * budget * 8.0 / dur) as u64;
         let video_bps = total_bps.saturating_sub(audio_bps).max(100_000);
@@ -2217,58 +2400,8 @@ pub fn compress(src: &Path, target: u64, progress: &dyn Fn(f64)) -> Result<PathB
                 graph.push(format!("[0:a:{t}]aresample=48000[a{t}]"));
             }
         }
-        let mut ok_file = false;
-        for enc in ENCODERS.iter().copied().filter(|e| Some(*e) == *ENCODER.lock().unwrap_or_else(|e| e.into_inner())).chain(ENCODERS.iter().copied().filter(|e| Some(*e) != *ENCODER.lock().unwrap_or_else(|e| e.into_inner()))) {
-            let mut cmd = tool("ffmpeg.exe")?;
-            cmd.args(["-y", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-i"]).arg(src);
-            cmd.args(["-filter_complex", &graph.join(";"), "-map", "[vout]"]);
-            for t in 0..tracks {
-                cmd.args(["-map", &format!("[a{t}]")]);
-            }
-            cmd.args(["-c:v", enc]).args(rate_args(enc, video_bps));
-            for t in 0..tracks {
-                cmd.args([format!("-c:a:{t}"), "aac".into(), format!("-b:a:{t}"), if t == 0 { "96k".into() } else { "48k".into() }]);
-            }
-            cmd.args(["-movflags", "+faststart"]).arg(&partial).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = cmd.spawn().map_err(|e| format!("couldn't run ffmpeg: {e}"))?;
-            tie_to_archy(&child);
-            let stderr = child.stderr.take();
-            let errors = std::thread::spawn(move || {
-                let mut s = String::new();
-                if let Some(mut e) = stderr {
-                    let _ = e.read_to_string(&mut s);
-                }
-                s
-            });
-            let mut cancelled = false;
-            if let Some(stdout) = child.stdout.take() {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if CANCEL.swap(false, Ordering::AcqRel) {
-                        cancelled = true;
-                        let _ = child.kill();
-                    }
-                    if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
-                        progress((us / 1e6 / dur).clamp(0.0, 1.0));
-                    }
-                }
-            }
-            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-            let err = errors.join().unwrap_or_default();
-            if cancelled {
-                let _ = std::fs::remove_file(&partial);
-                return Err("cancelled".into());
-            }
-            if ok {
-                *ENCODER.lock().unwrap_or_else(|e| e.into_inner()) = Some(enc);
-                ok_file = true;
-                break;
-            }
-            let _ = std::fs::remove_file(&partial);
-            last_error = err.lines().last().unwrap_or("unknown error").to_string();
-        }
-        if !ok_file {
-            return Err(format!("compression failed: {last_error}"));
-        }
+        let job = CopyJob { src, range: None, graph: &graph.join(";"), tracks, dur, audio_rates: ["96k", "48k"], partial: &partial };
+        job.run(&|enc| rate_args(enc, video_bps), progress).map_err(|e| if e == "cancelled" { e } else { format!("compression failed: {e}") })?;
         let got = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(u64::MAX);
         if got <= target || _attempt == 2 {
             if got > target && _attempt == 2 {
@@ -2794,8 +2927,8 @@ mod tests {
     #[test]
     fn sections_split_slow_and_zoom() {
         let secs = [
-            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 0.0, end: 1.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 3.0, end: 5.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
         ];
         let (f, v, a) = super::section_filters(&secs, "v3", Some("aout"), 1920, 1080, 30);
         assert_eq!((v.as_str(), a.as_deref()), ("vsec", Some("asec")));
@@ -2811,11 +2944,81 @@ mod tests {
     }
 
     #[test]
+    fn zoom_keys_replace_the_crop_and_move_with_a_trimmed_start() {
+        let json = r#"{"start":2.0,"end":8.0,"speed":2.0,"zoom":1.5,"zoom_keys":[[0.0,1.0,0.5,0.5],[3.0,2.0,0.2,0.8]]}"#;
+        let part: Section = serde_json::from_str(json).unwrap();
+        let (f, _, _) = super::section_filters(&[part.clone()], "v0", None, 1920, 1080, 60);
+        assert!(f[0].contains("fps=60,scale=1920:1080,format=yuv420p,perspective=") && !f[0].contains("crop="), "{}", f[0]);
+        // two source seconds cut off the front at 2x speed = one output second
+        assert_eq!(super::shifted_zoom(&part.zoom_keys, 1.0), vec![[-1.0, 1.0, 0.5, 0.5], [2.0, 2.0, 0.2, 0.8]]);
+        assert_eq!(super::shifted_zoom(&[[0.0, f64::NAN, 0.0, 0.0], [0.0, 9.0, -1.0, 2.0]], 0.0), vec![[0.0, 4.0, 0.0, 1.0]]);
+    }
+
+    /// Luma of one row, every frame, for a white edge that a zoom pushes sideways.
+    #[test]
+    fn a_moving_zoom_glides_every_frame_in_a_real_render() {
+        // The left half is white; zooming 1x -> 3x about the left edge moves the border from x=160 to x=480 of 640.
+        let zoom: Vec<[f64; 4]> = vec![[0.0, 1.0, 0.0, 0.5], [2.0, 3.0, 0.0, 0.5]];
+        let part: Section = serde_json::from_value(serde_json::json!({ "start": 0.0, "end": 2.0, "speed": 1.0, "zoom": 1.0, "zoom_keys": zoom })).unwrap();
+        let (f, v, _) = super::section_filters(&[part], "in", None, 640, 360, 30);
+        let graph = format!("color=c=black:s=640x360:r=30:d=2,drawbox=x=0:y=0:w=160:h=360:c=white:t=fill[in];{};[{v}]crop=640:2:0:180,format=gray[o]", f.join(";"));
+        let out = super::tool("ffmpeg.exe").unwrap()
+            .args(["-v", "error", "-filter_complex", &graph, "-map", "[o]", "-f", "rawvideo", "-"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let edges: Vec<f64> = out.stdout.chunks(1280).map(|p| p[..640].iter().filter(|v| **v > 127).count() as f64).collect();
+        assert_eq!(edges.len(), 60);
+        assert!((edges[0] - 160.0).abs() <= 3.0, "starts unzoomed: {}", edges[0]);
+        assert!((edges[30] - 320.0).abs() <= 3.0, "2x halfway: {}", edges[30]);
+        let steps: Vec<f64> = edges.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(steps.iter().all(|s| (3.0..=8.0).contains(s)), "even steps of about 5.3 px, no jumps: {steps:?}");
+    }
+
+    #[test]
+    fn cut_range_stays_inside_the_clip_and_refuses_nonsense() {
+        assert_eq!(super::cut_range(2.0, 7.5, 10.0), Ok((2.0, 7.5)));
+        assert_eq!(super::cut_range(-3.0, 99.0, 10.0), Ok((0.0, 10.0)));
+        assert!(super::cut_range(5.0, 5.2, 10.0).unwrap_err().contains("at least"));
+        assert!(super::cut_range(8.0, 3.0, 10.0).is_err());
+        assert!(super::cut_range(f64::NAN, 3.0, 10.0).is_err());
+    }
+
+    #[test]
+    fn quick_crop_saves_the_exact_part_with_every_track_and_leaves_the_original_alone() {
+        let d = scratch("quickcrop");
+        let src = d.join("clip.mp4");
+        // one keyframe only, so a plain stream copy could not start at 2.4 s
+        make(&["-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=6", "-f", "lavfi", "-i", "sine=d=6", "-f", "lavfi", "-i", "sine=f=900:d=6",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-g", "999", "-c:a", "aac"], &src);
+        let before = std::fs::read(&src).unwrap();
+        let first = super::quick_crop(&src, 2.4, 4.9, &|_| {}).unwrap();
+        assert_eq!(first.file_name().unwrap(), "clip (cropped).mp4");
+        let i = super::info(&first).unwrap();
+        assert!((i.duration - 2.5).abs() < 0.1, "{}", i.duration);
+        assert_eq!((i.width, i.height, i.tracks.len()), (320, 180, 2));
+        let second = super::quick_crop(&src, 0.0, 1.0, &|_| {}).unwrap();
+        assert_eq!(second.file_name().unwrap(), "clip (cropped 2).mp4");
+        assert!(super::quick_crop(&src, 3.0, 3.1, &|_| {}).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "no partial files left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn quick_crop_takes_a_silent_clip_with_an_odd_size() {
+        let d = scratch("quickcropodd");
+        let src = d.join("odd.mp4");
+        make(&["-f", "lavfi", "-i", "testsrc=s=321x181:r=30:d=3", "-c:v", "libx264", "-pix_fmt", "yuv444p"], &src);
+        let i = super::info(&super::quick_crop(&src, 1.0, 2.0, &|_| {}).unwrap()).unwrap();
+        assert_eq!((i.width, i.height, i.tracks.len()), (320, 180, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_freeze_frame_holds_one_picture_in_silence() {
         let secs = [
-            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-            Section { start: 2.0, end: 7.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 2.0, end: 7.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: true, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
         ];
         let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1920, 1080, 30);
         let hold = f.iter().find(|l| l.contains("tpad=stop_mode=clone")).expect("freeze filter");
@@ -2834,7 +3037,7 @@ mod tests {
 
     #[test]
     fn a_lone_mirrored_or_faded_clip_is_not_exported_as_plain() {
-        let sec = |edit: ClipEdit| Section { start: 0.0, end: 10.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit };
+        let sec = |edit: ClipEdit| Section { start: 0.0, end: 10.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit };
         let req = |edit: ClipEdit| ExportRequest {
             sections: vec![sec(edit)],
             path: String::new(), start: 0.0, end: 10.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
@@ -2849,7 +3052,7 @@ mod tests {
     #[test]
     fn a_freeze_frame_keeps_its_length_past_the_end_of_the_clip() {
         let req = ExportRequest {
-            sections: vec![Section { start: 9.0, end: 14.0, speed: 3.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: true, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() }],
+            sections: vec![Section { start: 9.0, end: 14.0, speed: 3.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: true, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() }],
             path: String::new(), start: 0.0, end: 10.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
             gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, camera: Default::default(), extras: Vec::new(), censors: Vec::new(), audio_fx: Default::default(),
         };
@@ -2859,7 +3062,7 @@ mod tests {
 
     #[test]
     fn a_reversed_part_reverses_picture_and_sound_and_is_capped() {
-        let sec = |end: f64, reverse: bool| Section { start: 0.0, end, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse, look: None, tracks: None, clean: vec![], edit: Default::default() };
+        let sec = |end: f64, reverse: bool| Section { start: 0.0, end, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse, look: None, tracks: None, clean: vec![], edit: Default::default() };
         let (f, _, _) = super::section_filters(&[sec(3.0, true)], "v0", Some("a0"), 1920, 1080, 30);
         let v = f.iter().find(|l| l.ends_with("[pv0]")).unwrap();
         assert!(v.contains("end=3.000,reverse,setpts=(PTS-STARTPTS)/2.0000"));
@@ -2901,7 +3104,7 @@ mod tests {
     #[test]
     fn zoom_target_moves_the_crop_and_a_look_reaches_the_section() {
         let secs = [
-            Section { start: 3.0, end: 5.0, speed: 1.0, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.0, zy: 1.0, freeze: false, reverse: false, look: Some(super::Look { bri: 1.0, con: 1.0, sat: 0.0, hue: 0.0, vig: 0.0 }), tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 3.0, end: 5.0, speed: 1.0, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.0, zy: 1.0, zoom_keys: vec![], freeze: false, reverse: false, look: Some(super::Look { bri: 1.0, con: 1.0, sat: 0.0, hue: 0.0, vig: 0.0 }), tracks: None, clean: vec![], edit: Default::default() },
         ];
         let (f, _, _) = super::section_filters(&secs, "v3", None, 1920, 1080, 30);
         let sec = f.iter().find(|l| l.contains("trim=start=3.000")).unwrap();
@@ -2912,8 +3115,8 @@ mod tests {
     #[test]
     fn a_gap_becomes_black_and_silence_before_its_section() {
         let secs = [
-            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 1.5, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 2.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
         ];
         let (f, _, _) = super::section_filters(&secs, "v3", Some("aout"), 1280, 720, 30);
         assert!(f.iter().any(|x| x.starts_with("color=c=black:s=1280x720:r=30:d=1.500") && x.ends_with("[gv0]")));
@@ -2928,9 +3131,9 @@ mod tests {
     fn sections_keep_the_given_order_and_allow_repeats() {
         // Rearranged parts: later footage first, and one part used twice.
         let secs = [
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 0.0, end: 2.0, speed: 2.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 4.0, end: 6.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
         ];
         let (f, _, _) = super::section_filters(&secs, "v0", Some("a0"), 1280, 720, 30);
         assert!(f.iter().any(|l| l.contains("trim=start=4.000:end=6.000")));
@@ -2942,7 +3145,7 @@ mod tests {
 
     #[test]
     fn mirror_rotate_and_fades_reach_the_section_filters() {
-        let mut sec = Section { start: 0.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() };
+        let mut sec = Section { start: 0.0, end: 4.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() };
         sec.edit = ClipEdit { flip_h: true, rot: 90, fade_in: 1.0, fade_out: 2.0, fade_off: 0.0, fade_total: 4.0, ..Default::default() };
         let (f, _, _) = super::section_filters(&[sec.clone()], "v0", Some("a0"), 1920, 1080, 30);
         let all = f.join(";");
@@ -3020,7 +3223,7 @@ mod tests {
 mod export_tests {
     #[test]
     fn mic_noise_suppression_cleans_only_the_chosen_track_before_the_mix() {
-        let sec = |clean: Vec<usize>| Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: Some(vec![100, 100, 100]), clean, edit: Default::default() };
+        let sec = |clean: Vec<usize>| Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: Some(vec![100, 100, 100]), clean, edit: Default::default() };
         let (off, _) = super::section_mixes(&[sec(vec![])], &[100, 100, 100], 3);
         assert!(!off.join(";").contains("afftdn"), "off by default: {off:?}");
         let (on, _) = super::section_mixes(&[sec(vec![2])], &[100, 100, 100], 3);
@@ -3031,7 +3234,7 @@ mod export_tests {
 
     #[test]
     fn per_clip_source_volumes_mix_each_part_from_the_raw_tracks() {
-        let sec = |tracks: Option<Vec<i32>>| Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks, clean: vec![], edit: Default::default() };
+        let sec = |tracks: Option<Vec<i32>>| Section { start: 0.0, end: 2.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks, clean: vec![], edit: Default::default() };
         // part 0 hears Game only, part 1 hears Game at half and Mic; track 2 is off in both
         let secs = [sec(Some(vec![100, 0, 0])), sec(Some(vec![50, 100, 0]))];
         let (f, outs) = super::section_mixes(&secs, &[100, 100, 100], 3);
@@ -3113,7 +3316,7 @@ mod export_tests {
             .arg(&src)
             .status();
         if !ok.is_ok_and(|s| s.success()) { println!("skipped: FFmpeg could not make the test clip"); return }
-        let part = |start: f64, end: f64, freeze: bool| Section { start, end, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() };
+        let part = |start: f64, end: f64, freeze: bool| Section { start, end, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() };
         let req = ExportRequest {
             path: String::new(), start: 0.0, end: 6.0, volumes: vec![100], overlays: Vec::new(), format: "mp4".into(),
             gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, camera: Default::default(), extras: Vec::new(), censors: Vec::new(), audio_fx: Default::default(),
@@ -3124,6 +3327,52 @@ mod export_tests {
         let o = info(&out).unwrap();
         assert!((o.duration - 4.0).abs() < 0.3, "{}", o.duration);
         assert_eq!((o.width, o.height), (320, 180));
+    }
+
+    /// Real FFmpeg run: a travelling zoom really moves the picture of a freeze frame and of a sped-up, reversed added video.
+    #[test]
+    #[ignore]
+    fn exports_zoom_on_a_freeze_and_an_added_video() {
+        let work = std::env::temp_dir().join("archy-zoom-extra-test");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        // White top-left quarter on black: zooming fully into it turns the whole picture white.
+        let make = |to: &Path, secs: u32| {
+            let video = format!("color=c=black:s=320x180:r=30:d={secs},drawbox=x=0:y=0:w=160:h=90:color=white:t=fill");
+            let ok = tool("ffmpeg.exe").unwrap().args(["-y", "-v", "error", "-f", "lavfi", "-i", &video, "-pix_fmt", "yuv420p"]).arg(to).status().unwrap();
+            assert!(ok.success());
+        };
+        let src = work.join("src.mp4");
+        make(&src, 2);
+        let imp = work.join("imp.mp4");
+        make(&imp, 4);
+        let staged = stage_media("imp.mp4", &std::fs::read(&imp).unwrap()).unwrap();
+        let imp = finish_media(&staged.path, 0.0, staged.duration).unwrap().path;
+        let zoom_in = vec![[0.0, 1.0, 0.0, 0.0], [1.0, 2.0, 0.0, 0.0], [2.0, 2.0, 0.0, 0.0]];
+        let part = |start: f64, end: f64, freeze: bool, zoom_keys: Vec<[f64; 4]>| Section { start, end, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys, freeze, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() };
+        let req = ExportRequest {
+            path: String::new(), start: 0.0, end: 2.0, volumes: vec![], overlays: Vec::new(), format: "mp4".into(),
+            gif_width: 480, gif_fps: 15, to_clipboard: false, save_to: None, media: Vec::new(), crop: None, camera: Default::default(), censors: Vec::new(), audio_fx: Default::default(),
+            sections: vec![part(0.0, 1.0, false, vec![]), part(1.0, 3.0, true, zoom_in.clone())],
+            extras: vec![Extra { path: imp.clone(), offset: 0.0, dur: 4.0, start: 0.0, fit: "fit".into(), volume: 100.0, has_audio: false, fx: Default::default(), edit: Default::default(), speed: 2.0, zoom: 1.0, zx: 0.5, zy: 0.5, zoom_keys: zoom_in, look: None, reverse: true }],
+        };
+        let out = export(&src, &req, &|_| {}).unwrap();
+        let o = info(&out).unwrap();
+        assert!((o.duration - 5.0).abs() < 0.3, "1 s + 2 s freeze + 4 s at 2x: {}", o.duration);
+        // Brightness of the bottom-right corner, which only the zoom can fill with white.
+        let corner = |at: f64| {
+            let r = tool("ffmpeg.exe").unwrap()
+                .args(["-v", "error", "-ss", &at.to_string(), "-i"]).arg(&out)
+                .args(["-frames:v", "1", "-vf", "crop=20:20:290:150,scale=1:1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+                .output().unwrap();
+            r.stdout[0]
+        };
+        assert!(corner(0.5) < 60 && corner(1.1) < 60, "before the zoom: {} {}", corner(0.5), corner(1.1));
+        assert!(corner(2.5) > 180, "freeze zoomed in: {}", corner(2.5));
+        assert!(corner(3.1) < 60, "added video starts unzoomed: {}", corner(3.1));
+        assert!(corner(4.6) > 180, "added video zoomed in: {}", corner(4.6));
+        let _ = std::fs::remove_file(&imp);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     /// Real FFmpeg run: animated parts and imports must encode (inline and long-graph file paths).
@@ -3188,8 +3437,8 @@ mod export_tests {
             media: Vec::new(),
             crop: None, camera: Default::default(),
             sections: vec![
-                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None }, zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+                Section { start: 0.0, end: 3.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: fade, pivot: None }, zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+                Section { start: 3.0, end: 8.0, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: crate::animfx::Fx { keys: shake, pivot: None }, zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
             ],
             extras: vec![Extra {
                 path: imp,
@@ -3200,7 +3449,7 @@ mod export_tests {
                 volume: 100.0,
                 has_audio: false,
                 fx: crate::animfx::Fx { keys: vec![[0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.3, 0.3, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0]], pivot: None },
-                edit: Default::default(),
+                edit: Default::default(), speed: 1.0, zoom: 1.0, zx: 0.5, zy: 0.5, zoom_keys: vec![], look: None, reverse: false,
             }],
         };
         match only.as_str() {
@@ -3308,8 +3557,8 @@ mod export_tests {
         // Split + slow motion + zoom: 1.5 s as is, then 2 s at half speed (4 s): 5.5 s.
         req.crop = None;
         req.sections = vec![
-            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
-            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 2.0, end: 3.5, speed: 1.0, zoom: 1.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
+            Section { start: 5.0, end: 7.0, speed: 0.5, zoom: 2.0, volume: 1.0, gap: 0.0, fx: Default::default(), zx: 0.5, zy: 0.5, zoom_keys: vec![], freeze: false, reverse: false, look: None, tracks: None, clean: vec![], edit: Default::default() },
         ];
         let cut = export(&src, &req, &|_| {}).unwrap();
         let c = info(&cut).unwrap();
@@ -3410,7 +3659,36 @@ mod extras_tests {
     use super::*;
 
     fn extra(start: f64, has_audio: bool) -> Extra {
-        Extra { path: "x.mp4".into(), offset: 0.0, dur: 4.0, start, fit: "fit".into(), volume: 100.0, has_audio, fx: Default::default(), edit: Default::default() }
+        Extra { path: "x.mp4".into(), offset: 0.0, dur: 4.0, start, fit: "fit".into(), volume: 100.0, has_audio, fx: Default::default(), edit: Default::default(), speed: 1.0, zoom: 1.0, zx: 0.5, zy: 0.5, zoom_keys: Vec::new(), look: None, reverse: false }
+    }
+
+    #[test]
+    fn old_requests_without_the_new_fields_still_load() {
+        let e: Extra = serde_json::from_str(r#"{"path":"a.mp4","dur":3,"start":0,"volume":100,"has_audio":true}"#).unwrap();
+        assert_eq!((e.speed, e.zoom, e.zx, e.zy, e.reverse), (1.0, 1.0, 0.5, 0.5, false));
+    }
+
+    #[test]
+    fn added_video_carries_zoom_speed_look_and_reverse() {
+        let look = Look { bri: 1.0, con: 1.0, sat: 1.0, hue: 0.0, vig: 0.8 };
+        let e = Extra { speed: 2.0, reverse: true, look: Some(look), zoom_keys: vec![[0.0, 1.0, 0.5, 0.5], [1.0, 2.0, 0.2, 0.2]], ..extra(0.0, true) };
+        let (f, total) = extras_filters(&[e], 1, "v0", Some("aout"), 5.0, 640, 360, 30);
+        assert!((total - 7.0).abs() < 1e-9, "4 s at 2x is 2 s: {total}");
+        let v = &f[0];
+        for part in ["reverse", "/2.0000", "vignette", "perspective"] { assert!(v.contains(part) || (part == "perspective" && v.matches("scale=").count() > 1), "{part}: {v}"); }
+        assert!(f[1].contains("areverse") && f[1].contains("atempo=2"), "{}", f[1]);
+        let still = Extra { zoom: 2.0, zx: 0.25, ..extra(0.0, true) };
+        let (f, _) = extras_filters(&[still], 1, "v0", None, 5.0, 640, 360, 30);
+        let v = &f[0];
+        assert!(v.find("pad=").unwrap() < v.find("crop=iw/2.000").unwrap(), "zoom covers the whole picture, bars included: {v}");
+        assert!(v.contains("(iw-ow)*0.2500"), "{v}");
+    }
+
+    #[test]
+    fn fades_span_all_the_pieces_of_an_added_video() {
+        let e = Extra { edit: ClipEdit { fade_out: 1.0, fade_off: 2.0, fade_total: 6.0, ..Default::default() }, ..extra(0.0, true) };
+        let c = &extras_as_clips(&[e], 1)[0];
+        assert_eq!((c.edit.fade_off, c.edit.fade_total), (2.0, 6.0));
     }
 
     #[test]

@@ -24,6 +24,7 @@
     ["sherpa-onnx", "on-device voice clipping, with its gigaspeech keyword-spotting model (Apache-2.0)", "https://github.com/k2-fsa/sherpa-onnx"],
     ["ONNX Runtime", "runs the voice models (MIT)", "https://onnxruntime.ai/"],
     ["Tauri", "the window you are looking at", "https://tauri.app/"],
+    ["Google Fonts", "Montserrat, Anton, Bebas Neue, Bangers, Lilita One, Luckiest Guy, Titan One, Bungee, Press Start 2P, VT323, Orbitron, Audiowide, Russo One, Black Ops One, Permanent Marker: the caption fonts, by their own makers (SIL Open Font License; Luckiest Guy and Permanent Marker are Apache-2.0)", "https://fonts.google.com/"],
   ];
 
   const SVG = "http://www.w3.org/2000/svg";
