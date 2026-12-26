@@ -110,7 +110,7 @@
         el("div", {},
           el("h2", { id: "about-h", text: "Archy" }),
           el("span", { class: "about-ver", text: ver }),
-          el("p", { class: "sub", text: "A free, open-source game clipper for Windows. Everything runs and stays on this PC: no account, no uploads. Released under GPL-3.0." }))),
+          el("p", { class: "sub", text: "A free, open-source game clipper for Windows. Everything runs and stays on this PC: no account, no uploads. Released under the Apache License 2.0." }))),
       el("h3", { class: "about-sec", text: "Tested by" }),
       ...TIERS.map(tier),
       el("div", { class: "about-cols" },

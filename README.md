@@ -196,4 +196,4 @@ Thank you to everyone who tried Archy early and reported what broke. (Names live
 
 ## License
 
-[GPL-3.0](LICENSE)
+[Apache License 2.0](LICENSE). Versions up to 1.1.6 were released under GPL-3.0. FFmpeg and the bundled fonts keep their own licenses.

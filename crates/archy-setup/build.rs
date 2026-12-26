@@ -33,7 +33,7 @@ fn main() {
     res.set("ProductVersion", &version);
     res.set("OriginalFilename", "Archy-Setup.exe");
     res.set("InternalName", "Archy-Setup");
-    res.set("LegalCopyright", "Copyright (c) 2026 Archy contributors. GPL-3.0-only.");
+    res.set("LegalCopyright", "Copyright (c) 2026 Archy contributors. Apache-2.0.");
     println!("cargo:rerun-if-changed=setup.manifest");
     res.set_manifest_file("setup.manifest");
     if let Err(e) = res.compile() {
