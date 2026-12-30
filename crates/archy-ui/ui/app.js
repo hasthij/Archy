@@ -339,7 +339,7 @@ async function openGameMenu() {
     const q = find.value.trim().toLowerCase();
     const hits = apps.filter((a) => !q || a.title.toLowerCase().includes(q) || a.exe.toLowerCase().includes(q));
     list.replaceChildren(
-      ...(q ? [] : [item("Automatic", "The game you're playing (from your list, or anything fullscreen)", "")]),
+      ...(q ? [] : [item("Automatic", "The game you're playing (from your list, or " + (settings.auto_record === "fullscreen" ? "anything fullscreen)" : "any fullscreen game Archy recognises)"), "")]),
       ...hits.map((a) => item(a.title, `${a.exe}${listed(a.exe) ? " · on your games list" : ""}`, a.exe)),
       ...(hits.length ? [] : [el("p", { class: "sub", style: "margin:6px 10px", text: apps.length ? "No match." : "No other apps are open." })]));
   };
@@ -1485,6 +1485,12 @@ function appListCard(key, title, about, placeholder) {
 
 function renderGames() {
   $("#games-settings").replaceChildren(
+    settingCard({ key: "auto_record", name: "What Archy records by itself", rec: "games",
+      what: "Your \"Always record these\" list always records. This is about everything else that fills the screen.",
+      options: [
+        { value: "games", label: "Games only", best: "Almost everyone. Archy records fullscreen games it recognises (Steam, Epic, Riot, Xbox, Roblox, Minecraft, Unity and Unreal games, and Windows' own games list) and leaves other apps alone. If it misses a game, add it below." },
+        { value: "fullscreen", label: "Any fullscreen app", best: "Rare or home-made games Archy doesn't recognise. It can also record other fullscreen programs, so put those in \"Never record these\". A real game still takes over when you open one." },
+      ] }),
     appListCard("games", "Always record these", "The program file of each game. Archy starts recording when one is in front.",
       "Game file name, e.g. VALORANT-Win64-Shipping.exe"),
     appListCard("never_record", "Never record these",

@@ -2024,7 +2024,7 @@ function hmag(pins, edges, d, tol, step, gridTol) {
   ed.held = m.at;
   return m;
 }
-window.addEventListener("pointerup", () => { ed.held = null; }, true);
+window.addEventListener("pointerup", () => { if (ed) ed.held = null; }, true);   // runs on every page, editor open or not
 const snapTime = (t, pins) => hmag(pins, [t], 0, HEAD_SNAP_PX / ed.pps, SNAP_STEP, SNAP_STEP / 2);
 /// Everything an edge can click to: 0, the end, the playhead, and every clip and item edge on any track except the ones being dragged.
 function snapPins(skipItems, skipClip, withHead = true) {

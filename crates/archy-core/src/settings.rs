@@ -51,6 +51,9 @@ pub struct Settings {
     pub games: Vec<String>,
     /// Executable names that are never recorded (wins over `games`).
     pub never_record: Vec<String>,
+    /// What records by itself besides `games`: "games" (fullscreen programs that look
+    /// like a game) | "fullscreen" (any fullscreen program).
+    pub auto_record: String,
     /// The game the user picked to record ("Client-Win64-Shipping.exe"), whether
     /// or not it's in front; empty = automatic (the game being played).
     pub record_target: String,
@@ -280,6 +283,7 @@ impl Default for Settings {
             hotkey_pause: "End".into(),
             games: vec!["RobloxPlayerBeta.exe".into()],
             never_record: Vec::new(),
+            auto_record: "games".into(),
             record_target: String::new(),
             capture: "window".into(),
             capture_monitor: String::new(),
@@ -512,6 +516,9 @@ impl Settings {
         if !["auto", "duplication", "windows"].contains(&self.capture_method.as_str()) {
             self.capture_method = "auto".into();
         }
+        if self.auto_record != "fullscreen" {
+            self.auto_record = "games".into();
+        }
         if !["dark", "light", "system"].contains(&self.theme.as_str()) {
             self.theme = "dark".into();
         }
@@ -593,6 +600,14 @@ mod tests {
             assert_eq!(Settings { voice_engine: ok.into(), ..Default::default() }.clamped().voice_engine, ok);
         }
         assert_eq!(Settings { voice_engine: "bogus".into(), ..Default::default() }.clamped().voice_engine, "spotter");
+    }
+
+    #[test]
+    fn only_games_record_by_default_and_bad_values_reset() {
+        let old: Settings = serde_json::from_str("{\"fps\":60}").unwrap();
+        assert_eq!(old.auto_record, "games");
+        assert_eq!(Settings { auto_record: "fullscreen".into(), ..Default::default() }.clamped().auto_record, "fullscreen");
+        assert_eq!(Settings { auto_record: "bogus".into(), ..Default::default() }.clamped().auto_record, "games");
     }
 
     #[test]

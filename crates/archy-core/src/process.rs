@@ -19,8 +19,13 @@ pub fn exe_name(pid: u32) -> Option<String> {
 }
 
 fn image_name(pid: u32) -> Option<String> {
+    exe_path(pid)?.rsplit(['\\', '/']).next().map(str::to_string)
+}
+
+/// The full path of process `pid`'s program; None when anti-cheat hides it.
+pub fn exe_path(pid: u32) -> Option<String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 512];
+    let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     let ok = unsafe {
         QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
@@ -29,8 +34,7 @@ fn image_name(pid: u32) -> Option<String> {
         let _ = CloseHandle(process);
     }
     ok.ok()?;
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    path.rsplit(['\\', '/']).next().map(str::to_string)
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 fn listed_name(pid: u32) -> Option<String> {

@@ -40,7 +40,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotK
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
     NIIF_NOSOUND, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -83,6 +82,8 @@ struct Session {
     exe: String,
     /// Recording the game's window (not a whole screen).
     window_target: bool,
+    /// Certainly a game; any other program gives way when a game comes to the front.
+    surely_game: std::cell::Cell<bool>,
 }
 
 /// A recording being started on a worker thread.
@@ -92,6 +93,7 @@ struct Starting {
     game: String,
     exe: String,
     window_target: bool,
+    surely_game: bool,
 }
 
 /// What the start worker sends back.
@@ -872,6 +874,9 @@ impl App {
                 && !target.is_empty()
                 && !s.exe.eq_ignore_ascii_case(target)
                 && picked.as_ref().is_some_and(|w| !w.minimized);
+            // Games first: another fullscreen app is being recorded and a game came to the front.
+            let to_game = !ended && !switch && self.game_in_front(s);
+            let switch = switch || to_game;
             // Discord opened after recording started: restart once to add its track.
             let discord = !ended
                 && check_discord
@@ -905,6 +910,8 @@ impl App {
             let failed = s.recorder.status() == RecorderStatus::Failed;
             let reason = if slow {
                 "the GPU couldn't keep up; continuing at 60 fps".to_string()
+            } else if to_game {
+                format!("switching from {} to the game in front", s.game)
             } else if switch {
                 format!("switching to the picked game ({target})")
             } else if window_gone {
@@ -984,7 +991,8 @@ impl App {
                 let Some(fg) = watch::foreground() else {
                     return;
                 };
-                if !fg.is_game(&self.settings.games, &self.settings.never_record) {
+                let any = self.settings.auto_record == "fullscreen";
+                if !fg.is_game(&self.settings.games, &self.settings.never_record, any) {
                     return;
                 }
                 fg
@@ -1004,13 +1012,31 @@ impl App {
         self.start(fg);
     }
 
+    /// Automatic mode is recording something that isn't a game, and a game is in front now.
+    /// Costs nothing while a game is recorded.
+    fn game_in_front(&self, s: &Session) -> bool {
+        if s.surely_game.get() || !self.settings.record_target.is_empty() || self.settings.capture.eq_ignore_ascii_case("screen") {
+            return false;
+        }
+        watch::foreground().is_some_and(|fg| {
+            if fg.exe.eq_ignore_ascii_case(&s.exe) {
+                // Windows can recognise a game, or it can take over the screen, a while after it opened.
+                s.surely_game.set(fg.surely_game(&self.settings.games));
+                return false;
+            }
+            self.failed_window != Some(fg.hwnd.0 as isize)
+                && !self.blocked.as_ref().is_some_and(|(exe, until)| std::time::Instant::now() < *until && exe.eq_ignore_ascii_case(&fg.exe))
+                && fg.is_game(&self.settings.games, &self.settings.never_record, false)
+        })
+    }
+
     /// Starts recording `fg` on a worker thread: creating an encoder can take
     /// seconds (and a broken driver can hang), and the tray must keep answering
     /// hotkeys, voice and its menu meanwhile.
     fn start(&mut self, fg: watch::Foreground) {
         // On Windows 11 24H2+, screen capture makes the mouse cursor vanish in games
         // running in exclusive fullscreen (an OS bug that also hits OBS). Say so once.
-        let exclusive = fg.fullscreen && unsafe { SHQueryUserNotificationState() } == Ok(QUNS_RUNNING_D3D_FULL_SCREEN);
+        let exclusive = fg.fullscreen && watch::exclusive_fullscreen();
         let method = self.settings.capture_method.as_str();
         let duplicate = method == "duplication" || (method == "auto" && exclusive);
         if exclusive && !duplicate && self.warned_exclusive != Some(fg.hwnd.0 as isize) {
@@ -1121,12 +1147,14 @@ impl App {
             log("couldn't start the recording thread");
             return;
         }
+        let surely_game = fg.surely_game(&self.settings.games);
         self.starting = Some(Starting {
             rx,
             hwnd: fg.hwnd.0 as isize,
             game,
             exe: fg.exe,
             window_target: matches!(target, Target::Window(_)),
+            surely_game,
         });
     }
 
@@ -1196,6 +1224,7 @@ impl App {
                     game: s.game,
                     exe: s.exe,
                     window_target: s.window_target,
+                    surely_game: s.surely_game.into(),
                 });
                 // A settings change or pause arrived while it was starting.
                 if std::mem::take(&mut self.stop_after_start) {
@@ -1435,7 +1464,7 @@ impl App {
             let why = if self.paused {
                 "Archy is paused, so nothing is being recorded."
             } else {
-                "Archy only records while a game is open."
+                "Archy only records while a game is open. If you're in one, add it in Archy: Settings, Games."
             };
             notify(window, "Nothing to save yet", why, true);
             return;
@@ -1823,6 +1852,7 @@ fn recording_changed(a: &Settings, b: &Settings) -> bool {
         || a.frame_timing != b.frame_timing
         || a.gpu_priority != b.gpu_priority
         || a.never_record != b.never_record
+        || a.auto_record != b.auto_record
         || a.record_target != b.record_target
 }
 

@@ -1,9 +1,13 @@
 //! Which window is the game.
 
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
 };
@@ -73,6 +77,18 @@ const NOT_GAMES: &[&str] = &[
     "Battle.net.exe",
     "RiotClientServices.exe",
     "EADesktop.exe",
+    "altair.exe",
+    "TLauncher.exe",
+    // Tools for making games, installed beside games
+    "RobloxStudioBeta.exe",
+    "UnrealEditor.exe",
+    "UE4Editor.exe",
+    "Unity.exe",
+    // Installed by Steam, but not games
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "blender.exe",
+    "Aseprite.exe",
     // Chat, AI and work apps (recorded by mistake when maximized)
     "Telegram.exe",
     "WhatsApp.exe",
@@ -81,6 +97,7 @@ const NOT_GAMES: &[&str] = &[
     "Skype.exe",
     "claude.exe",
     "ChatGPT.exe",
+    "Gemini.exe",
     "Code.exe",
     "Cursor.exe",
     "devenv.exe",
@@ -96,6 +113,7 @@ const NOT_GAMES: &[&str] = &[
     "AcroRd32.exe",
     "Acrobat.exe",
     // Windows itself
+    "Taskmgr.exe",
     "TextInputHost.exe",
     "ShellExperienceHost.exe",
     "ScreenClippingHost.exe",
@@ -136,18 +154,68 @@ pub fn foreground() -> Option<Foreground> {
 }
 
 impl Foreground {
+    /// Whether this foreground window should be recorded.
     /// `never`: apps the user excluded; they win over everything else.
-    pub fn is_game(&self, games: &[String], never: &[String]) -> bool {
+    /// `any_fullscreen`: record every fullscreen program, not only games.
+    pub fn is_game(&self, games: &[String], never: &[String], any_fullscreen: bool) -> bool {
+        self.decide(games, never, || any_fullscreen || remembered_game(self.pid, &self.exe) || exclusive_fullscreen())
+    }
+
+    /// The rules of `is_game`; `game_sign` runs only for a fullscreen program on no list.
+    fn decide(&self, games: &[String], never: &[String], game_sign: impl FnOnce() -> bool) -> bool {
         if never.iter().any(|g| g.eq_ignore_ascii_case(&self.exe)) {
             return false;
         }
         if games.iter().any(|g| g.eq_ignore_ascii_case(&self.exe)) {
             return true;
         }
-        self.fullscreen
-            && !NOT_GAMES.iter().any(|n| n.eq_ignore_ascii_case(&self.exe))
-            && !archy_audio::is_chat_app(&self.exe)
+        self.fullscreen && !known_other(&self.exe) && game_sign()
     }
+
+    /// A game for certain, windowed or not (a listed one, or one that looks like a game).
+    pub fn surely_game(&self, games: &[String]) -> bool {
+        games.iter().any(|g| g.eq_ignore_ascii_case(&self.exe))
+            || (!known_other(&self.exe)
+                && (remembered_game(self.pid, &self.exe) || (self.fullscreen && exclusive_fullscreen())))
+    }
+}
+
+/// Programs that are never games, whatever they look like.
+fn known_other(exe: &str) -> bool {
+    NOT_GAMES.iter().any(|n| n.eq_ignore_ascii_case(exe)) || archy_audio::is_chat_app(exe)
+}
+
+/// The program in front has taken over the screen, which only games still do.
+pub fn exclusive_fullscreen() -> bool {
+    let state = unsafe { SHQueryUserNotificationState() };
+    state == Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// How long "not a game" holds: Windows can recognise a new game a little after it opens.
+const RECHECK: Duration = Duration::from_secs(30);
+
+/// `looks_like_game`, remembered for the last program asked about: the watch timer
+/// asks every 2 s, and looking reads the registry and the disk.
+fn remembered_game(pid: u32, exe: &str) -> bool {
+    struct Verdict {
+        pid: u32,
+        exe: String,
+        game: bool,
+        at: Instant,
+    }
+    thread_local! {
+        static LAST: RefCell<Option<Verdict>> = const { RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some(v) = last.as_ref() {
+            if v.pid == pid && v.exe == exe && (v.game || v.at.elapsed() < RECHECK) {
+                return v.game;
+            }
+        }
+        let game = archy_core::games::looks_like_game(exe, archy_core::process::exe_path(pid).as_deref());
+        *last = Some(Verdict { pid, exe: exe.to_string(), game, at: Instant::now() });
+        game
+    })
 }
 
 /// The main window of a running program (`exe`, e.g. "Client-Win64-Shipping.exe"),
@@ -252,12 +320,38 @@ mod tests {
 
     #[test]
     fn never_record_wins() {
-        let fg = Foreground { hwnd: HWND::default(), exe: "Game.exe".into(), pid: 1, fullscreen: true, minimized: false };
+        let fg = window("Game.exe", true);
         let games = vec!["game.exe".to_string()];
-        assert!(fg.is_game(&games, &[]));
-        assert!(!fg.is_game(&games, &["GAME.EXE".to_string()]));
-        assert!(fg.is_game(&[], &[]), "fullscreen apps count");
-        assert!(!fg.is_game(&[], &["game.exe".to_string()]));
+        assert!(fg.decide(&games, &[], || false));
+        assert!(!fg.decide(&games, &["GAME.EXE".to_string()], || true));
+        assert!(!fg.decide(&[], &["game.exe".to_string()], || true));
+    }
+
+    fn window(exe: &str, fullscreen: bool) -> Foreground {
+        Foreground { hwnd: HWND::default(), exe: exe.into(), pid: 0, fullscreen, minimized: false }
+    }
+
+    #[test]
+    fn a_fullscreen_app_needs_a_sign_of_being_a_game() {
+        assert!(!window("SomeApp.exe", true).decide(&[], &[], || false));
+        assert!(window("SomeApp.exe", true).decide(&[], &[], || true));
+        assert!(!window("SomeApp.exe", false).decide(&[], &[], || true), "windowed: only when listed");
+        assert!(window("SomeApp.exe", false).decide(&["someapp.exe".into()], &[], || false));
+    }
+
+    #[test]
+    fn any_fullscreen_still_skips_known_apps() {
+        assert!(window("SomeApp.exe", true).is_game(&[], &[], true));
+        for exe in ["UnrealEditor.exe", "Gemini.exe", "taskmgr.exe", "brave.exe", "Discord.exe", "vesktop.exe"] {
+            assert!(!window(exe, true).is_game(&[], &[], true), "{exe}");
+        }
+    }
+
+    #[test]
+    fn a_listed_or_well_known_program_is_surely_a_game() {
+        assert!(window("cs2.exe", false).surely_game(&[]));
+        assert!(window("Odd.exe", false).surely_game(&["odd.exe".into()]));
+        assert!(!window("chrome.exe", true).surely_game(&[]));
     }
 
     #[test]
