@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use archy_gpu::device::Gpu;
 use archy_gpu::probe::Codec;
@@ -782,6 +782,7 @@ impl VplEncoder {
         };
         let mut sync: mfxSyncPoint = null_mut();
         let t_submit = trace::now();
+        let busy_since = Instant::now();
         let status = loop {
             let bs = &mut self.slots[slot].bitstream;
             let s = unsafe { (self.api.encode)(self.session, ctrl, surface, bs, &mut sync) };
@@ -789,6 +790,11 @@ impl VplEncoder {
                 // GPU queue full: collect a finished frame instead of sleeping, if there is one.
                 if !self.in_flight.is_empty() {
                     self.finish_oldest(on_packet, stats)?;
+                } else if busy_since.elapsed() > BUSY_LIMIT {
+                    // Nothing of ours is queued, so no finished frame will ever free it:
+                    // a hung GPU used to keep this thread (and the whole buffer) forever.
+                    self.free.push(slot);
+                    return Err(Error::new(E_FAIL, "the GPU encoder stopped responding (busy for 10 s)"));
                 } else {
                     crate::nap(Duration::from_millis(1));
                 }
@@ -905,6 +911,9 @@ impl VplEncoder {
         Ok(stats)
     }
 }
+
+/// Longest wait for a GPU that keeps refusing a frame while none of ours is queued.
+const BUSY_LIMIT: Duration = Duration::from_secs(10);
 
 impl Drop for VplEncoder {
     fn drop(&mut self) {

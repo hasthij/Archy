@@ -23,7 +23,7 @@ use windows::Win32::System::Variant::{
 };
 
 pub struct MfEncoder {
-    transform: IMFTransform,
+    transform: ActiveTransform,
     _manager: IMFDXGIDeviceManager,
     input_id: u32,
     output_id: u32,
@@ -41,6 +41,46 @@ pub struct MfEncoder {
     pool: Vec<Slot>,
     pub name: String,
     pub rate_control: &'static str,
+}
+
+/// A running hardware encoder, shut down when dropped. Letting go of the last
+/// reference isn't enough: a hardware MFT keeps its worker threads, its encode
+/// session and the recorder's whole GPU device until it's told to shut down
+/// (about 170 MB stayed behind after every recording on Intel's MFT).
+struct ActiveTransform {
+    transform: IMFTransform,
+    activate: IMFActivate,
+}
+
+impl ActiveTransform {
+    fn new(activate: IMFActivate) -> Result<Self> {
+        let transform = unsafe { activate.ActivateObject()? };
+        Ok(Self { transform, activate })
+    }
+}
+
+impl std::ops::Deref for ActiveTransform {
+    type Target = IMFTransform;
+
+    fn deref(&self) -> &IMFTransform {
+        &self.transform
+    }
+}
+
+impl Drop for ActiveTransform {
+    fn drop(&mut self) {
+        // Best effort: an encoder that already failed may refuse any of these, and
+        // the ones after it still have to run.
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
+            let _ = self.activate.ShutdownObject();
+        }
+    }
 }
 
 /// One input texture and whether the encoder still holds it.
@@ -91,7 +131,8 @@ impl MfEncoder {
                 )
             })?;
         let name = friendly_name(&activate);
-        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
+        // From here on, Drop shuts the encoder down, also when a step below fails.
+        let transform = ActiveTransform::new(activate)?;
 
         unsafe {
             let attrs = transform.GetAttributes()?;
